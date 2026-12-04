@@ -13,6 +13,7 @@
 #include <Einsums/Tensor/Tensor.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 #include <complex>
@@ -33,9 +34,8 @@ TEST_CASE("StreamContractionFusion - J and K from one TEI stream (distinct outpu
     auto D   = create_random_tensor<double>("D", kN, kN);
 
     // Eager reference.
-    Tensor<double, 2> J_ref("J_ref", kN, kN), K_ref("K_ref", kN, kN);
-    reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
-    reference_einsum("ij <- ikjl ; kl", 0.0, &K_ref, -1.0, TEI, D);
+    auto const J_ref = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
+    auto const K_ref = reference_einsum("ij <- ikjl ; kl", -1.0, TEI, D);
 
     RuntimeTensor<double> TEI_rt(TEI), D_rt(D);
     RuntimeTensor<double> J_rt("J", std::vector<size_t>{kN, kN}), K_rt("K", std::vector<size_t>{kN, kN});
@@ -56,22 +56,16 @@ TEST_CASE("StreamContractionFusion - J and K from one TEI stream (distinct outpu
 
     graph.execute();
 
-    for (size_t ii = 0; ii < kN; ii++) {
-        for (size_t jj = 0; jj < kN; jj++) {
-            std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-            REQUIRE_THAT(J_rt(idx), Catch::Matchers::WithinAbs(J_ref(ii, jj), 1e-9));
-            REQUIRE_THAT(K_rt(idx), Catch::Matchers::WithinAbs(K_ref(ii, jj), 1e-9));
-        }
-    }
+    einsums::testing::require_tensors_close(J_rt, J_ref);
+    einsums::testing::require_tensors_close(K_rt, K_ref);
 }
 
 TEST_CASE("StreamContractionFusion - shared accumulated output (G = 2J - K)", "[ComputeGraph][Passes][StreamFusion]") {
     auto TEI = create_random_tensor<double>("TEI", kN, kN, kN, kN);
     auto D   = create_random_tensor<double>("D", kN, kN);
 
-    Tensor<double, 2> G_ref("G_ref", kN, kN);
-    reference_einsum("ij <- ijkl ; kl", 0.0, &G_ref, 2.0, TEI, D);
-    reference_einsum("ij <- ikjl ; kl", 1.0, &G_ref, -1.0, TEI, D);
+    auto const G_ref_first = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
+    auto const G_ref       = reference_einsum("ij <- ikjl ; kl", 1.0, G_ref_first, -1.0, TEI, D);
 
     RuntimeTensor<double> TEI_rt(TEI), D_rt(D);
     RuntimeTensor<double> G_rt("G", std::vector<size_t>{kN, kN});
@@ -90,12 +84,7 @@ TEST_CASE("StreamContractionFusion - shared accumulated output (G = 2J - K)", "[
 
     graph.execute();
 
-    for (size_t ii = 0; ii < kN; ii++) {
-        for (size_t jj = 0; jj < kN; jj++) {
-            std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-            REQUIRE_THAT(G_rt(idx), Catch::Matchers::WithinAbs(G_ref(ii, jj), 1e-9));
-        }
-    }
+    einsums::testing::require_tensors_close(G_rt, G_ref);
 }
 
 TEST_CASE("StreamContractionFusion - dependency-pinned intervening writer blocks fusion", "[ComputeGraph][Passes][StreamFusion]") {
@@ -158,10 +147,8 @@ TEST_CASE("StreamContractionFusion - complex prefactors on complex tensors", "[C
     T const alpha_k{-1.0, 0.25};
     T const c_j{0.5, -0.25};
 
-    Tensor<T, 2> J_ref = J0;
-    Tensor<T, 2> K_ref("K_ref", n_c, n_c);
-    reference_einsum("ij <- ijkl ; kl", c_j, &J_ref, alpha_j, TEI, D);
-    reference_einsum("ij <- ikjl ; kl", T{0.0}, &K_ref, alpha_k, TEI, D);
+    auto const J_ref = reference_einsum("ij <- ijkl ; kl", c_j, J0, alpha_j, TEI, D);
+    auto const K_ref = reference_einsum("ij <- ikjl ; kl", alpha_k, TEI, D);
 
     RuntimeTensor<T> TEI_rt(TEI), D_rt(D);
     RuntimeTensor<T> J_rt(J0);
@@ -182,13 +169,8 @@ TEST_CASE("StreamContractionFusion - complex prefactors on complex tensors", "[C
 
     graph.execute();
 
-    for (size_t ii = 0; ii < n_c; ii++) {
-        for (size_t jj = 0; jj < n_c; jj++) {
-            std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-            REQUIRE(std::abs(J_rt(idx) - J_ref(ii, jj)) < 1e-8);
-            REQUIRE(std::abs(K_rt(idx) - K_ref(ii, jj)) < 1e-8);
-        }
-    }
+    einsums::testing::require_tensors_close(J_rt, J_ref);
+    einsums::testing::require_tensors_close(K_rt, K_ref);
 }
 
 TEST_CASE("StreamContractionFusion - cost_model-derived output cap", "[ComputeGraph][Passes][StreamFusion]") {
@@ -210,9 +192,8 @@ TEST_CASE("StreamContractionFusion - cost_model-derived output cap", "[ComputeGr
         cg::CostModel cost_model{};
         cost_model.cpu.caches = {cg::CacheLevel{.size_bytes = 4096}};
 
-        Tensor<double, 2> J_ref("J_ref", kN, kN), K_ref("K_ref", kN, kN);
-        reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
-        reference_einsum("ij <- ikjl ; kl", 0.0, &K_ref, -1.0, TEI, D);
+        auto const J_ref = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
+        auto const K_ref = reference_einsum("ij <- ikjl ; kl", -1.0, TEI, D);
 
         RuntimeTensor<double> TEI_rt(TEI), D_rt(D);
         RuntimeTensor<double> J_rt("J", std::vector<size_t>{kN, kN}), K_rt("K", std::vector<size_t>{kN, kN});
@@ -228,13 +209,8 @@ TEST_CASE("StreamContractionFusion - cost_model-derived output cap", "[ComputeGr
         REQUIRE(pass.num_groups() == 1);
 
         graph.execute();
-        for (size_t ii = 0; ii < kN; ii++) {
-            for (size_t jj = 0; jj < kN; jj++) {
-                std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-                REQUIRE_THAT(J_rt(idx), Catch::Matchers::WithinAbs(J_ref(ii, jj), 1e-9));
-                REQUIRE_THAT(K_rt(idx), Catch::Matchers::WithinAbs(K_ref(ii, jj), 1e-9));
-            }
-        }
+        einsums::testing::require_tensors_close(J_rt, J_ref);
+        einsums::testing::require_tensors_close(K_rt, K_ref);
     }
 
     SECTION("two over-cap outputs with no shared axis stay unfused") {
@@ -272,9 +248,8 @@ TEST_CASE("StreamContractionFusion - cost_model-derived output cap", "[ComputeGr
         cg::CostModel cost_model{};
         cost_model.cpu.caches = {cg::CacheLevel{.size_bytes = 4096}};
 
-        Tensor<double, 2> J_ref("J_ref", kN, kN);
-        reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
-        reference_einsum("ij <- jikl ; kl", 1.0, &J_ref, -1.0, TEI, D);
+        auto const J_ref_first = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
+        auto const J_ref       = reference_einsum("ij <- jikl ; kl", 1.0, J_ref_first, -1.0, TEI, D);
 
         RuntimeTensor<double> TEI_rt(TEI), D_rt(D);
         RuntimeTensor<double> J_rt("J", std::vector<size_t>{kN, kN});
@@ -293,12 +268,7 @@ TEST_CASE("StreamContractionFusion - cost_model-derived output cap", "[ComputeGr
         REQUIRE(pass.num_groups() == 0);
 
         graph.execute();
-        for (size_t ii = 0; ii < kN; ii++) {
-            for (size_t jj = 0; jj < kN; jj++) {
-                std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-                REQUIRE_THAT(J_rt(idx), Catch::Matchers::WithinAbs(J_ref(ii, jj), 1e-9));
-            }
-        }
+        einsums::testing::require_tensors_close(J_rt, J_ref);
     }
 
     SECTION("mixed mode: chunked large output plus privatized small output") {
@@ -311,10 +281,8 @@ TEST_CASE("StreamContractionFusion - cost_model-derived output cap", "[ComputeGr
 
         auto W3 = create_random_tensor<double>("W3", kN, kN, kN);
 
-        Tensor<double, 2> J_ref("J_ref", kN, kN);
-        Tensor<double, 1> Y_ref("Y_ref", kN);
-        reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
-        reference_einsum("k <- ijkl ; ijl", 0.0, &Y_ref, 0.5, TEI, W3);
+        auto const J_ref = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
+        auto const Y_ref = reference_einsum("k <- ijkl ; ijl", 0.5, TEI, W3);
 
         RuntimeTensor<double> TEI_rt(TEI), D_rt(D), W3_rt(W3);
         RuntimeTensor<double> J_rt("J", std::vector<size_t>{kN, kN}), Y_rt("Y", std::vector<size_t>{kN});
@@ -333,14 +301,8 @@ TEST_CASE("StreamContractionFusion - cost_model-derived output cap", "[ComputeGr
         REQUIRE(pass.num_groups() == 1);
 
         graph.execute();
-        for (size_t ii = 0; ii < kN; ii++) {
-            for (size_t jj = 0; jj < kN; jj++) {
-                std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-                REQUIRE_THAT(J_rt(idx), Catch::Matchers::WithinAbs(J_ref(ii, jj), 1e-9));
-            }
-            std::vector<ptrdiff_t> const yidx{static_cast<ptrdiff_t>(ii)};
-            REQUIRE_THAT(Y_rt(yidx), Catch::Matchers::WithinAbs(Y_ref(ii), 1e-8));
-        }
+        einsums::testing::require_tensors_close(J_rt, J_ref);
+        einsums::testing::require_tensors_close(Y_rt, Y_ref);
     }
 
     SECTION("a generous cache fuses") {
@@ -375,9 +337,8 @@ TEST_CASE("StreamContractionFusion - complex elements with real prefactors", "[C
     auto TEI = create_random_tensor<T>("TEI", n_c, n_c, n_c, n_c);
     auto D   = create_random_tensor<T>("D", n_c, n_c);
 
-    Tensor<T, 2> J_ref("J_ref", n_c, n_c), K_ref("K_ref", n_c, n_c);
-    reference_einsum("ij <- ijkl ; kl", T{0.0}, &J_ref, T{2.0}, TEI, D);
-    reference_einsum("ij <- ikjl ; kl", T{0.0}, &K_ref, T{-1.0}, TEI, D);
+    auto const J_ref = reference_einsum("ij <- ijkl ; kl", T{2.0}, TEI, D);
+    auto const K_ref = reference_einsum("ij <- ikjl ; kl", T{-1.0}, TEI, D);
 
     RuntimeTensor<T> TEI_rt(TEI), D_rt(D);
     RuntimeTensor<T> J_rt("J", std::vector<size_t>{n_c, n_c}), K_rt("K", std::vector<size_t>{n_c, n_c});
@@ -397,13 +358,8 @@ TEST_CASE("StreamContractionFusion - complex elements with real prefactors", "[C
 
     graph.execute();
 
-    for (size_t ii = 0; ii < n_c; ii++) {
-        for (size_t jj = 0; jj < n_c; jj++) {
-            std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-            REQUIRE(std::abs(J_rt(idx) - J_ref(ii, jj)) < 1e-8);
-            REQUIRE(std::abs(K_rt(idx) - K_ref(ii, jj)) < 1e-8);
-        }
-    }
+    einsums::testing::require_tensors_close(J_rt, J_ref);
+    einsums::testing::require_tensors_close(K_rt, K_ref);
 }
 
 // The remaining cases target the four branches of the SIMD inner kernel
@@ -435,9 +391,8 @@ TEMPLATE_TEST_CASE("StreamContractionFusion - scaled AXPY branch (1,1,0)", "[Com
     auto W2 = create_random_tensor<T>("W2", kM, kM);
 
     // C(i,j) = sum_k S(i,j,k) * W(j,k): i (unit-stride axis) is in C, not W.
-    Tensor<T, 2> C1_ref("C1_ref", kM, kM), C2_ref("C2_ref", kM, kM);
-    reference_einsum("ij <- ijk ; jk", T{0}, &C1_ref, T{1}, S, W1);
-    reference_einsum("ij <- ijk ; jk", T{0}, &C2_ref, T{1}, S, W2);
+    auto const C1_ref = reference_einsum("ij <- ijk ; jk", S, W1);
+    auto const C2_ref = reference_einsum("ij <- ijk ; jk", S, W2);
 
     RuntimeTensor<T> S_rt(S), W1_rt(W1), W2_rt(W2);
     RuntimeTensor<T> C1_rt("C1", std::vector<size_t>{kM, kM}), C2_rt("C2", std::vector<size_t>{kM, kM});
@@ -457,13 +412,8 @@ TEMPLATE_TEST_CASE("StreamContractionFusion - scaled AXPY branch (1,1,0)", "[Com
 
     graph.execute();
 
-    for (size_t ii = 0; ii < kM; ii++) {
-        for (size_t jj = 0; jj < kM; jj++) {
-            std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-            REQUIRE(std::abs(C1_rt(idx) - C1_ref(ii, jj)) < stream_tol<T>());
-            REQUIRE(std::abs(C2_rt(idx) - C2_ref(ii, jj)) < stream_tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C1_rt, C1_ref);
+    einsums::testing::require_tensors_close(C2_rt, C2_ref);
 }
 
 TEMPLATE_TEST_CASE("StreamContractionFusion - Hadamard FMA branch (1,1,1)", "[ComputeGraph][Passes][StreamFusion]", float, double,
@@ -523,9 +473,8 @@ TEMPLATE_TEST_CASE("StreamContractionFusion - dot-reduction branch (1,0,1)", "[C
     auto W2 = create_random_tensor<T>("W2", kM, kM);
 
     // C(j) = sum_{i,k} S(i,j,k) * W(i,k): i (unit-stride axis) is in W, not C.
-    Tensor<T, 1> C1_ref("C1_ref", kM), C2_ref("C2_ref", kM);
-    reference_einsum("j <- ijk ; ik", T{0}, &C1_ref, T{1}, S, W1);
-    reference_einsum("j <- ijk ; ik", T{0}, &C2_ref, T{1}, S, W2);
+    auto const C1_ref = reference_einsum("j <- ijk ; ik", S, W1);
+    auto const C2_ref = reference_einsum("j <- ijk ; ik", S, W2);
 
     RuntimeTensor<T> S_rt(S), W1_rt(W1), W2_rt(W2);
     RuntimeTensor<T> C1_rt("C1", std::vector<size_t>{kM}), C2_rt("C2", std::vector<size_t>{kM});
@@ -545,11 +494,8 @@ TEMPLATE_TEST_CASE("StreamContractionFusion - dot-reduction branch (1,0,1)", "[C
 
     graph.execute();
 
-    for (size_t jj = 0; jj < kM; jj++) {
-        std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(jj)};
-        REQUIRE(std::abs(C1_rt(idx) - C1_ref(jj)) < stream_tol<T>());
-        REQUIRE(std::abs(C2_rt(idx) - C2_ref(jj)) < stream_tol<T>());
-    }
+    einsums::testing::require_tensors_close(C1_rt, C1_ref);
+    einsums::testing::require_tensors_close(C2_rt, C2_ref);
 }
 
 TEMPLATE_TEST_CASE("StreamContractionFusion - scalar fallback branch (1,0,0)", "[ComputeGraph][Passes][StreamFusion]", float, double,
@@ -845,9 +791,8 @@ TEST_CASE("StreamContractionFusion - a fused graph executed inside a parallel re
     auto TEI = create_random_tensor<double>("TEI", kN, kN, kN, kN);
     auto D   = create_random_tensor<double>("D", kN, kN);
 
-    Tensor<double, 2> J_ref("J_ref", kN, kN), K_ref("K_ref", kN, kN);
-    reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
-    reference_einsum("ij <- ikjl ; kl", 0.0, &K_ref, -1.0, TEI, D);
+    auto const J_ref = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
+    auto const K_ref = reference_einsum("ij <- ikjl ; kl", -1.0, TEI, D);
 
     RuntimeTensor<double> TEI_rt(TEI), D_rt(D);
     RuntimeTensor<double> J_rt("J", std::vector<size_t>{kN, kN}), K_rt("K", std::vector<size_t>{kN, kN});
@@ -871,11 +816,6 @@ TEST_CASE("StreamContractionFusion - a fused graph executed inside a parallel re
         graph.execute();
     }
 
-    for (size_t ii = 0; ii < kN; ii++) {
-        for (size_t jj = 0; jj < kN; jj++) {
-            std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), static_cast<ptrdiff_t>(jj)};
-            REQUIRE_THAT(J_rt(idx), Catch::Matchers::WithinAbs(J_ref(ii, jj), 1e-9));
-            REQUIRE_THAT(K_rt(idx), Catch::Matchers::WithinAbs(K_ref(ii, jj), 1e-9));
-        }
-    }
+    einsums::testing::require_tensors_close(J_rt, J_ref);
+    einsums::testing::require_tensors_close(K_rt, K_ref);
 }
