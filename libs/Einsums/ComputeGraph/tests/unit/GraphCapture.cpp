@@ -8,6 +8,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -21,10 +22,7 @@ TEST_CASE("Graph capture and execute - simple einsum", "[ComputeGraph]") {
     auto A          = create_random_tensor<double>("A", 10, 5);
     auto B          = create_random_tensor<double>("B", 5, 8);
     auto C          = create_zero_tensor<double>("C", 10, 8);
-    auto C_expected = create_zero_tensor<double>("C_expected", 10, 8);
-
-    // Eager execution for reference
-    reference_einsum("ij <- ik ; kj", &C_expected, A, B);
+    auto C_expected = reference_einsum("ij <- ik ; kj", A, B);
 
     // Graph capture and execute
     cg::Graph graph("test_simple");
@@ -38,26 +36,16 @@ TEST_CASE("Graph capture and execute - simple einsum", "[ComputeGraph]") {
 
     graph.execute();
 
-    // Verify results match
-    for (size_t ii = 0; ii < 10; ii++) {
-        for (size_t jj = 0; jj < 8; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_expected(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEST_CASE("Graph capture - einsum chain", "[ComputeGraph]") {
-    auto A   = create_random_tensor<double>("A", 10, 5);
-    auto B   = create_random_tensor<double>("B", 5, 8);
-    auto D   = create_random_tensor<double>("D", 8, 3);
-    auto T1  = create_zero_tensor<double>("T1", 10, 8);
-    auto E   = create_zero_tensor<double>("E", 10, 3);
-    auto T1e = create_zero_tensor<double>("T1e", 10, 8);
-    auto Ee  = create_zero_tensor<double>("Ee", 10, 3);
-
-    // Eager reference
-    reference_einsum("ij <- ik ; kj", &T1e, A, B);
-    reference_einsum("il <- ij ; jl", &Ee, T1e, D);
+    auto A  = create_random_tensor<double>("A", 10, 5);
+    auto B  = create_random_tensor<double>("B", 5, 8);
+    auto D  = create_random_tensor<double>("D", 8, 3);
+    auto T1 = create_zero_tensor<double>("T1", 10, 8);
+    auto E  = create_zero_tensor<double>("E", 10, 3);
+    auto Ee = reference_einsum("il <- ij ; jl", reference_einsum("ij <- ik ; kj", A, B), D);
 
     // Graph capture
     cg::Graph graph("test_chain");
@@ -71,11 +59,7 @@ TEST_CASE("Graph capture - einsum chain", "[ComputeGraph]") {
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 10; ii++) {
-        for (size_t ll = 0; ll < 3; ll++) {
-            REQUIRE(std::abs(E(ii, ll) - Ee(ii, ll)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(E, Ee);
 }
 
 TEST_CASE("Graph capture - scale operation", "[ComputeGraph]") {
@@ -103,10 +87,7 @@ TEST_CASE("Graph capture - scale operation", "[ComputeGraph]") {
 TEST_CASE("Graph capture - permute operation", "[ComputeGraph]") {
     auto A          = create_random_tensor<double>("A", 4, 6);
     auto C          = create_zero_tensor<double>("C", 6, 4);
-    auto C_expected = create_zero_tensor<double>("C_expected", 6, 4);
-
-    // Eager reference: transpose
-    reference_permute("ji <- ij", 0.0, &C_expected, 1.0, A);
+    auto C_expected = reference_permute("ji <- ij", A);
 
     cg::Graph graph("test_permute");
     {
@@ -116,11 +97,7 @@ TEST_CASE("Graph capture - permute operation", "[ComputeGraph]") {
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 6; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_expected(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEST_CASE("Graph print_dot and print_summary", "[ComputeGraph]") {
@@ -160,13 +137,10 @@ TEST_CASE("Graph replay executes multiple times", "[ComputeGraph]") {
     graph.execute();
     graph.execute();
 
-    // Compute reference: 3 * A * B
-    auto C_expected = create_zero_tensor<double>("Ce", 3, 3);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_expected, 3.0, A, B);
-
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_expected(ii, jj)) < 1e-12);
-        }
+    // Three replays, each adding A * B onto C.
+    auto C_expected = einsums::testing::reference_of(create_zero_tensor<double>("zero", 3, 3));
+    for (int replay = 0; replay < 3; ++replay) {
+        C_expected = reference_einsum("ij <- ik ; kj", 1.0, C_expected, 1.0, A, B);
     }
+    einsums::testing::require_tensors_close(C, C_expected);
 }

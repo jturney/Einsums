@@ -9,6 +9,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -38,9 +39,7 @@ TEMPLATE_LIST_TEST_CASE("Graph - gemm operation", "[ComputeGraph][Phase2]", test
     auto A          = create_random_tensor<T>("A", 4, 3);
     auto B          = create_random_tensor<T>("B", 3, 5);
     auto C          = create_zero_tensor<T>("C", 4, 5);
-    auto C_expected = create_zero_tensor<T>("Ce", 4, 5);
-
-    reference_einsum("ij <- ik ; kj", &C_expected, A, B);
+    auto C_expected = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("test_gemm");
     {
@@ -51,11 +50,7 @@ TEMPLATE_LIST_TEST_CASE("Graph - gemm operation", "[ComputeGraph][Phase2]", test
     REQUIRE(graph.num_nodes() == 1);
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(close_to<T>(C(ii, jj), C_expected(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("Graph - gemv operation", "[ComputeGraph][Phase2]", testing::AllScalarTypes) {
@@ -63,9 +58,7 @@ TEMPLATE_LIST_TEST_CASE("Graph - gemv operation", "[ComputeGraph][Phase2]", test
     auto A          = create_random_tensor<T>("A", 4, 3);
     auto x          = create_random_tensor<T>("x", 3);
     auto y          = create_zero_tensor<T>("y", 4);
-    auto y_expected = create_zero_tensor<T>("ye", 4);
-
-    reference_einsum("i <- ik ; k", &y_expected, A, x);
+    auto y_expected = reference_einsum("i <- ik ; k", A, x);
 
     cg::Graph graph("test_gemv");
     {
@@ -75,9 +68,7 @@ TEMPLATE_LIST_TEST_CASE("Graph - gemv operation", "[ComputeGraph][Phase2]", test
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        REQUIRE(close_to<T>(y(ii), y_expected(ii), 1e-12));
-    }
+    einsums::testing::require_tensors_close(y, y_expected);
 }
 
 TEST_CASE("Graph - syev returning form throws during capture", "[ComputeGraph][Phase2]") {
@@ -133,8 +124,7 @@ TEMPLATE_LIST_TEST_CASE("Graph - qr outside capture", "[ComputeGraph][Phase2]", 
     auto [Q, R] = cg::qr(A);
 
     // Q should be orthogonal: Q^T * Q ≈ I
-    auto QtQ = create_zero_tensor<T>("QtQ", 4, 4);
-    reference_einsum("ij <- ki ; kj", &QtQ, Q, Q);
+    auto const QtQ = reference_einsum("ij <- ki ; kj", Q, Q).template to_tensor<Tensor<T, 2>>("QtQ");
 
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 4; jj++) {
@@ -189,17 +179,9 @@ TEMPLATE_LIST_TEST_CASE("Graph - mixed operations pipeline", "[ComputeGraph][Pha
     auto C = create_zero_tensor<T>("C", 4, 4);
     auto D = create_zero_tensor<T>("D", 4, 4);
 
-    // Expected: C = A * B, D = 2 * C with elements squared
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 4);
-    auto D_ref = create_zero_tensor<T>("Dref", 4, 4);
-
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    reference_permute("ij <- ij", T(0.0), &D_ref, T(2.0), C_ref);
-    for (size_t i = 0; i < 4; i++) {
-        for (size_t j = 0; j < 4; j++) {
-            D_ref(i, j) = D_ref(i, j) * D_ref(i, j);
-        }
-    }
+    // Expected: C = A * B, D = 2 * C with elements squared (a Hadamard product of 2C with itself)
+    auto const C2    = reference_einsum("ij <- ik ; kj", T(2.0), A, B);
+    auto const D_ref = reference_einsum("ij <- ij ; ij", C2, C2);
 
     // Graph version
     cg::Graph graph("test_mixed");
@@ -213,11 +195,7 @@ TEMPLATE_LIST_TEST_CASE("Graph - mixed operations pipeline", "[ComputeGraph][Pha
     REQUIRE(graph.num_nodes() == 3);
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(close_to<T>(D(ii, jj), D_ref(ii, jj), 1e-10));
-        }
-    }
+    einsums::testing::require_tensors_close(D, D_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("Graph - axpby operation", "[ComputeGraph][Phase2]", testing::AllScalarTypes) {

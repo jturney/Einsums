@@ -23,6 +23,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -45,6 +46,21 @@ void check_close(Tensor<double, Rank> const &got, Tensor<double, Rank> const &re
     for (size_t idx = 0; idx < got.size(); ++idx) {
         REQUIRE(std::abs(got.data()[idx] - ref.data()[idx]) < margin);
     }
+}
+
+template <size_t Rank>
+void check_close(Tensor<double, Rank> const &got, testing::ReferenceResult<double> const &ref) {
+    testing::require_tensors_close(got, ref);
+}
+
+/// acc + x, as a reference.
+testing::ReferenceResult<double> plus(testing::ReferenceResult<double> const &acc, testing::ReferenceResult<double> const &x) {
+    return testing::reference_permute("ij <- ij", 1.0, acc, 1.0, x);
+}
+
+/// s * x, as a reference.
+testing::ReferenceResult<double> times(double s, testing::ReferenceResult<double> const &x) {
+    return testing::reference_permute("ij <- ij", 0.0, x, s, x);
 }
 
 } // namespace
@@ -83,13 +99,12 @@ TEST_CASE("Loop correctness - mutable-reuse body through full default pipeline",
     g.execute();
 
     // Eager reference: acc_0 = 0; each iter acc = 0.9 * (acc + A*A + (H+A) + H).
-    auto AA = create_zero_tensor<double>("AA", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    auto ref = create_zero_tensor<double>("ref", 4, 4);
+    auto const AA  = reference_einsum("ij <- ik ; kj", A, A);
+    auto const Hr  = testing::reference_of(H);
+    auto const FA  = plus(Hr, testing::reference_of(A));
+    auto       ref = testing::reference_of(create_zero_tensor<double>("zero", 4, 4));
     for (size_t it = 0; it < N; ++it) {
-        for (size_t idx = 0; idx < ref.size(); ++idx) {
-            ref.data()[idx] = 0.9 * (ref.data()[idx] + AA.data()[idx] + (H.data()[idx] + A.data()[idx]) + H.data()[idx]);
-        }
+        ref = times(0.9, plus(plus(plus(ref, AA), FA), Hr));
     }
 
     check_close(acc, ref);
@@ -184,13 +199,10 @@ TEST_CASE("Loop correctness - workspace-backed mutable reuse through full pipeli
     ws.materialize_all(); // idempotent guard; pass already hoists alloc+zero
     g.execute();
 
-    auto AA = create_zero_tensor<double>("AA", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    auto ref = create_zero_tensor<double>("ref", 4, 4);
+    auto const AA  = reference_einsum("ij <- ik ; kj", A, A);
+    auto       ref = testing::reference_of(create_zero_tensor<double>("zero", 4, 4));
     for (size_t it = 0; it < N; ++it) {
-        for (size_t idx = 0; idx < ref.size(); ++idx) {
-            ref.data()[idx] = 0.5 * (ref.data()[idx] + AA.data()[idx]);
-        }
+        ref = times(0.5, plus(ref, AA));
     }
     check_close(acc, ref);
 }
@@ -222,12 +234,5 @@ TEST_CASE("Loop correctness - GEMM chain restructured inside a loop body", "[Com
     (void)modified; // restructuring may or may not fire depending on the profile
 
     // Eager reference: out = (A·B)·C, computed directly.
-    auto T1_ref  = create_zero_tensor<double>("T1_ref", 100, 100);
-    auto out_ref = create_zero_tensor<double>("out_ref", 100, 1);
-    reference_einsum("ij <- ik ; kj", &T1_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &out_ref, T1_ref, C);
-
-    for (size_t idx = 0; idx < out.size(); ++idx) {
-        CHECK(std::abs(out.data()[idx] - out_ref.data()[idx]) < 1e-9);
-    }
+    CHECK_THAT(out, testing::close_to(reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, B), C)));
 }
