@@ -191,15 +191,35 @@ double reference_bound(std::size_t terms, double magnitude) {
     return c * rounds * u * magnitude + rounds * static_cast<double>(std::numeric_limits<R>::min());
 }
 
+namespace detail {
+/// The type whose rounding bounds a result of type @p TG computed in @p Arith: the coarser of the
+/// two, complex when either is. ``void`` for @p Arith means the result's own type.
+template <typename TG, typename Arith>
+struct BoundType {
+    using RG   = RemoveComplexT<TG>;
+    using RA   = RemoveComplexT<Arith>;
+    using Real = std::conditional_t<(std::numeric_limits<RA>::epsilon() > std::numeric_limits<RG>::epsilon()), RA, RG>;
+    using type = std::conditional_t<IsComplexV<TG> || IsComplexV<Arith>, std::complex<Real>, Real>;
+};
+template <typename TG>
+struct BoundType<TG, void> {
+    using type = TG;
+};
+} // namespace detail
+
 /**
  * @brief Compare @p got against an oracle's result, each element to the bound its own terms allow.
  *
  * The bound is @ref reference_bound for @p got's element type, so one reference serves every dtype
  * and an element whose terms cancel is held to what its terms allow rather than to its own size.
- * A reference with no output index (rank 0) matches a @p got of one element of any rank.
+ * When the code under test does its arithmetic in a coarser type than it stores, as a mixed-precision
+ * contraction of two float operands into a double does, name that type as @p Arith; the bound is
+ * then the coarser type's. A reference with no output index (rank 0) matches a @p got of one
+ * element of any rank.
  */
-template <typename TG, typename W>
+template <typename Arith = void, typename TG, typename W>
 TensorComparison compare_tensors(einsums::detail::TensorImpl<TG> const &got, ReferenceResult<W> const &want) {
+    using BoundT = typename detail::BoundType<TG, Arith>::type;
     TensorComparison result;
     auto const      &want_dims = want.dims();
     std::size_t      want_size = 1;
@@ -222,7 +242,7 @@ TensorComparison compare_tensors(einsums::detail::TensorImpl<TG> const &got, Ref
         // Both are column-major, so the reference's storage is in for_each_element's order.
         auto const   w     = detail::widen(value[flat]);
         double const diff  = std::abs(detail::widen(g) - w);
-        double const bound = reference_bound<TG>(want.terms(), magnitude[flat]);
+        double const bound = reference_bound<BoundT>(want.terms(), magnitude[flat]);
         ++result.checked;
         if (!(diff <= bound)) { // written this way round so a NaN on either side fails
             if (result.failures++ == 0) {
@@ -243,10 +263,10 @@ template <typename GotType, typename W>
 void require_tensors_close(GotType const &got, ReferenceResult<W> const &want, Tolerance tol) = delete;
 
 /// @ref compare_tensors against a reference for any tensor type that exposes its TensorImpl through ``impl()``.
-template <typename GotType, typename W>
+template <typename Arith = void, typename GotType, typename W>
     requires requires(GotType const &g) { g.impl(); }
 TensorComparison compare_tensors(GotType const &got, ReferenceResult<W> const &want) {
-    return compare_tensors(got.impl(), want);
+    return compare_tensors<Arith>(got.impl(), want);
 }
 
 /// @ref compare_tensors for a scalar result, such as an energy or a dot product, against a one-element reference.
@@ -258,18 +278,18 @@ TensorComparison compare_tensors(S got, ReferenceResult<W> const &want) {
 }
 
 /// Require @p got to match the oracle's result within the bound its terms allow. See @ref compare_tensors.
-template <typename TG, typename W>
+template <typename Arith = void, typename TG, typename W>
 void require_tensors_close(einsums::detail::TensorImpl<TG> const &got, ReferenceResult<W> const &want) {
-    auto const comparison = compare_tensors(got, want);
+    auto const comparison = compare_tensors<Arith>(got, want);
     INFO(comparison.describe());
     REQUIRE(comparison.close());
 }
 
 /// @ref require_tensors_close for any tensor type that exposes its TensorImpl through ``impl()``.
-template <typename GotType, typename W>
+template <typename Arith = void, typename GotType, typename W>
     requires requires(GotType const &g) { g.impl(); }
 void require_tensors_close(GotType const &got, ReferenceResult<W> const &want) {
-    require_tensors_close(got.impl(), want);
+    require_tensors_close<Arith>(got.impl(), want);
 }
 
 /**

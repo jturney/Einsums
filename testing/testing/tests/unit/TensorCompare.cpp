@@ -219,3 +219,22 @@ TEST_CASE("compare_tensors against a reference - a scalar result", "[testing][co
     auto const matrix = reference_einsum("ij <- ik ; kj", filled(2, 3, 1.0), filled(3, 4, 1.0));
     CHECK_FALSE(compare_tensors(0.0, matrix).shape_mismatch.empty());
 }
+
+TEST_CASE("compare_tensors against a reference - the arithmetic type bounds a wider result", "[testing][compare]") {
+    // 1e8 plus 63 ones summed in float and stored in double: float's spacing at 1e8 is 8, so every
+    // one is lost. The double bound refuses that result and the float bound accepts it.
+    Tensor<double, 2> x("x", 1, 64), y("y", 64, 1);
+    for (size_t k = 0; k < 64; ++k) {
+        x(0, k) = 1.0;
+        y(k, 0) = k == 0 ? 1.0e8 : 1.0;
+    }
+    auto const ref  = reference_einsum("ij <- ik ; kj", x, y);
+    float      sumf = 0.0F;
+    for (size_t k = 0; k < 64; ++k) {
+        sumf += static_cast<float>(y(k, 0));
+    }
+    Tensor<double, 2> got("got", 1, 1);
+    got(0, 0) = static_cast<double>(sumf);
+    CHECK_FALSE(compare_tensors(got, ref).close());
+    CHECK(compare_tensors<float>(got, ref).close());
+}
