@@ -227,10 +227,8 @@ TEMPLATE_LIST_TEST_CASE("ElementWiseFusion - fused output feeding a downstream c
 
     graph.execute();
 
-    auto D_ref = create_zero_tensor<T>("D_ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &D_ref, C_ref, A);
     require_close(C, C_ref);
-    require_close(D, D_ref);
+    einsums::testing::require_tensors_close(D, reference_einsum("ij <- ik ; kj", C_ref, A));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

@@ -23,15 +23,12 @@
 #include <Einsums/Profile/Profile.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
-#include <Einsums/Testing/ReferenceEinsum.hpp>
 
 #include <fmt/format.h>
 
 #include <vector>
 
 #include <Einsums/Testing.hpp>
-
-using einsums::testing::reference_einsum;
 
 using namespace einsums;
 using namespace einsums::performance;
@@ -153,7 +150,7 @@ EINSUMS_TEST_CASE("Bench GraphOverhead: serial replay of 100-node chain", "[Comp
         "eager equivalent",
         [&]() {
             for (size_t n = 1; n < pool.size(); n++) {
-                reference_einsum("ij <- ik ; kj", 0.0, &pool[n], 1.0, A, pool[n - 1]);
+                cg::einsum("ij <- ik ; kj", 0.0, &pool[n], 1.0, A, pool[n - 1]); // eager: no graph
                 linear_algebra::scale(0.99, &pool[n]);
             }
         },

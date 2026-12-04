@@ -13,6 +13,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -204,14 +205,8 @@ TEST_CASE("SymmetryPropagation - inferred C executes correctly via gemm dispatch
 
     graph.execute();
 
-    auto C_ref = create_zero_tensor<double>("Cref", 6, 6);
-    reference_einsum("ij <- ki ; kj", &C_ref, A, A);
-    auto D_ref = create_zero_tensor<double>("Dref", 6, 6);
-    reference_einsum("ik <- ij ; jk", &D_ref, C_ref, B);
-
-    for (int ii = 0; ii < 6; ++ii)
-        for (int jj = 0; jj < 6; ++jj)
-            CHECK(D(ii, jj) == Catch::Approx(D_ref(ii, jj)).margin(1e-10));
+    auto const C_ref = reference_einsum("ij <- ki ; kj", A, A);
+    CHECK_THAT(D, einsums::testing::close_to(reference_einsum("ik <- ij ; jk", C_ref, B)));
 }
 
 // ── Loop-aware behavior (single-writer + no-child-write guards) ──────────

@@ -22,6 +22,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <string>
 #include <vector>
@@ -219,8 +220,7 @@ TEST_CASE("SUMMAExpansion - single-rank pipeline is a numeric identity", "[Compu
     auto B = create_random_tensor<double>("B", 8, 10);
 
     // Eager reference.
-    auto C_ref = create_zero_tensor<double>("C_ref", 12, 10);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("summa-numeric");
     auto     &C = graph.declare_zero_tensor<double, 2>(std::string("C"), 12, 10);
@@ -240,5 +240,5 @@ TEST_CASE("SUMMAExpansion - single-rank pipeline is a numeric identity", "[Compu
     graph.execute();
 
     REQUIRE(C.is_materialized());
-    check_equal(C, C_ref);
+    einsums::testing::require_tensors_close(C, C_ref);
 }

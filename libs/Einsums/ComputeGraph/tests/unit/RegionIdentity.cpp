@@ -29,6 +29,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <complex>
 #include <string>
@@ -450,13 +451,7 @@ TEST_CASE("a refused lowering leaves the graph exactly as it was", "[ComputeGrap
     // adds (clang 23 differs from 22 here). The refusal itself is checked
     // exactly above, by the node count.
     graph.execute();
-    auto ref = create_zero_tensor<double>("ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &ref, A, B);
-    for (std::size_t row = 0; row < 4; ++row) {
-        for (std::size_t col = 0; col < 5; ++col) {
-            CHECK_THAT(C(row, col), Catch::Matchers::WithinAbs(ref(row, col), 1e-12));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(reference_einsum("ij <- ik ; kj", A, B)));
 }
 
 // ── The grouped family ──────────────────────────────────────────────────────

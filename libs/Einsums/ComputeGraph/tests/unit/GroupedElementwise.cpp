@@ -56,8 +56,9 @@ std::vector<std::vector<std::size_t>> const kShapes = {{4, 3, 5}, {2, 2, 2}, {0,
 
 /// The per-member result is itself engine output, so bit-identity against it alone would pass if
 /// the single-tensor kernel were wrong too. Each test anchors it to an oracle that shares no code
-/// with either: reference_permute, or a plain loop over the elements. A few roundings of values
-/// near one, so a hundred epsilon of the element type.
+/// with either: reference_permute, which carries its own bound, or a plain loop over the elements,
+/// checked to this tolerance. A few roundings of values near one, so a hundred epsilon of the
+/// element type.
 template <typename T>
 einsums::testing::Tolerance oracle_tol() {
     double const eps = 100.0 * std::numeric_limits<RemoveComplexT<T>>::epsilon();
@@ -106,10 +107,9 @@ TEMPLATE_LIST_TEST_CASE("GroupedPermute - matches the per-member permute bit for
     }
 
     for (std::size_t i = 0; i < a.size(); i++) {
-        RuntimeTensor<T> oracle = want[i];
-        einsums::testing::reference_permute("abc <- acb", T(c_pfs[i]), &oracle, T(a_pfs[i]), a[i]);
+        auto const oracle = einsums::testing::reference_permute("abc <- acb", T(c_pfs[i]), want[i], T(a_pfs[i]), a[i]);
         cg::string_permute<RuntimeTensor<T>, RuntimeTensor<T>>("abc <- acb", &want[i], a[i], T(c_pfs[i]), T(a_pfs[i]));
-        einsums::testing::require_tensors_close(want[i], oracle, oracle_tol<T>());
+        einsums::testing::require_tensors_close(want[i], oracle);
     }
 
     std::vector<RuntimeTensor<T> *>       c_list;
@@ -147,13 +147,13 @@ TEMPLATE_LIST_TEST_CASE("GroupedPermute - capture replays match eager and each o
         g_list.push_back(&got[i]);
         a_list.push_back(&a[i]);
     }
-    std::vector<RuntimeTensor<T>> oracles = want;
+    std::vector<einsums::testing::ReferenceResult<einsums::testing::detail::WideT<T>>> oracles;
     for (std::size_t i = 0; i < a.size(); i++) {
-        einsums::testing::reference_permute("abc <- acb", T(c_pfs[i]), &oracles[i], T(a_pfs[i]), a[i]);
+        oracles.push_back(einsums::testing::reference_permute("abc <- acb", T(c_pfs[i]), want[i], T(a_pfs[i]), a[i]));
     }
     cg::grouped_permute<RuntimeTensor<T>, RuntimeTensor<T>>("abc <- acb", w_list, a_list, c_pfs, a_pfs);
     for (std::size_t i = 0; i < a.size(); i++) {
-        einsums::testing::require_tensors_close(want[i], oracles[i], oracle_tol<T>());
+        einsums::testing::require_tensors_close(want[i], oracles[i]);
     }
 
     cg::Graph g("grouped permute");

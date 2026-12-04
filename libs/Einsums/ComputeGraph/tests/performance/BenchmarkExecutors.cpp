@@ -12,15 +12,12 @@
 #include <Einsums/Profile/Profile.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
-#include <Einsums/Testing/ReferenceEinsum.hpp>
 
 #include <fmt/format.h>
 
 #include <cstdio>
 
 #include <Einsums/Testing.hpp>
-
-using einsums::testing::reference_einsum;
 
 using namespace einsums;
 using namespace einsums::performance;
@@ -234,7 +231,7 @@ EINSUMS_TEST_CASE("Bench Executor: replay overhead 100 iterations N=20", "[Compu
         "bare einsum",
         [&]() {
             C.zero();
-            reference_einsum("ij <- ik ; kj", &C, A, B);
+            cg::einsum("ij <- ik ; kj", &C, A, B); // eager: the same string engine with no graph
         },
         100);
 

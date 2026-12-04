@@ -58,6 +58,11 @@ void require_close(Tensor<T, R> const &got, Tensor<T, R> const &ref) {
     einsums::testing::require_tensors_close(got, ref, {.rtol = tol<T>(), .atol = tol<T>()});
 }
 
+template <typename T, size_t R, typename W>
+void require_close(Tensor<T, R> const &got, einsums::testing::ReferenceResult<W> const &ref) {
+    einsums::testing::require_tensors_close(got, ref);
+}
+
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -261,8 +266,7 @@ TEMPLATE_LIST_TEST_CASE("StridedBatchedGemm: a conjugated operand falls through"
     auto             Bt = create_random_tensor<T>("B", J, K, B);
     auto             C  = create_zero_tensor<T>("C", I, K, B);
 
-    auto C_ref = create_zero_tensor<T>("C_ref", I, K, B);
-    testing::reference_einsum("ikb <- ijb ; jkb", T{0}, &C_ref, T{1}, A, Bt, /*conj_a=*/true);
+    auto const C_ref = testing::reference_einsum("ikb <- ijb ; jkb", T{1}, A, Bt, /*conj_a=*/true);
 
     cg::Graph graph("conj");
     {
@@ -285,8 +289,7 @@ TEMPLATE_LIST_TEST_CASE("StridedBatchedGemm: a conjugated real operand keeps the
     auto             Bt = create_random_tensor<T>("B", J, K, B);
     auto             C  = create_zero_tensor<T>("C", I, K, B);
 
-    auto C_ref = create_zero_tensor<T>("C_ref", I, K, B);
-    testing::reference_einsum("ikb <- ijb ; jkb", T{0}, &C_ref, T{1}, A, Bt);
+    auto const C_ref = testing::reference_einsum("ikb <- ijb ; jkb", A, Bt);
 
     cg::Graph graph("conj_real");
     {

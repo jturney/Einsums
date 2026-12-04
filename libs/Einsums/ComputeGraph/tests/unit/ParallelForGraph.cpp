@@ -10,6 +10,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -48,8 +49,7 @@ TEST_CASE("cg::parallel_for - ordering with einsum", "[ComputeGraph][ParallelFor
     for (size_t ii = 0; ii < N; ii++)
         for (size_t jj = 0; jj < N; jj++)
             J_ref(ii, jj) = D(ii, jj) * D(ii, jj);
-    auto F_ref = create_zero_tensor<double>("F_ref", N, N);
-    reference_einsum("ij <- ik ; kj", &F_ref, J_ref, D);
+    auto const F_ref = reference_einsum("ij <- ik ; kj", J_ref, D);
 
     // Graph: parallel_for to fill J, then einsum F = J * D
     cg::Graph graph("pf_then_einsum");
@@ -69,11 +69,7 @@ TEST_CASE("cg::parallel_for - ordering with einsum", "[ComputeGraph][ParallelFor
     REQUIRE(graph.num_nodes() == 2);
     graph.execute();
 
-    for (size_t ii = 0; ii < N; ii++) {
-        for (size_t jj = 0; jj < N; jj++) {
-            REQUIRE_THAT(F(ii, jj), Catch::Matchers::WithinRel(F_ref(ii, jj), 1e-10));
-        }
-    }
+    einsums::testing::require_tensors_close(F, F_ref);
 }
 
 TEST_CASE("cg::parallel_for - replay", "[ComputeGraph][ParallelFor]") {
@@ -131,12 +127,7 @@ TEST_CASE("cg::parallel_for + einsum + parallel_reduce in one graph", "[ComputeG
     for (size_t ii = 0; ii < N; ii++)
         for (size_t jj = 0; jj < N; jj++)
             J_ref(ii, jj) = D(ii, jj) * 2.0;
-    auto F_ref = create_zero_tensor<double>("F_ref", N, N);
-    reference_einsum("ij <- ik ; kj", &F_ref, J_ref, D);
-    double energy_ref = 0.0;
-    for (size_t ii = 0; ii < N; ii++)
-        for (size_t jj = 0; jj < N; jj++)
-            energy_ref += D(ii, jj) * F_ref(ii, jj);
+    auto const energy_ref = reference_einsum(" <- ij ; ij", D, reference_einsum("ij <- ik ; kj", J_ref, D));
 
     double    energy = 0.0;
     cg::Graph graph("full_pipeline");
@@ -156,7 +147,7 @@ TEST_CASE("cg::parallel_for + einsum + parallel_reduce in one graph", "[ComputeG
     REQUIRE(graph.num_nodes() == 3);
     graph.execute();
 
-    REQUIRE_THAT(energy, Catch::Matchers::WithinRel(energy_ref, 1e-10));
+    REQUIRE_THAT(energy, einsums::testing::close_to(energy_ref));
 }
 
 TEST_CASE("cg::parallel_for - outside capture executes immediately", "[ComputeGraph][ParallelFor]") {

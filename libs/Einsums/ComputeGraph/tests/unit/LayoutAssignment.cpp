@@ -22,6 +22,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 #include <complex>
@@ -186,11 +187,8 @@ TEMPLATE_LIST_TEST_CASE("LayoutAssignment - the answer does not change", "[Compu
     CHECK(norm_relative_gap(by_hand, plain) <= re_associating_bound<T>());
 
     // And against the naive oracle, so the three agreeing is not the engine agreeing with itself.
-    RuntimeTensor<T> W = create_zero_tensor<T>("W", kI, kJ, kX);
-    RuntimeTensor<T> R = create_zero_tensor<T>("R", kI, kX, kY);
-    testing::reference_einsum("i,j,x <- i,k ; k,x,j", &W, A, B);
-    testing::reference_einsum("i,x,y <- i,j,x ; j,y", &R, W, D);
-    CHECK(norm_relative_gap(plain, R) <= re_associating_bound<T>());
+    auto const W = testing::reference_einsum("i,j,x <- i,k ; k,x,j", A, B);
+    CHECK_THAT(plain, testing::close_to(testing::reference_einsum("i,x,y <- i,j,x ; j,y", W, D)));
 }
 
 TEMPLATE_LIST_TEST_CASE("LayoutAssignment - the chosen order is already the best one", "[ComputeGraph][LayoutAssignment]",

@@ -45,6 +45,7 @@
 #include <Einsums/Profile/Profile.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <fmt/format.h>
 
@@ -231,19 +232,13 @@ Case toy_version(Case const &c) {
 }
 
 template <typename T>
-double toy_deviation(Case const &c) {
+einsums::testing::TensorComparison toy_check(Case const &c) {
     Case const       toy  = toy_version(c);
     auto const       spec = spec_of(toy);
     RuntimeTensor<T> A = operand<T>(toy.a_idx, toy.extent, 3), B = operand<T>(toy.b_idx, toy.extent, 7);
-    RuntimeTensor<T> C = operand<T>(toy.c_idx, toy.extent, 11), want = operand<T>(toy.c_idx, toy.extent, 11);
+    RuntimeTensor<T> C = operand<T>(toy.c_idx, toy.extent, 11);
     cg::einsum(cg::EinsumFormatString(std::string_view{spec}), T{0}, &C, T{1}, A, B);
-    einsums::testing::reference_einsum(spec, &want, A, B);
-    double worst = 0;
-    for (size_t i = 0; i < C.size(); ++i) {
-        double const scale = std::max(1.0, std::abs(static_cast<double>(want.data()[i])));
-        worst              = std::max(worst, std::abs(static_cast<double>(C.data()[i]) - static_cast<double>(want.data()[i])) / scale);
-    }
-    return worst;
+    return einsums::testing::compare_tensors(C, einsums::testing::reference_einsum(spec, A, B));
 }
 
 template <typename T>
@@ -252,11 +247,11 @@ void run_case(Case const &c, int reps, int threads, CacheTrasher &trash) {
         fmt::format("tcb {} {} {}{}", c.group, c.name, c.precision, threads == 1 ? std::string{} : fmt::format(" threads={}", threads));
     WAGGLE_ZONE_DYNAMIC(label); // the zone the annotations below attach to
 
-    double const deviation = toy_deviation<T>(c);
-    INFO(label << ": toy-extent deviation " << deviation);
-    CHECK(deviation < 1e-4); // loose enough for a different summation order, tight enough to catch a wrong contraction
-    if (!(deviation < 1e-4)) {
-        fmt::println("[TCB] {:<44} FAILED verification (deviation {:.2e}); not timed", label, deviation);
+    auto const check = toy_check<T>(c);
+    INFO(label << ": toy-extent check: " << check.describe());
+    CHECK(check.close());
+    if (!check.close()) {
+        fmt::println("[TCB] {:<44} FAILED verification ({}); not timed", label, check.describe());
         return;
     }
 

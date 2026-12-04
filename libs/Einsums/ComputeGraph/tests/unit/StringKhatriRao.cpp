@@ -12,6 +12,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <complex>
 #include <stdexcept>
@@ -32,6 +33,27 @@ void check_close(T got, T want) {
     CHECK(std::abs(got - want) <= tolerance<T> * (1.0 + std::abs(want)));
 }
 
+/// KR, whose row merges (i, m) and whose column merges the shared indices, seen with those indices
+/// apart, through KR's own strides, so it can be compared with the reference element for element.
+template <typename T>
+einsums::detail::TensorImpl<T> unmerged(einsums::detail::TensorImpl<T> const &kr, std::vector<std::size_t> const &row,
+                                        std::vector<std::size_t> const &col) {
+    std::vector<std::size_t> dims, strides;
+    std::size_t              step = kr.stride(0);
+    for (std::size_t const d : row) {
+        dims.push_back(d);
+        strides.push_back(step);
+        step *= d;
+    }
+    step = kr.stride(1);
+    for (std::size_t const d : col) {
+        dims.push_back(d);
+        strides.push_back(step);
+        step *= d;
+    }
+    return {const_cast<T *>(kr.data()), dims, strides};
+}
+
 } // namespace
 
 TEMPLATE_TEST_CASE("khatri_rao - one shared index is the column-wise Kronecker product", "[ComputeGraph][khatri-rao]", float, double,
@@ -44,15 +66,7 @@ TEMPLATE_TEST_CASE("khatri_rao - one shared index is the column-wise Kronecker p
     REQUIRE(KR.dim(0) == I * M);
     REQUIRE(KR.dim(1) == R);
 
-    auto expected = create_zero_tensor<TestType>("expected", I, M, R);
-    reference_einsum("imr <- ir ; mr", &expected, A, B);
-    for (size_t i = 0; i < I; ++i) {
-        for (size_t m = 0; m < M; ++m) {
-            for (size_t r = 0; r < R; ++r) {
-                check_close(KR(i + I * m, r), expected(i, m, r));
-            }
-        }
-    }
+    einsums::testing::require_tensors_close(unmerged(KR.impl(), {I, M}, {R}), reference_einsum("imr <- ir ; mr", A, B));
 }
 
 TEST_CASE("khatri_rao - index lists follow the einsum operand grammar", "[ComputeGraph][khatri-rao]") {
@@ -81,17 +95,7 @@ TEMPLATE_LIST_TEST_CASE("khatri_rao - the general form", "[ComputeGraph][khatri-
         REQUIRE(KR.dim(0) == I * M);
         REQUIRE(KR.dim(1) == R * S);
 
-        auto expected = create_zero_tensor<T>("expected", I, M, R, S);
-        reference_einsum("imrs <- irs ; mrs", &expected, A, B);
-        for (size_t i = 0; i < I; ++i) {
-            for (size_t m = 0; m < M; ++m) {
-                for (size_t r = 0; r < R; ++r) {
-                    for (size_t s = 0; s < S; ++s) {
-                        check_close(KR(i + I * m, r + R * s), expected(i, m, r, s));
-                    }
-                }
-            }
-        }
+        einsums::testing::require_tensors_close(unmerged(KR.impl(), {I, M}, {R, S}), reference_einsum("imrs <- irs ; mrs", A, B));
     }
 
     SECTION("no shared index is the outer product, as one column") {
