@@ -38,6 +38,15 @@ void require_close(Tensor<T, 2> const &got, Tensor<T, 2> const &ref) {
     einsums::testing::require_tensors_close(got, ref, {.rtol = tol<T>(), .atol = tol<T>()});
 }
 
+/// The reference result of a product of two @p T matrices.
+template <typename T>
+using RefOf = decltype(reference_einsum("ij <- ik ; kj", std::declval<Tensor<T, 2> const &>(), std::declval<Tensor<T, 2> const &>()));
+
+template <typename T, typename W>
+void require_close(Tensor<T, 2> const &got, testing::ReferenceResult<W> const &ref) {
+    einsums::testing::require_tensors_close(got, ref);
+}
+
 template <typename T>
 T pf(double re, double im) {
     return testing::prefactor<T>(re, im);
@@ -58,10 +67,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: two independent GEMMs collapse into one B
     auto             A2 = create_random_tensor<T>("A2", M, K);
     auto             B2 = create_random_tensor<T>("B2", K, N);
 
-    auto C1_ref = create_zero_tensor<T>("C1_ref", M, N);
-    auto C2_ref = create_zero_tensor<T>("C2_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &C1_ref, A1, B1);
-    reference_einsum("ij <- ik ; kj", &C2_ref, A2, B2);
+    auto const C1_ref = reference_einsum("ij <- ik ; kj", A1, B1);
+    auto const C2_ref = reference_einsum("ij <- ik ; kj", A2, B2);
 
     auto      C1 = create_zero_tensor<T>("C1", M, N);
     auto      C2 = create_zero_tensor<T>("C2", M, N);
@@ -98,7 +105,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: five GEMMs all batch together", "[Compute
     constexpr size_t M = 4, K = 6, N = 5;
     constexpr size_t BATCH = 5;
 
-    std::vector<Tensor<T, 2>> As, Bs, Cs, Refs;
+    std::vector<Tensor<T, 2>> As, Bs, Cs;
+    std::vector<RefOf<T>>     Refs;
     As.reserve(BATCH);
     Bs.reserve(BATCH);
     Cs.reserve(BATCH);
@@ -107,8 +115,7 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: five GEMMs all batch together", "[Compute
         As.push_back(create_random_tensor<T>(fmt::format("A{}", i), M, K));
         Bs.push_back(create_random_tensor<T>(fmt::format("B{}", i), K, N));
         Cs.push_back(create_zero_tensor<T>(fmt::format("C{}", i), M, N));
-        Refs.push_back(create_zero_tensor<T>(fmt::format("R{}", i), M, N));
-        reference_einsum("ij <- ik ; kj", &Refs[i], As[i], Bs[i]);
+        Refs.push_back(reference_einsum("ij <- ik ; kj", As[i], Bs[i]));
     }
 
     cg::Graph graph("batch5");
@@ -135,15 +142,13 @@ namespace {
 // Two same-shaped GEMMs of one element type, with their references.
 template <typename T>
 struct GemmPair {
-    Tensor<T, 2> A1, B1, C1, A2, B2, C2, R1, R2;
+    Tensor<T, 2> A1, B1, C1, A2, B2, C2;
+    RefOf<T>     R1, R2;
 
     explicit GemmPair(size_t n)
         : A1(create_random_tensor<T>("A1", n, n)), B1(create_random_tensor<T>("B1", n, n)), C1(create_zero_tensor<T>("C1", n, n)),
           A2(create_random_tensor<T>("A2", n, n)), B2(create_random_tensor<T>("B2", n, n)), C2(create_zero_tensor<T>("C2", n, n)),
-          R1(create_zero_tensor<T>("R1", n, n)), R2(create_zero_tensor<T>("R2", n, n)) {
-        reference_einsum("ij <- ik ; kj", &R1, A1, B1);
-        reference_einsum("ij <- ik ; kj", &R2, A2, B2);
-    }
+          R1(reference_einsum("ij <- ik ; kj", A1, B1)), R2(reference_einsum("ij <- ik ; kj", A2, B2)) {}
 
     void capture() {
         cg::einsum("ik;kj->ij", &C1, A1, B1);
@@ -257,10 +262,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: different alpha/beta do not batch", "[Com
             REQUIRE(graph.num_nodes() == 2);
 
             graph.execute();
-            auto R1 = create_zero_tensor<T>("R1", M, N);
-            auto R2 = create_zero_tensor<T>("R2", M, N);
-            reference_einsum("ij <- ik ; kj", T{0}, &R1, pf<T>(2.5, 0.3), A1, B1);
-            reference_einsum("ij <- ik ; kj", T{0}, &R2, pf<T>(2.5, -0.3), A2, B2);
+            auto const R1 = reference_einsum("ij <- ik ; kj", pf<T>(2.5, 0.3), A1, B1);
+            auto const R2 = reference_einsum("ij <- ik ; kj", pf<T>(2.5, -0.3), A2, B2);
             require_close(C1, R1);
             require_close(C2, R2);
         }
@@ -355,13 +358,13 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: batched result matches N-separate-GEMMs w
     T const          beta  = pf<T>(0.5, -0.2);
     T const          alpha = pf<T>(2.0, 0.7);
 
-    std::vector<Tensor<T, 2>> As, Bs, Cs, Refs;
+    std::vector<Tensor<T, 2>> As, Bs, Cs;
+    std::vector<RefOf<T>>     Refs;
     for (size_t i = 0; i < BATCH; i++) {
         As.push_back(create_random_tensor<T>(fmt::format("A{}", i), M, K));
         Bs.push_back(create_random_tensor<T>(fmt::format("B{}", i), K, N));
-        Cs.push_back(create_random_tensor<T>(fmt::format("C{}", i), M, N)); // pre-filled
-        Refs.emplace_back(Cs[i]);                                           // copy of initial C
-        reference_einsum("ij <- ik ; kj", beta, &Refs[i], alpha, As[i], Bs[i]);
+        Cs.push_back(create_random_tensor<T>(fmt::format("C{}", i), M, N));                  // pre-filled
+        Refs.push_back(reference_einsum("ij <- ik ; kj", beta, Cs[i], alpha, As[i], Bs[i])); // from the initial C
     }
 
     cg::Graph graph("beta");
@@ -400,10 +403,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: replay produces consistent results across
     auto [modified, _p] = graph.apply<cg::passes::GEMMBatching>();
     REQUIRE(modified);
 
-    auto R1 = create_zero_tensor<T>("R1", M, N);
-    auto R2 = create_zero_tensor<T>("R2", M, N);
-    reference_einsum("ij <- ik ; kj", &R1, A1, B1);
-    reference_einsum("ij <- ik ; kj", &R2, A2, B2);
+    auto const R1 = reference_einsum("ij <- ik ; kj", A1, B1);
+    auto const R2 = reference_einsum("ij <- ik ; kj", A2, B2);
 
     graph.execute();
     require_close(C1, R1);
@@ -478,10 +479,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching - profitability gate still batches small G
 
     graph.execute();
     // Numerics through the batched node.
-    auto C1_ref = create_zero_tensor<T>("C1ref", N, N);
-    auto C2_ref = create_zero_tensor<T>("C2ref", N, N);
-    reference_einsum("ij <- ik ; kj", &C1_ref, A1, B1);
-    reference_einsum("ij <- ik ; kj", &C2_ref, A2, B2);
+    auto const C1_ref = reference_einsum("ij <- ik ; kj", A1, B1);
+    auto const C2_ref = reference_einsum("ij <- ik ; kj", A2, B2);
     require_close(C1, C1_ref);
     require_close(C2, C2_ref);
 }
@@ -515,12 +514,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching - batched node placed before consumers of 
     graph.apply(pm);
     graph.execute();
 
-    Tensor<T, 2> C_ref("Cref", N, N);
-    C_ref.zero();
-    reference_einsum("ij <- ki ; kj", &C_ref, A, B);
-    Tensor<T, 2> D_ref("Dref", N, N);
-    D_ref.zero();
-    reference_einsum("ij <- ik ; kj", &D_ref, C_ref, E);
+    auto const C_ref = reference_einsum("ij <- ki ; kj", A, B);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", C_ref, E);
 
     require_close(C2, C_ref);
     require_close(D, D_ref);
@@ -552,12 +547,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching - interfering node between members disable
     pass.run(graph); // whether it batches is not the point; correctness is
     graph.execute();
 
-    Tensor<T, 2> C_ref("Cref", N, N);
-    C_ref.zero();
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    Tensor<T, 2> D_ref("Dref", N, N);
-    D_ref.zero();
-    reference_einsum("ij <- ik ; kj", &D_ref, C_ref, E);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", C_ref, E);
 
     require_close(C1, C_ref);
     require_close(C2, C_ref);
@@ -588,17 +579,16 @@ TEMPLATE_LIST_TEST_CASE("batched_gemm_blocked matches the list form", "[ComputeG
         b_list.push_back(&b_store[i]);
     }
 
-    // Reference: each member's product by the naive oracle, written into its column block.
-    RuntimeTensor<T> ref("ref", std::vector<size_t>{m, n * count});
-    ref.zero();
+    // Reference: each member's product by the naive oracle, compared with the column block it lands in.
+    std::vector<RefOf<T>> refs;
     for (size_t i = 0; i < count; ++i) {
-        RuntimeTensor<T> block("block", std::vector<size_t>{m, n});
-        block.zero();
-        reference_einsum("ij <- ik ; kj", &block, a_store[i], b_store[i]);
-        for (size_t e = 0; e < m * n; ++e) {
-            ref.data()[i * n * m + e] = block.data()[e];
-        }
+        refs.push_back(reference_einsum("ij <- ik ; kj", a_store[i], b_store[i]));
     }
+    auto const check_blocks = [&](RuntimeTensor<T> &got, auto const &want) {
+        for (size_t i = 0; i < count; ++i) {
+            einsums::testing::require_tensors_close(got(AllT{}, Range{i * n, (i + 1) * n}), want[i]);
+        }
+    };
 
     // Column block i of an (m, n*count) column-major tensor starts at i*n*m.
     std::vector<size_t> offsets;
@@ -619,18 +609,14 @@ TEMPLATE_LIST_TEST_CASE("batched_gemm_blocked matches the list form", "[ComputeG
             c_list.push_back(&v);
         }
         cg::batched_gemm(1.0, a_list, b_list, 0.0, c_list);
-        for (size_t i = 0; i < ref.size(); ++i) {
-            REQUIRE(close_to(got.data()[i], ref.data()[i]));
-        }
+        check_blocks(got, refs);
     }
 
     SECTION("eager") {
         RuntimeTensor<T> got("got", std::vector<size_t>{m, n * count});
         got.zero();
         cg::batched_gemm_blocked(1.0, a_list, b_list, 0.0, &got, offsets, m, n);
-        for (size_t i = 0; i < ref.size(); ++i) {
-            REQUIRE(close_to(got.data()[i], ref.data()[i]));
-        }
+        check_blocks(got, refs);
     }
 
     SECTION("captured, and it registers ONE output rather than one per member") {
@@ -643,9 +629,7 @@ TEMPLATE_LIST_TEST_CASE("batched_gemm_blocked matches the list form", "[ComputeG
         }
         REQUIRE(g.num_nodes() == 1);
         g.execute();
-        for (size_t i = 0; i < ref.size(); ++i) {
-            REQUIRE(close_to(got.data()[i], ref.data()[i]));
-        }
+        check_blocks(got, refs);
     }
 
     SECTION("beta accumulates, and the offsets need not be in order") {
@@ -662,13 +646,11 @@ TEMPLATE_LIST_TEST_CASE("batched_gemm_blocked matches the list form", "[ComputeG
         cg::batched_gemm_blocked(1.0, a_list, b_list, 1.0, &got, shuffled, m, n);
 
         // Member i landed on block perm[i], on top of the fill already there.
+        RuntimeTensor<T> fills("fills", std::vector<size_t>{m, n});
+        fills.set_all(fill);
         for (size_t i = 0; i < count; ++i) {
-            for (size_t c = 0; c < n; ++c) {
-                for (size_t r = 0; r < m; ++r) {
-                    T const expected = fill + ref.data()[i * n * m + c * m + r];
-                    REQUIRE(close_to(got.data()[perm[i] * n * m + c * m + r], expected));
-                }
-            }
+            einsums::testing::require_tensors_close(got(AllT{}, Range{perm[i] * n, (perm[i] + 1) * n}),
+                                                    testing::reference_permute("ij <- ij", T{1}, fills, T{1}, refs[i]));
         }
     }
 
@@ -709,10 +691,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: an operand BLAS cannot address as a matri
     REQUIRE(slice0.stride(0) != 1);
     REQUIRE(slice1.stride(0) == slice0.stride(0));
 
-    auto C1_ref = create_zero_tensor<T>("C1_ref", M, N);
-    auto C2_ref = create_zero_tensor<T>("C2_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &C1_ref, slice0, B1);
-    reference_einsum("ij <- ik ; kj", &C2_ref, slice1, B2);
+    auto const C1_ref = reference_einsum("ij <- ik ; kj", slice0, B1);
+    auto const C2_ref = reference_einsum("ij <- ik ; kj", slice1, B2);
 
     auto      C1 = create_zero_tensor<T>("C1", M, N);
     auto      C2 = create_zero_tensor<T>("C2", M, N);
@@ -748,10 +728,8 @@ TEMPLATE_LIST_TEST_CASE("GEMMBatching: members hoisted out of a loop body are ba
     auto             B1 = create_random_tensor<T>("B1", K, N);
     auto             B2 = create_random_tensor<T>("B2", K, N);
 
-    auto C1_ref = create_zero_tensor<T>("C1_ref", M, N);
-    auto C2_ref = create_zero_tensor<T>("C2_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &C1_ref, A, B1);
-    reference_einsum("ij <- ik ; kj", &C2_ref, A, B2);
+    auto const C1_ref = reference_einsum("ij <- ik ; kj", A, B1);
+    auto const C2_ref = reference_einsum("ij <- ik ; kj", A, B2);
 
     auto      C1 = create_zero_tensor<T>("C1", M, N);
     auto      C2 = create_zero_tensor<T>("C2", M, N);
