@@ -12,6 +12,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 
@@ -75,9 +76,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - absorbs into einsum", "[ComputeGraph]
     auto    B = create_random_tensor<T>("B", 3, 5);
     auto    C = create_random_tensor<T>("C", 4, 5);
 
-    auto C_ref = Tensor<T, 2>(C);
-    linear_algebra::scale(s, &C_ref);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
+    // The scale is overwritten: the einsum stores with a zero C prefactor.
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("absorb_einsum");
     {
@@ -104,12 +104,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - absorbs into einsum", "[ComputeGraph]
     REQUIRE(cg::as<T>(desc->c_prefactor) == T{0});
 
     graph.execute();
-
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - absorbs into permute", "[ComputeGraph][Passes]", testing::AllScalarTypes) {
@@ -118,9 +113,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - absorbs into permute", "[ComputeGraph
     auto    A = create_random_tensor<T>("A", 4, 6);
     auto    C = create_random_tensor<T>("C", 6, 4);
 
-    auto C_ref = Tensor<T, 2>(C);
-    linear_algebra::scale(s, &C_ref);
-    reference_permute("ji <- ij", 0.0, &C_ref, 1.0, A);
+    auto const C_ref = reference_permute("ji <- ij", A); // the scale is overwritten
 
     cg::Graph graph("absorb_permute");
     {
@@ -135,12 +128,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - absorbs into permute", "[ComputeGraph
     REQUIRE(pass.num_absorbed() == 1);
 
     graph.execute();
-
-    for (size_t ii = 0; ii < 6; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - no fold into an accumulating permute", "[ComputeGraph][Passes]", testing::AllScalarTypes) {
@@ -209,8 +197,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds scale into a sole einsum operan
     auto E = create_random_tensor<T>("E", 4, 4);
 
     // Oracle computed eagerly (C is still its original value here).
-    auto D_ref = create_zero_tensor<T>("Dref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 0.0, &D_ref, s, E, C);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", s, E, C);
 
     cg::Graph graph("sa_fold_operand");
     {
@@ -225,11 +212,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds scale into a sole einsum operan
     REQUIRE(graph.apply<cg::passes::ScaleAbsorption>().first);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(D(ii, jj) - D_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(D, D_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a loop body reading the scaled tensor keeps the scale", "[ComputeGraph][Passes][ControlFlow]",
@@ -288,10 +271,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a conditional that may overwrite the 
     auto D = create_zero_tensor<T>("D", 4, 4);
     auto E = create_random_tensor<T>("E", 4, 4);
 
-    auto C_ref = Tensor<T, 2>(C);
-    linear_algebra::scale(s, &C_ref);
-    auto D_ref = create_zero_tensor<T>("Dref", 4, 4);
-    reference_einsum("ij <- ik ; kj", 0.0, &D_ref, 1.0, E, C_ref);
+    auto const C_ref = reference_permute("ij <- ij", T{0}, C, s, C);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", E, C_ref);
 
     cg::Graph graph("sa_conditional_writer");
     {
@@ -309,12 +290,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a conditional that may overwrite the 
     CHECK_FALSE(modified);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < tol<T>());
-            REQUIRE(std::abs(D(ii, jj) - D_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
+    einsums::testing::require_tensors_close(D, D_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - two readers with no overwrite keeps the scale", "[ComputeGraph][Passes]",
@@ -356,10 +333,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds into every reader of the scaled
     auto D1 = create_zero_tensor<T>("D1", 4, 5);
     auto D2 = create_zero_tensor<T>("D2", 4, 5);
 
-    auto D1_ref = create_zero_tensor<T>("D1ref", 4, 5);
-    auto D2_ref = create_zero_tensor<T>("D2ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 0.0, &D1_ref, s, E1, C);
-    reference_einsum("ij <- ik ; kj", 0.0, &D2_ref, s, E2, C);
+    auto const D1_ref = reference_einsum("ij <- ik ; kj", s, E1, C);
+    auto const D2_ref = reference_einsum("ij <- ik ; kj", s, E2, C);
 
     cg::Graph graph("sa_fold_all_readers");
     {
@@ -373,12 +348,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds into every reader of the scaled
     REQUIRE(graph.apply<cg::passes::ScaleAbsorption>().first);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(D1(ii, jj) - D1_ref(ii, jj)) < tol<T>());
-            REQUIRE(std::abs(D2(ii, jj) - D2_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(D1, D1_ref);
+    einsums::testing::require_tensors_close(D2, D2_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds into an axpby source prefactor", "[ComputeGraph][Passes]", testing::AllScalarTypes) {
@@ -422,9 +393,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds into an accumulating einsum des
     auto B = create_random_tensor<T>("B", 3, 5);
     auto C = create_random_tensor<T>("C", 4, 5);
 
-    auto C_ref = Tensor<T, 2>(C);
-    linear_algebra::scale(s, &C_ref);
-    reference_einsum("ij <- ik ; kj", 1.0, &C_ref, 1.0, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T{1}, reference_permute("ij <- ij", T{0}, C, s, C), T{1}, A, B);
 
     cg::Graph graph("sa_fold_accumulator");
     {
@@ -436,9 +405,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds into an accumulating einsum des
     REQUIRE(graph.apply<cg::passes::ScaleAbsorption>().first);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < tol<T>());
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - folds into an accumulating axpby destination", "[ComputeGraph][Passes]",
@@ -483,10 +450,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - one reader that cannot take the facto
     auto D = create_zero_tensor<T>("D", 4, 5);
     auto P = create_zero_tensor<T>("P", 5, 4);
 
-    auto C_scaled = Tensor<T, 2>(C);
-    linear_algebra::scale(s, &C_scaled);
-    auto D_ref = create_zero_tensor<T>("Dref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 0.0, &D_ref, 1.0, E, C_scaled);
+    auto const C_scaled = reference_permute("ij <- ij", T{0}, C, s, C);
+    auto const D_ref    = reference_einsum("ij <- ik ; kj", E, C_scaled);
 
     cg::Graph graph("sa_unfoldable_reader");
     {
@@ -501,12 +466,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - one reader that cannot take the facto
     CHECK_FALSE(modified);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(D(ii, jj) - D_ref(ii, jj)) < tol<T>());
-            REQUIRE(std::abs(P(jj, ii) - C_scaled(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(D, D_ref);
+    einsums::testing::require_tensors_close(P, reference_permute("ji <- ij", C_scaled));
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - does not fold when the scaled value stays live", "[ComputeGraph][Passes]",
@@ -568,13 +529,10 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a complex scale factor is kept rather
     auto X = create_random_tensor<T>("X", 4, 5);
     auto D = create_zero_tensor<T>("D", 4, 5);
 
-    auto C_scaled = Tensor<T, 2>(C);
+    auto C_scaled = Tensor<T, 2>(C); // an input of the graph below
     linear_algebra::scale(s, &C_scaled);
-    auto D_ref = create_zero_tensor<T>("Dref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 0.0, &D_ref, 1.0, E, C_scaled);
-    auto X_ref = Tensor<T, 2>(X);
-    linear_algebra::scale(s, &X_ref);
-    linear_algebra::axpy(2.0, C_scaled, &X_ref);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", E, reference_permute("ij <- ij", T{0}, C, s, C));
+    auto const X_ref = reference_permute("ij <- ij", s, X, T{2}, C_scaled);
 
     cg::Graph graph("sa_complex_factor");
     {
@@ -591,12 +549,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a complex scale factor is kept rather
     CHECK(pass.num_absorbed() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(D(ii, jj) - D_ref(ii, jj)) < tol<T>());
-            REQUIRE(std::abs(X(ii, jj) - X_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(D, D_ref);
+    einsums::testing::require_tensors_close(X, X_ref);
 }
 
 TEST_CASE("ScaleAbsorption - empty graph", "[ComputeGraph][Passes]") {
@@ -629,11 +583,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption in Pipeline loop", "[ComputeGraph][Pass
     auto    B = create_random_tensor<T>("B", 3, 3);
     auto    C = create_zero_tensor<T>("C", 3, 3);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 3, 3);
-    for (int iter = 0; iter < 3; iter++) {
-        linear_algebra::scale(s, &C_ref);
-        reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
-    }
+    // Every iteration overwrites C, so the scale before each never reaches the result.
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Pipeline pipeline("fuse_loop");
     {
@@ -648,12 +599,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption in Pipeline loop", "[ComputeGraph][Pass
     pipeline.apply(pm);
 
     pipeline.execute();
-
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - rank-3 batched einsum", "[ComputeGraph][Passes][HigherRank]", testing::AllScalarTypes) {
@@ -665,9 +611,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - rank-3 batched einsum", "[ComputeGrap
     auto B = create_random_tensor<T>("B", 5, 6, 4);
     auto C = create_random_tensor<T>("C", 3, 6, 4);
 
-    auto C_ref = Tensor<T, 3>(C);
-    linear_algebra::scale(s, &C_ref);
-    reference_einsum("ijb <- ikb ; kjb", 0.0, &C_ref, 1.0, A, B);
+    auto const C_ref = reference_einsum("ijb <- ikb ; kjb", A, B); // the scale is overwritten
 
     cg::Graph graph("sa_rank3_batched");
     {
@@ -687,13 +631,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - rank-3 batched einsum", "[ComputeGrap
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 6; jj++) {
-            for (size_t bb = 0; bb < 4; bb++) {
-                REQUIRE(std::abs(C(ii, jj, bb) - C_ref(ii, jj, bb)) < tol<T>());
-            }
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - rank-4 scale into permute", "[ComputeGraph][Passes][HigherRank]", testing::AllScalarTypes) {
@@ -702,11 +640,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - rank-4 scale into permute", "[Compute
     auto    A = create_random_tensor<T>("A", 3, 4, 5, 6);
     auto    C = create_random_tensor<T>("C", 6, 5, 4, 3);
 
-    auto C_ref = Tensor<T, 4>(C);
-    linear_algebra::scale(s, &C_ref);
-    {
-        reference_permute("lkji <- ijkl", 0.0, &C_ref, 1.0, A);
-    }
+    auto const C_ref = reference_permute("lkji <- ijkl", A); // the scale is overwritten
 
     cg::Graph graph("sa_rank4_permute");
     {
@@ -722,15 +656,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - rank-4 scale into permute", "[Compute
 
     graph.execute();
 
-    for (size_t aa = 0; aa < 6; aa++) {
-        for (size_t bb = 0; bb < 5; bb++) {
-            for (size_t cc = 0; cc < 4; cc++) {
-                for (size_t dd = 0; dd < 3; dd++) {
-                    REQUIRE(std::abs(C(aa, bb, cc, dd) - C_ref(aa, bb, cc, dd)) < tol<T>());
-                }
-            }
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 // The operand fold removes a writer and compensates the reader, declaring the
@@ -853,13 +779,8 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a slice view READING the scaled store
     auto A  = create_random_tensor<T>("A", N, N);
     auto B  = create_random_tensor<T>("B", N, N);
 
-    auto T_scaled = Tensor<T, 2>(St);
-    linear_algebra::scale(s, &T_scaled);
-    auto D_ref = create_zero_tensor<T>("Dref", M, M);
-    {
-        auto slice_ref = T_scaled(Range{0, M}, Range{0, M});
-        reference_einsum("ij <- ik ; kj", 0.0, &D_ref, 1.0, E, slice_ref);
-    }
+    auto const St_slice = Tensor<T, 2>(St(Range{0, M}, Range{0, M}));
+    auto const D_ref    = reference_einsum("ij <- ik ; kj", E, reference_permute("ij <- ij", T{0}, St_slice, s, St_slice));
 
     cg::Graph graph("sa_view_reader");
     {
@@ -877,11 +798,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a slice view READING the scaled store
     CHECK(pass->num_absorbed() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < M; ii++) {
-        for (size_t jj = 0; jj < M; jj++) {
-            REQUIRE(std::abs(D(ii, jj) - D_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(D, D_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - a grouped axpby over slice views keeps the scale", "[ComputeGraph][Passes]",
@@ -988,8 +905,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - the documented operand fold still fir
     auto U = create_random_tensor<T>("U", 4, 5);
     auto V = create_random_tensor<T>("V", 4, 2);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, s, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", s, A, B);
 
     cg::Graph graph("sa_fold_beside_unrelated_views");
     {
@@ -1008,11 +924,7 @@ TEMPLATE_LIST_TEST_CASE("ScaleAbsorption - the documented operand fold still fir
     CHECK(pass->num_absorbed() == 1);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 // `Y *= s` followed by `Y += a*X` is the accumulator fold: the scale is not
