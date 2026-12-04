@@ -12,6 +12,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -278,8 +279,8 @@ TEMPLATE_TEST_CASE("reference einsum - agrees with the templated engine", "[Test
 
 TEMPLATE_TEST_CASE("reference einsum - agrees with the templated engine on a dot product", "[Testing][ReferenceEinsum]", float, double,
                    std::complex<float>, std::complex<double>) {
-    // The templated engine writes a spec with no output letters into a scalar; the reference into a
-    // one-element tensor.
+    // The templated engine writes a spec with no output letters into a scalar; the reference takes
+    // its start from a one-element tensor, which a scalar output accepts as its C0.
     using namespace einsums::index;
     using einsums::Indices;
     using T          = TestType;
@@ -292,8 +293,7 @@ TEMPLATE_TEST_CASE("reference einsum - agrees with the templated engine on a dot
     auto d      = einsums::create_zero_tensor<T>("d", 1);
     d(0)        = scalar;
     einsums::tensor_algebra::einsum(c_pf, Indices{}, &scalar, ab_pf, Indices{i}, x, Indices{i}, y);
-    reference_einsum(" <- i ; i", c_pf, &d, ab_pf, x, y);
-    CHECK_THAT(scalar, einsums::CheckWithinMagnitude(d(0), static_cast<double>(std::abs(d(0)))));
+    CHECK_THAT(scalar, einsums::testing::close_to(reference_einsum(" <- i ; i", c_pf, d, ab_pf, x, y)));
 }
 
 // ── The reference permute ───────────────────────────────────────────────────

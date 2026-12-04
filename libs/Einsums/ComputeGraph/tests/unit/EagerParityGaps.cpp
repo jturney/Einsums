@@ -34,6 +34,11 @@ double default_tol() {
     return std::max(1e-10, 100.0 * std::numeric_limits<RemoveComplexT<T>>::epsilon());
 }
 
+template <typename T, size_t Rank, typename W>
+void require_close(Tensor<T, Rank> const &got, testing::ReferenceResult<W> const &want) {
+    einsums::testing::require_tensors_close(got, want);
+}
+
 template <typename T, size_t Rank>
 void require_close(Tensor<T, Rank> const &got, Tensor<T, Rank> const &want, double tol = default_tol<T>()) {
     einsums::testing::require_tensors_close(got, want, {.rtol = tol, .atol = tol});
@@ -66,8 +71,7 @@ TEMPLATE_LIST_TEST_CASE("cg parity - Hadamard diagonal outer ij<-ii;jj", "[Compu
     auto             A = create_random_tensor<T>("A", N, N);
     auto             B = create_random_tensor<T>("B", N, N);
 
-    auto C_ref = create_zero_tensor<T>("Cr", N, N);
-    reference_einsum("ij <- ii ; jj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ii ; jj", A, B);
 
     auto      C_graph = create_zero_tensor<T>("Cg", N, N);
     cg::Graph graph("hadamard_ii_jj");
@@ -87,8 +91,7 @@ TEMPLATE_LIST_TEST_CASE("cg parity - Hadamard rank-3 operands ij<-iij;jji", "[Co
     auto             A = create_random_tensor<T>("A", N, N, N);
     auto             B = create_random_tensor<T>("B", N, N, N);
 
-    auto C_ref = create_zero_tensor<T>("Cr", N, N);
-    reference_einsum("ij <- iij ; jji", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- iij ; jji", A, B);
 
     auto      C_graph = create_zero_tensor<T>("Cg", N, N);
     cg::Graph graph("hadamard_iij_jji");
@@ -108,8 +111,7 @@ TEMPLATE_LIST_TEST_CASE("cg parity - Hadamard repeated output index iji<-iji;jij
     auto             A = create_random_tensor<T>("A", N, N, N);
     auto             B = create_random_tensor<T>("B", N, N, N);
 
-    auto C_ref = create_zero_tensor<T>("Cr", N, N, N);
-    reference_einsum("iji <- iji ; jij", &C_ref, A, B);
+    auto const C_ref = reference_einsum("iji <- iji ; jij", A, B);
 
     auto      C_graph = create_zero_tensor<T>("Cg", N, N, N);
     cg::Graph graph("hadamard_iji");
@@ -129,8 +131,7 @@ TEMPLATE_LIST_TEST_CASE("cg parity - Hadamard diagonal accumulation ii<-ijk;jik"
     auto             A = create_random_tensor<T>("A", N, N, N);
     auto             B = create_random_tensor<T>("B", N, N, N);
 
-    auto C_ref = create_zero_tensor<T>("Cr", N, N);
-    reference_einsum("ii <- ijk ; jik", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ii <- ijk ; jik", A, B);
 
     auto      C_graph = create_zero_tensor<T>("Cg", N, N);
     cg::Graph graph("hadamard_ii_sum");
@@ -235,8 +236,7 @@ TEMPLATE_TEST_CASE("cg parity - Khatri-Rao einsum imr<-ir;mr", "[ComputeGraph][E
     auto             T_op = create_random_tensor<TestType>("T", I_dim, R_dim);
     auto             U_op = create_random_tensor<TestType>("U", M_dim, R_dim);
 
-    auto C_ref = create_zero_tensor<TestType>("Cr", I_dim, M_dim, R_dim);
-    reference_einsum("IMr <- Ir ; Mr", &C_ref, T_op, U_op);
+    auto const C_ref = reference_einsum("IMr <- Ir ; Mr", T_op, U_op);
 
     auto      C_graph = create_zero_tensor<TestType>("Cg", I_dim, M_dim, R_dim);
     cg::Graph graph("khatri_rao");
@@ -246,11 +246,7 @@ TEMPLATE_TEST_CASE("cg parity - Khatri-Rao einsum imr<-ir;mr", "[ComputeGraph][E
     }
     graph.execute();
 
-    double const tol = std::is_same_v<TestType, float> ? 1e-5 : 1e-10;
-    auto const   n   = C_graph.size();
-    for (size_t flat = 0; flat < n; ++flat) {
-        REQUIRE(std::abs(C_graph.data()[flat] - C_ref.data()[flat]) <= tol * (1.0 + std::abs(C_ref.data()[flat])));
-    }
+    einsums::testing::require_tensors_close(C_graph, C_ref);
 }
 
 // ---------------------------------------------------------------------------
@@ -284,8 +280,7 @@ TEMPLATE_LIST_TEST_CASE("cg parity - outer product contiguous control ijk<-ij;k"
     auto A  = create_random_tensor<T>("A", 3, 4);
     auto B  = create_random_tensor<T>("B", 5);
 
-    auto C_ref = create_zero_tensor<T>("Cr", 3, 4, 5);
-    reference_einsum("ijk <- ij ; k", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ijk <- ij ; k", A, B);
 
     auto      C_graph = create_zero_tensor<T>("Cg", 3, 4, 5);
     cg::Graph graph("outer_contig");
@@ -481,8 +476,7 @@ TEMPLATE_LIST_TEST_CASE("cg aliasing - A and B sharing a tensor is allowed", "[C
     using T = TestType;
     auto A  = create_random_tensor<T>("A", 3, 3);
 
-    auto expected = create_zero_tensor<T>("E", 3, 3);
-    reference_einsum("ij <- ik ; kj", &expected, A, A);
+    auto const expected = reference_einsum("ij <- ik ; kj", A, A);
 
     auto      C = create_zero_tensor<T>("C", 3, 3);
     cg::Graph graph("alias_ab");
@@ -795,10 +789,7 @@ TEMPLATE_LIST_TEST_CASE("cg dispatch route - every route in the cascade fires wh
         // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
         cg::einsum("ij <- ij ; ji", T{0.5}, &C, T{2.0}, A, B);
         CHECK(route() == "direct_product_permuted_runtime");
-        reference_einsum("ij <- ij ; ji", T{0.5}, &want, T{2.0}, A, B);
-        for (size_t n = 0; n < C.size(); n++) {
-            CHECK(std::abs(C.data()[n] - want.data()[n]) <= tol * (1.0 + std::abs(want.data()[n])));
-        }
+        CHECK_THAT(C, testing::close_to(reference_einsum("ij <- ij ; ji", T{0.5}, want, T{2.0}, A, B)));
     }
 
     SECTION("elementwise at rank 3, both operands permuted, runtime rank") {
@@ -810,10 +801,7 @@ TEMPLATE_LIST_TEST_CASE("cg dispatch route - every route in the cascade fires wh
         // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
         cg::einsum("ijk <- kij ; jki", T{0.5}, &C, T{2.0}, A, B);
         CHECK(route() == "direct_product_permuted_runtime");
-        reference_einsum("ijk <- kij ; jki", T{0.5}, &want, T{2.0}, A_t, B_t);
-        for (size_t n = 0; n < want.size(); n++) {
-            CHECK(std::abs(C.data()[n] - want.data()[n]) <= tol * (1.0 + std::abs(want.data()[n])));
-        }
+        CHECK_THAT(C, testing::close_to(reference_einsum("ijk <- kij ; jki", T{0.5}, want, T{2.0}, A_t, B_t)));
     }
 
     // A diagonal of extent 1 folds to a matrix whose major axis carries its parent's stride, which
@@ -826,8 +814,7 @@ TEMPLATE_LIST_TEST_CASE("cg dispatch route - every route in the cascade fires wh
         // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
         cg::einsum("i <- j ; iij", T{0.5}, &C, T{2.0}, A, B);
         CHECK(route() == "diagonal:gemv_vec_mat_runtime");
-        reference_einsum("i <- j ; iij", T{0.5}, &want, T{2.0}, A, B);
-        CHECK(std::abs(C.data()[0] - want.data()[0]) <= tol * (1.0 + std::abs(want.data()[0])));
+        CHECK_THAT(C, testing::close_to(reference_einsum("i <- j ; iij", T{0.5}, want, T{2.0}, A, B)));
     }
 
     // A scalar output through a folded diagonal and a lone letter: the fold hands the rest of the cascade
@@ -840,8 +827,7 @@ TEMPLATE_LIST_TEST_CASE("cg dispatch route - every route in the cascade fires wh
         // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
         cg::einsum(" <- ij ; llji", T{2.0}, &C, T{0.5}, A, B);
         CHECK(route() == "diagonal:lone_reduced:generic_loop");
-        reference_einsum(" <- ij ; llji", T{2.0}, &want, T{0.5}, A, B);
-        CHECK(std::abs(C.data()[0] - want.data()[0]) <= tol * (1.0 + std::abs(want.data()[0])));
+        CHECK_THAT(C, testing::close_to(reference_einsum(" <- ij ; llji", T{2.0}, want, T{0.5}, A, B)));
     }
 
     SECTION("conjugated full contraction") {
@@ -958,11 +944,7 @@ TEMPLATE_LIST_TEST_CASE("cg dispatch route - every route in the cascade fires wh
         cg::einsum("i <- conj(ij) ; j", &w, A, v);
         CHECK(route() == (IsComplexV<T> ? "packed_gemm" : "gemv_mat_vec_runtime"));
 
-        auto want = create_zero_tensor<T>("want", 4);
-        reference_einsum("i <- ij ; j", T{0}, &want, T{1}, A, v, IsComplexV<T>, false);
-        for (size_t i = 0; i < 4; i++) {
-            CHECK(std::abs(w(i) - want(i)) <= tol * (1.0 + std::abs(want(i))));
-        }
+        CHECK_THAT(w, testing::close_to(reference_einsum("i <- ij ; j", T{1}, A, v, IsComplexV<T>, false)));
     }
 
     SECTION("conjugated gemm reaches PackedGemm, or plain GEMM on a real type") {
@@ -973,13 +955,7 @@ TEMPLATE_LIST_TEST_CASE("cg dispatch route - every route in the cascade fires wh
         cg::einsum("ij <- conj(ik) ; conj(kj)", &C, A, B);
         CHECK(route() == (IsComplexV<T> ? "packed_gemm" : "gemm_direct_runtime"));
 
-        auto want = create_zero_tensor<T>("want", 4, 5);
-        reference_einsum("ij <- ik ; kj", T{0}, &want, T{1}, A, B, IsComplexV<T>, IsComplexV<T>);
-        for (size_t i = 0; i < 4; i++) {
-            for (size_t j = 0; j < 5; j++) {
-                CHECK(std::abs(C(i, j) - want(i, j)) <= tol * (1.0 + std::abs(want(i, j))));
-            }
-        }
+        CHECK_THAT(C, testing::close_to(reference_einsum("ij <- ik ; kj", T{1}, A, B, IsComplexV<T>, IsComplexV<T>)));
     }
 
     SECTION("generic_loop") {
@@ -1008,8 +984,7 @@ TEMPLATE_LIST_TEST_CASE("cg parity - sort-gemm batch scrambled pilj<-pjki;plk", 
     auto         A = create_random_tensor<T>("A", dp, dj, dk, di);
     auto         B = create_random_tensor<T>("B", dp, dl, dk);
 
-    auto C_ref = create_zero_tensor<T>("Cr", dp, di, dl, dj);
-    reference_einsum("pilj <- pjki ; plk", &C_ref, A, B);
+    auto const C_ref = reference_einsum("pilj <- pjki ; plk", A, B);
 
     auto      C_graph = create_zero_tensor<T>("Cg", dp, di, dl, dj);
     cg::Graph graph("sort_gemm_scrambled");
@@ -1029,8 +1004,7 @@ TEMPLATE_LIST_TEST_CASE("cg parity - sort-gemm combined conjugation ilj<-conj(jk
     auto         A = create_random_tensor<T>("A", dj, dk, di);
     auto         B = create_random_tensor<T>("B", dl, dk);
 
-    auto C_ref = create_zero_tensor<T>("Cr", di, dl, dj);
-    reference_einsum("ilj <- jki ; lk", T{0.0}, &C_ref, T{1.0}, A, B, true, true);
+    auto const C_ref = reference_einsum("ilj <- jki ; lk", T{1}, A, B, true, true);
 
     auto      C_graph = create_zero_tensor<T>("Cg", di, dl, dj);
     cg::Graph graph("sort_gemm_conj");
@@ -1072,8 +1046,7 @@ TEST_CASE("cg parity - smart-pointer operands are eager-only", "[ComputeGraph][E
     auto C  = create_zero_tensor<double>("C", 3, 3);
 
     // The eager smart-pointer path has its own coverage in TensorAlgebra's SharedPointer.cpp.
-    auto C_ref = create_zero_tensor<double>("Cr", 3, 3);
-    reference_einsum("ij <- ik ; kj", &C_ref, *sp, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", *sp, B);
 
     // Graph: capture the DEREFERENCED tensor - the supported spelling.
     cg::Graph graph("smart_ptr_deref");

@@ -577,8 +577,11 @@ ReferenceResult<W> reference_result(ReferenceSpec const &parsed, std::string_vie
     std::size_t        c0_terms = 0;
     if (C0 != nullptr && c_pf != W{0}) {
         auto const c0 = C0->impl();
-        if (c0.rank() != result.rank() ||
-            !std::ranges::equal(std::vector<std::size_t>(c0.dims().begin(), c0.dims().end()), result.dims())) {
+        // A scalar output takes its start from any one-element C0, as compare_tensors matches a
+        // rank-0 result against one element.
+        bool const scalar_c0 = result.rank() == 0 && c0.size() == 1;
+        if (!scalar_c0 && (c0.rank() != result.rank() ||
+                           !std::ranges::equal(std::vector<std::size_t>(c0.dims().begin(), c0.dims().end()), result.dims()))) {
             EINSUMS_THROW_EXCEPTION(DimensionError, "reference_einsum: '{}' gives C extents ({}) but C0 has ({})", spec,
                                     fmt::join(result.dims(), ", "), fmt::join(c0.dims(), ", "));
         }
