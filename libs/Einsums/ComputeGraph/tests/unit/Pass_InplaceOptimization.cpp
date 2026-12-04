@@ -71,8 +71,7 @@ TEST_CASE("InplaceOptimization - finds candidates", "[ComputeGraph][Passes]") {
 // complex kernel can get wrong by writing the real part before reading it back for the imaginary.
 TEMPLATE_LIST_TEST_CASE("InplaceOptimization - merges direct_product output into dying input", "[ComputeGraph][Passes][Inplace]",
                         testing::AllScalarTypes) {
-    using T          = TestType;
-    double const tol = 100.0 * std::numeric_limits<RemoveComplexT<T>>::epsilon();
+    using T = TestType;
     // X = A·B (intermediate), Y = alpha*(X ⊙ B) with beta=0 (intermediate,
     // pure overwrite, elementwise), out = Y·A (user-visible). X dies at the
     // direct_product, whose output is element-aligned with it, so Y reuses
@@ -82,17 +81,10 @@ TEMPLATE_LIST_TEST_CASE("InplaceOptimization - merges direct_product output into
     auto out = create_zero_tensor<T>("out", 6, 6);
 
     // Reference, by loops and reference_einsum, sharing no code with the engine.
-    auto X_ref = create_zero_tensor<T>("Xref", 6, 6);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, B);
-    auto    Y_ref = create_zero_tensor<T>("Yref", 6, 6);
-    T const alpha = testing::prefactor<T>(2.0, 0.5);
-    for (size_t ii = 0; ii < 6; ii++) {
-        for (size_t jj = 0; jj < 6; jj++) {
-            Y_ref(ii, jj) = alpha * X_ref(ii, jj) * B(ii, jj);
-        }
-    }
-    auto out_ref = create_zero_tensor<T>("OUTref", 6, 6);
-    reference_einsum("ij <- ik ; kj", &out_ref, Y_ref, A);
+    T const    alpha   = testing::prefactor<T>(2.0, 0.5);
+    auto const X_ref   = reference_einsum("ij <- ik ; kj", A, B);
+    auto const Y_ref   = reference_einsum("ij <- ij ; ij", alpha, X_ref, B); // the direct product
+    auto const out_ref = reference_einsum("ij <- ik ; kj", Y_ref, A);
 
     cg::Graph graph("inplace_merge");
     auto     &X = graph.create_zero_tensor<T, 2>("X", 6, 6);
@@ -124,12 +116,12 @@ TEMPLATE_LIST_TEST_CASE("InplaceOptimization - merges direct_product output into
     CHECK(allocs_after == 1); // Y's alloc removed
 
     graph.execute();
-    einsums::testing::require_tensors_close(out, out_ref, {.rtol = tol, .atol = tol});
+    einsums::testing::require_tensors_close(out, out_ref);
 
     // Replays keep working through the merged storage.
     out.zero();
     graph.execute();
-    einsums::testing::require_tensors_close(out, out_ref, {.rtol = tol, .atol = tol});
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 TEST_CASE("InplaceOptimization - a permute is never merged onto its dying input", "[ComputeGraph][Passes][Inplace]") {
@@ -147,12 +139,7 @@ TEST_CASE("InplaceOptimization - a permute is never merged onto its dying input"
     auto B   = create_random_tensor<double>("B", 6, 6);
     auto out = create_zero_tensor<double>("out", 6, 6);
 
-    auto X_ref = create_zero_tensor<double>("Xref", 6, 6);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, B);
-    auto Y_ref = create_zero_tensor<double>("Yref", 6, 6);
-    reference_permute("ji <- ij", 0.0, &Y_ref, 1.0, X_ref);
-    auto out_ref = create_zero_tensor<double>("OUTref", 6, 6);
-    reference_einsum("ij <- ik ; kj", &out_ref, Y_ref, A);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", reference_permute("ji <- ij", reference_einsum("ij <- ik ; kj", A, B)), A);
 
     cg::Graph graph("inplace_permute");
     auto     &X = graph.create_zero_tensor<double, 2>("X", 6, 6);
@@ -169,11 +156,7 @@ TEST_CASE("InplaceOptimization - a permute is never merged onto its dying input"
     CHECK(pass.num_merged() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 6; ii++) {
-        for (size_t jj = 0; jj < 6; jj++) {
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 TEST_CASE("InplaceOptimization - accumulating direct_product is not merged", "[ComputeGraph][Passes][Inplace]") {
@@ -222,15 +205,7 @@ TEST_CASE("InplaceOptimization - twice-read input is not merged", "[ComputeGraph
 
     // Numerics stay correct regardless.
     graph.execute();
-    auto X_ref = create_zero_tensor<double>("Xref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, B);
-    auto OUT2_ref = create_zero_tensor<double>("OUT2ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &OUT2_ref, X_ref, A);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(out2(ii, jj) - OUT2_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(out2, reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, B), A));
 }
 
 TEST_CASE("InplaceOptimization - rank-3 BatchedGemm intermediate with sole consumer", "[ComputeGraph][Passes][HigherRank]") {

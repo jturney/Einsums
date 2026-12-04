@@ -17,6 +17,7 @@
 #include <Einsums/GPU/Runtime.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -122,12 +123,9 @@ RuntimeTensor<float> mat(char const *name, std::size_t extent) {
     return RuntimeTensor<float>(name, std::vector<std::size_t>{extent, extent});
 }
 
-void check_close(RuntimeTensor<float> const &got, RuntimeTensor<float> const &want, char const *what) {
-    REQUIRE(got.size() == want.size());
-    for (std::size_t k = 0; k < want.size(); ++k) {
-        INFO(what << " element " << k);
-        REQUIRE(std::abs(got.data()[k] - want.data()[k]) <= 1e-3F * (1.0F + std::abs(want.data()[k])));
-    }
+void check_close(RuntimeTensor<float> const &got, testing::ReferenceResult<double> const &want, char const *what) {
+    INFO(what);
+    testing::require_tensors_close(got, want);
 }
 
 /// Asks the policy it wraps, with its model, and remembers what each query carried.
@@ -351,7 +349,7 @@ TEST_CASE("CheapestPlacement - a small lone node stays on the host", "[ComputeGr
     Recording                   recording(model);
     for (int which = 0; which < 4; ++which) {
         DYNAMIC_SECTION(executor_name(which)) {
-            auto      A = mat("A", E), B = mat("B", E), C = mat("C", E), want = mat("want", E);
+            auto      A = mat("A", E), B = mat("B", E), C = mat("C", E);
             cg::Graph graph{"lone"};
             {
                 cg::CaptureGuard const guard(graph);
@@ -369,9 +367,7 @@ TEST_CASE("CheapestPlacement - a small lone node stays on the host", "[ComputeGr
                 poison(C);
                 graph.execute();
 
-                want.zero();
-                testing::reference_einsum(kGemm, 0.0F, &want.impl(), 1.0F, A.impl(), B.impl());
-                check_close(C, want, "C");
+                check_close(C, testing::reference_einsum(kGemm, A, B), "C");
                 CHECK_FALSE(graph.ran_on_device(0));
                 auto const copies = graph.device_transfers();
                 CHECK(copies.uploads == 0);
@@ -400,7 +396,6 @@ TEST_CASE("CheapestPlacement - a run pays for the entry its members cannot pay a
     for (int which = 0; which < 4; ++which) {
         DYNAMIC_SECTION(executor_name(which)) {
             auto      A = mat("A", E), B = mat("B", E), D = mat("D", E), C2 = mat("C2", E);
-            auto      want1 = mat("want1", E), want2 = mat("want2", E);
             cg::Graph graph{"run"};
             {
                 cg::CaptureGuard const guard(graph);
@@ -422,11 +417,7 @@ TEST_CASE("CheapestPlacement - a run pays for the entry its members cannot pay a
                 poison(C2);
                 graph.execute();
 
-                want1.zero();
-                want2.zero();
-                testing::reference_einsum(kGemm, 0.0F, &want1.impl(), 1.0F, A.impl(), B.impl());
-                testing::reference_einsum(kGemm, 0.0F, &want2.impl(), 1.0F, want1.impl(), D.impl());
-                check_close(C2, want2, "C2");
+                check_close(C2, testing::reference_einsum(kGemm, testing::reference_einsum(kGemm, A, B), D), "C2");
                 CHECK(graph.ran_on_device(gemms[0]));
                 CHECK(graph.ran_on_device(gemms[1]));
             }
@@ -457,7 +448,7 @@ TEST_CASE("CheapestPlacement - a result read outside the run is boundary traffic
     cg::CheapestPlacement const model(make_model(1.867, 2.048, kSlowLink, 20.0));
     Recording                   recording(model);
 
-    auto      A = mat("A", E), B = mat("B", E), C = mat("C", E), want1 = mat("want1", E), want2 = mat("want2", E);
+    auto      A = mat("A", E), B = mat("B", E), C = mat("C", E);
     cg::Graph graph{"outside"};
     {
         cg::CaptureGuard const guard(graph);
@@ -479,11 +470,7 @@ TEST_CASE("CheapestPlacement - a result read outside the run is boundary traffic
     poison(C);
     graph.execute();
 
-    want1.zero();
-    want2.zero();
-    testing::reference_einsum(kGemm, 0.0F, &want1.impl(), 1.0F, A.impl(), B.impl());
-    testing::reference_einsum(kGemm, 0.0F, &want2.impl(), 1.0F, want1.impl(), B.impl());
-    check_close(C, want2, "C");
+    check_close(C, testing::reference_einsum(kGemm, testing::reference_einsum(kGemm, A, B), B), "C");
 
     // A and B come in, and S goes out because the host-only GEMM reads it.
     auto const *seen = recording.find(&graph.nodes()[producer[0]]);
@@ -506,7 +493,7 @@ TEST_CASE("CheapestPlacement - inputs only the device holds keep a host-planned 
 
     for (int which = 0; which < 4; ++which) {
         DYNAMIC_SECTION(executor_name(which)) {
-            auto      A = mat("A", E), B = mat("B", E), X = mat("X", E), want = mat("want", E);
+            auto      A = mat("A", E), B = mat("B", E), X = mat("X", E);
             cg::Graph graph{"resident"};
             {
                 cg::CaptureGuard const guard(graph);
@@ -528,12 +515,7 @@ TEST_CASE("CheapestPlacement - inputs only the device holds keep a host-planned 
                 poison(X);
                 graph.execute();
 
-                want.zero();
-                testing::reference_einsum(kGemm, 0.0F, &want.impl(), 1.0F, A.impl(), B.impl());
-                for (std::size_t k = 0; k < want.size(); ++k) {
-                    want.data()[k] *= 2.0F;
-                }
-                check_close(X, want, "X");
+                check_close(X, testing::reference_einsum(kGemm, 2.0, A, B), "X");
 
                 CHECK(graph.ran_on_device(0));
                 auto const copies = graph.device_transfers();
@@ -568,7 +550,7 @@ TEST_CASE("CheapestPlacement - the host is priced on the threads the plan gave t
     cg::CheapestPlacement const model(make_model(1.867, 2.048, kSlowLink, 20.0));
     Recording                   recording(model);
 
-    auto      A = mat("A", E), B = mat("B", E), C = mat("C", E), want = mat("want", E);
+    auto      A = mat("A", E), B = mat("B", E), C = mat("C", E);
     cg::Graph graph{"width"};
     {
         cg::CaptureGuard const guard(graph);
@@ -583,9 +565,7 @@ TEST_CASE("CheapestPlacement - the host is priced on the threads the plan gave t
         fill(B, 2);
         poison(C);
         graph.execute();
-        want.zero();
-        testing::reference_einsum(kGemm, 0.0F, &want.impl(), 1.0F, A.impl(), B.impl());
-        check_close(C, want, "C");
+        check_close(C, testing::reference_einsum(kGemm, A, B), "C");
         auto const *seen = recording.find(&graph.nodes()[0]);
         REQUIRE(seen != nullptr);
         REQUIRE(seen->host_us.has_value());
