@@ -26,6 +26,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -200,8 +201,14 @@ double reference_bound(std::size_t terms, double magnitude) {
 template <typename TG, typename W>
 TensorComparison compare_tensors(einsums::detail::TensorImpl<TG> const &got, ReferenceResult<W> const &want) {
     TensorComparison result;
-    auto const      &want_dims  = want.dims();
-    bool const       same_shape = want.rank() == 0 ? got.size() == 1 : std::ranges::equal(got.dims(), want_dims);
+    auto const      &want_dims = want.dims();
+    std::size_t      want_size = 1;
+    for (std::size_t const d : want_dims) {
+        want_size *= d;
+    }
+    // A scalar on either side matches one element on the other, whatever its rank.
+    bool const same_shape =
+        (want.rank() == 0 || got.rank() == 0) ? got.size() == 1 && want_size == 1 : std::ranges::equal(got.dims(), want_dims);
     if (!same_shape) {
         result.shape_mismatch = fmt::format("got extents ({}) but want ({})", fmt::join(got.dims(), ", "), fmt::join(want_dims, ", "));
         return result;
@@ -228,6 +235,13 @@ TensorComparison compare_tensors(einsums::detail::TensorImpl<TG> const &got, Ref
     return result;
 }
 
+/// A reference carries its own bound; comparing it with a hand-picked tolerance is refused.
+template <typename GotType, typename W>
+TensorComparison compare_tensors(GotType const &got, ReferenceResult<W> const &want, Tolerance tol) = delete;
+/// A reference carries its own bound; comparing it with a hand-picked tolerance is refused.
+template <typename GotType, typename W>
+void require_tensors_close(GotType const &got, ReferenceResult<W> const &want, Tolerance tol) = delete;
+
 /// @ref compare_tensors against a reference for any tensor type that exposes its TensorImpl through ``impl()``.
 template <typename GotType, typename W>
     requires requires(GotType const &g) { g.impl(); }
@@ -235,13 +249,27 @@ TensorComparison compare_tensors(GotType const &got, ReferenceResult<W> const &w
     return compare_tensors(got.impl(), want);
 }
 
+/// @ref compare_tensors for a scalar result, such as an energy or a dot product, against a one-element reference.
+template <typename S, typename W>
+    requires(std::is_arithmetic_v<S> || IsComplexV<S>)
+TensorComparison compare_tensors(S got, ReferenceResult<W> const &want) {
+    einsums::detail::TensorImpl<S> const view(&got, std::vector<std::size_t>{}, false);
+    return compare_tensors(view, want);
+}
+
 /// Require @p got to match the oracle's result within the bound its terms allow. See @ref compare_tensors.
+template <typename TG, typename W>
+void require_tensors_close(einsums::detail::TensorImpl<TG> const &got, ReferenceResult<W> const &want) {
+    auto const comparison = compare_tensors(got, want);
+    INFO(comparison.describe());
+    REQUIRE(comparison.close());
+}
+
+/// @ref require_tensors_close for any tensor type that exposes its TensorImpl through ``impl()``.
 template <typename GotType, typename W>
     requires requires(GotType const &g) { g.impl(); }
 void require_tensors_close(GotType const &got, ReferenceResult<W> const &want) {
-    auto const comparison = compare_tensors(got.impl(), want);
-    INFO(comparison.describe());
-    REQUIRE(comparison.close());
+    require_tensors_close(got.impl(), want);
 }
 
 /**
@@ -259,6 +287,14 @@ class CloseToReferenceMatcher : public Catch::Matchers::MatcherGenericBase {
         requires requires(GotType const &g) { g.impl(); }
     bool match(GotType const &got) const {
         _last = compare_tensors(got.impl(), _want);
+        return _last.close();
+    }
+
+    /// A scalar result against a one-element reference.
+    template <typename S>
+        requires(std::is_arithmetic_v<S> || IsComplexV<S>)
+    bool match(S got) const {
+        _last = compare_tensors(got, _want);
         return _last.close();
     }
 

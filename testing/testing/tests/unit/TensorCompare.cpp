@@ -209,3 +209,13 @@ TEST_CASE("compare_tensors against a reference - extents must agree, and a scala
     one(0) = 0.0f;
     CHECK(compare_tensors(one, scalar).close());
 }
+
+TEST_CASE("compare_tensors against a reference - a scalar result", "[testing][compare]") {
+    CancellingDot const dot;
+    auto const          ref = reference_einsum(" <- i ; i", dot.x, dot.y);
+    CHECK(compare_tensors(0.0f, ref).close());
+    CHECK_THAT(0.0f, close_to(ref));
+    CHECK_FALSE(compare_tensors(1.0f, ref).close()); // the dropped -1
+    auto const matrix = reference_einsum("ij <- ik ; kj", filled(2, 3, 1.0), filled(3, 4, 1.0));
+    CHECK_FALSE(compare_tensors(0.0, matrix).shape_mismatch.empty());
+}
