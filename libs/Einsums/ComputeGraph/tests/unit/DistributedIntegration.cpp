@@ -22,6 +22,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cstddef>
 #include <cstring>
@@ -41,11 +42,8 @@ namespace cg = einsums::compute_graph;
 
 namespace {
 template <typename T, size_t R>
-void check_tensors_equal(Tensor<T, R> const &actual, Tensor<T, R> const &expected, double margin = 1e-10) {
-    REQUIRE(actual.size() == expected.size());
-    for (size_t i = 0; i < actual.size(); i++) {
-        CHECK(actual.data()[i] == Catch::Approx(expected.data()[i]).margin(margin));
-    }
+void check_tensors_equal(Tensor<T, R> const &actual, testing::ReferenceResult<double> const &expected) {
+    einsums::testing::require_tensors_close(actual, expected);
 }
 
 /// Compute balanced blocking start for position `pos` of `nprocs` splitting `N` elements.
@@ -72,8 +70,7 @@ TEST_CASE("Distributed - GEMM via graph matches direct", "[ComputeGraph][Distrib
     auto C = create_zero_tensor<double>("C", 20, 15);
 
     // Reference: direct einsum
-    auto C_ref = create_zero_tensor<double>("C_ref", 20, 15);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     // Graph: capture, optimize, execute
     cg::Graph graph("dist_gemm");
@@ -104,8 +101,7 @@ TEST_CASE("Distributed - deferred GEMM with Workspace", "[ComputeGraph][Distribu
     auto B = create_random_tensor<double>("B", 6, 10);
 
     // Reference
-    auto C_ref = create_zero_tensor<double>("C_ref", 8, 10);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     // Graph with deferred C
     cg::Graph graph("dist_deferred");
@@ -135,10 +131,8 @@ TEST_CASE("Distributed - two-GEMM chain", "[ComputeGraph][Distributed]") {
     auto D = create_random_tensor<double>("D", 6, 10);
 
     // Reference
-    auto T_ref = create_zero_tensor<double>("T_ref", 12, 6);
-    auto C_ref = create_zero_tensor<double>("C_ref", 12, 10);
-    reference_einsum("ij <- ik ; kj", &T_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &C_ref, T_ref, D);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T_ref, D);
 
     // Graph
     auto T = create_zero_tensor<double>("T", 12, 6);
@@ -168,10 +162,8 @@ TEST_CASE("Distributed - scale and axpy", "[ComputeGraph][Distributed]") {
     auto Y = create_random_tensor<double>("Y", 5, 5);
 
     // Reference
-    auto X_ref = Tensor<double, 2>(X);
-    auto Y_ref = Tensor<double, 2>(Y);
-    linear_algebra::scale(2.0, &X_ref);
-    linear_algebra::axpy(3.0, X_ref, &Y_ref);
+    auto const X_ref = testing::reference_permute("ij <- ij", 0.0, X, 2.0, X);
+    auto const Y_ref = testing::reference_permute("ij <- ij", 1.0, Y, 3.0, X_ref);
 
     // Graph
     cg::Graph graph("dist_scale_axpy");
@@ -239,10 +231,8 @@ TEST_CASE("Distributed - float GEMM chain", "[ComputeGraph][Distributed]") {
     auto D = create_random_tensor<float>("D", 12, 8);
 
     // Reference
-    auto T_ref = create_zero_tensor<float>("T_ref", 16, 12);
-    auto C_ref = create_zero_tensor<float>("C_ref", 16, 8);
-    reference_einsum("ij <- ik ; kj", 0.0f, &T_ref, 1.0f, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0f, &C_ref, 1.0f, T_ref, D);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T_ref, D);
 
     // Graph
     auto T = create_zero_tensor<float>("T", 16, 12);
@@ -259,7 +249,7 @@ TEST_CASE("Distributed - float GEMM chain", "[ComputeGraph][Distributed]") {
     graph.apply(pm);
     graph.execute();
 
-    check_tensors_equal(C, C_ref, 1e-4);
+    check_tensors_equal(C, C_ref);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -272,8 +262,7 @@ TEST_CASE("Distributed - rank-3 contraction", "[ComputeGraph][Distributed]") {
     auto C = create_zero_tensor<double>("C", 4, 5, 6);
 
     // Reference: use p,q,r,s indices for rank-3
-    auto C_ref = create_zero_tensor<double>("C_ref", 4, 5, 6);
-    reference_einsum("pqs <- pqr ; rs", &C_ref, A, B);
+    auto const C_ref = reference_einsum("pqs <- pqr ; rs", A, B);
 
     // Graph
     cg::Graph graph("dist_rank3");
@@ -345,8 +334,7 @@ TEST_CASE("Distributed - embarrassingly parallel GEMM", "[ComputeGraph][Distribu
     (void)comm::broadcast<double>(std::span<double>(B.data(), B.size()), 0);           // NOLINT
 
     // Reference: direct einsum (full size)
-    auto C_ref = create_zero_tensor<double>("C_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &C_ref, A_full, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A_full, B);
 
     // Graph: both A and C are deferred so they can both be distributed along dim 0.
     // B is pre-allocated and replicated (every rank has the full B).
@@ -422,11 +410,7 @@ TEST_CASE("Distributed - embarrassingly parallel GEMM", "[ComputeGraph][Distribu
         // Verify local C against reference using grid coordinates
         size_t const row_start = balanced_start(M, pr, my_row);
         size_t const col_start = balanced_start(N, pc, my_col);
-        for (size_t ii = 0; ii < C.dim(0); ii++) {
-            for (size_t jj = 0; jj < C.dim(1); jj++) {
-                CHECK(C(ii, jj) == Catch::Approx(C_ref(row_start + ii, col_start + jj)).margin(1e-10));
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({row_start, col_start}, {C.dim(0), C.dim(1)}));
     }
 }
 
@@ -458,8 +442,7 @@ TEST_CASE("Distributed - SUMMA GEMM on 2D grid", "[ComputeGraph][Distributed]") 
     (void)comm::broadcast<double>(std::span<double>(A_full.data(), A_full.size()), 0); // NOLINT
     (void)comm::broadcast<double>(std::span<double>(B_full.data(), B_full.size()), 0); // NOLINT
 
-    auto C_ref = create_zero_tensor<double>("C_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &C_ref, A_full, B_full);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A_full, B_full);
 
     // All three tensors are deferred
     cg::Graph graph("dist_summa");
@@ -541,11 +524,7 @@ TEST_CASE("Distributed - SUMMA GEMM on 2D grid", "[ComputeGraph][Distributed]") 
         // Verify local C against reference
         size_t const row_start = balanced_start(M, pr, grid.my_row());
         size_t const col_start = balanced_start(N, pc, grid.my_col());
-        for (size_t ii = 0; ii < C.dim(0); ii++) {
-            for (size_t jj = 0; jj < C.dim(1); jj++) {
-                CHECK(C(ii, jj) == Catch::Approx(C_ref(row_start + ii, col_start + jj)).margin(1e-10));
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({row_start, col_start}, {C.dim(0), C.dim(1)}));
     }
 }
 
@@ -569,8 +548,7 @@ TEST_CASE("Distributed - automatic input slicing", "[ComputeGraph][Distributed]"
     (void)comm::broadcast<double>(std::span<double>(B.data(), B.size()), 0); // NOLINT
 
     // Reference
-    auto C_ref = create_zero_tensor<double>("C_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     // Only C is deferred. A and B are pre-allocated
     cg::Graph graph("dist_autoslice");
@@ -623,11 +601,7 @@ TEST_CASE("Distributed - automatic input slicing", "[ComputeGraph][Distributed]"
         // Verify local C against reference using grid coordinates
         size_t const row_start = balanced_start(M, pr, my_row);
         size_t const col_start = balanced_start(N, pc, my_col);
-        for (size_t ii = 0; ii < C.dim(0); ii++) {
-            for (size_t jj = 0; jj < C.dim(1); jj++) {
-                CHECK(C(ii, jj) == Catch::Approx(C_ref(row_start + ii, col_start + jj)).margin(1e-10));
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({row_start, col_start}, {C.dim(0), C.dim(1)}));
     }
 }
 
@@ -650,8 +624,7 @@ TEST_CASE("Distributed - rank-3 contraction on 2D grid", "[ComputeGraph][Distrib
     (void)comm::broadcast<double>(std::span<double>(B_full.data(), B_full.size()), 0); // NOLINT
 
     // Reference
-    auto C_ref = create_zero_tensor<double>("C_ref", P, Q, S);
-    reference_einsum("pqs <- pqr ; rs", &C_ref, A_full, B_full);
+    auto const C_ref = reference_einsum("pqs <- pqr ; rs", A_full, B_full);
 
     // Deferred C, pre-allocated A and B
     cg::Graph graph("dist_rank3_2d");
@@ -698,13 +671,7 @@ TEST_CASE("Distributed - rank-3 contraction on 2D grid", "[ComputeGraph][Distrib
         size_t const q_start = balanced_start(Q, pr, grid.my_row());
         size_t const s_start = balanced_start(S, pc, grid.my_col());
 
-        for (size_t pp = 0; pp < C.dim(0); pp++) {
-            for (size_t qq = 0; qq < C.dim(1); qq++) {
-                for (size_t ss = 0; ss < C.dim(2); ss++) {
-                    CHECK(C(pp, qq, ss) == Catch::Approx(C_ref(p_start + pp, q_start + qq, s_start + ss)).margin(1e-10));
-                }
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({p_start, q_start, s_start}, {C.dim(0), C.dim(1), C.dim(2)}));
     }
 }
 
@@ -724,8 +691,7 @@ TEST_CASE("Distributed - batched GEMM distributes batch dim", "[ComputeGraph][Di
     (void)comm::broadcast<double>(std::span<double>(A_full.data(), A_full.size()), 0); // NOLINT
     (void)comm::broadcast<double>(std::span<double>(B_full.data(), B_full.size()), 0); // NOLINT
 
-    auto C_ref = create_zero_tensor<double>("C_ref", B_dim, I_dim, J_dim);
-    reference_einsum("nij <- nik ; nkj", &C_ref, A_full, B_full);
+    auto const C_ref = reference_einsum("nij <- nik ; nkj", A_full, B_full);
 
     // Deferred C, pre-allocated A and B
     cg::Graph graph("dist_batched");
@@ -778,9 +744,7 @@ TEST_CASE("Distributed - scale on distributed tensor", "[ComputeGraph][Distribut
     (void)comm::broadcast<double>(std::span<double>(B.data(), B.size()), 0); // NOLINT
 
     // Reference: C = 2.0 * (A * B)
-    auto C_ref = create_zero_tensor<double>("C_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    linear_algebra::scale(2.0, &C_ref);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", 2.0, A, B);
 
     // Graph: einsum then scale, C is deferred+distributed
     cg::Graph graph("dist_scale");
@@ -808,11 +772,7 @@ TEST_CASE("Distributed - scale on distributed tensor", "[ComputeGraph][Distribut
         auto        &grid      = comm::ProcessGrid::default_grid();
         size_t const row_start = balanced_start(M, grid.rows(), grid.my_row());
         size_t const col_start = balanced_start(N, grid.cols(), grid.my_col());
-        for (size_t ii = 0; ii < C.dim(0); ii++) {
-            for (size_t jj = 0; jj < C.dim(1); jj++) {
-                CHECK(C(ii, jj) == Catch::Approx(C_ref(row_start + ii, col_start + jj)).margin(1e-10));
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({row_start, col_start}, {C.dim(0), C.dim(1)}));
     }
 }
 
@@ -833,10 +793,8 @@ TEST_CASE("Distributed - deferred chain propagates distribution", "[ComputeGraph
     // Reference
     auto B = create_random_tensor<double>("B_full", K1, K2);
     (void)comm::broadcast<double>(std::span<double>(B.data(), B.size()), 0); // NOLINT
-    auto T_ref = create_zero_tensor<double>("T_ref", M, K2);
-    auto C_ref = create_zero_tensor<double>("C_ref", M, N);
-    reference_einsum("ij <- ik ; kj", &T_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &C_ref, T_ref, D);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T_ref, D);
 
     // Graph: both T and C deferred
     cg::Graph graph("dist_chain");
@@ -874,11 +832,7 @@ TEST_CASE("Distributed - deferred chain propagates distribution", "[ComputeGraph
 
         size_t const row_start = balanced_start(M, grid.rows(), grid.my_row());
         size_t const col_start = balanced_start(N, grid.cols(), grid.my_col());
-        for (size_t ii = 0; ii < C.dim(0); ii++) {
-            for (size_t jj = 0; jj < C.dim(1); jj++) {
-                CHECK(C(ii, jj) == Catch::Approx(C_ref(row_start + ii, col_start + jj)).margin(1e-10));
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({row_start, col_start}, {C.dim(0), C.dim(1)}));
     }
 }
 
@@ -922,8 +876,7 @@ TEST_CASE("Distributed - permute with cross-axis redistribution", "[ComputeGraph
     (void)comm::broadcast<double>(std::span<double>(A.data(), A.size()), 0); // NOLINT
 
     // Reference: C[j,i] = A[i,j]
-    auto C_ref = create_zero_tensor<double>("C_ref", N, M);
-    reference_permute("ji <- ij", 0.0, &C_ref, 1.0, A);
+    auto const C_ref = reference_permute("ji <- ij", A);
 
     // Graph: C is deferred, distributed. A is pre-allocated.
     cg::Graph graph("dist_permute");
@@ -965,11 +918,7 @@ TEST_CASE("Distributed - permute with cross-axis redistribution", "[ComputeGraph
         // Verify local C against reference
         size_t const row_start = balanced_start(N, pr, grid.my_row());
         size_t const col_start = balanced_start(M, pc, grid.my_col());
-        for (size_t ii = 0; ii < C.dim(0); ii++) {
-            for (size_t jj = 0; jj < C.dim(1); jj++) {
-                CHECK(C(ii, jj) == Catch::Approx(C_ref(row_start + ii, col_start + jj)).margin(1e-10));
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({row_start, col_start}, {C.dim(0), C.dim(1)}));
     }
 }
 
@@ -990,8 +939,7 @@ TEST_CASE("Distributed - batched transposed GEMM", "[ComputeGraph][Distributed]"
     (void)comm::broadcast<double>(std::span<double>(B_full.data(), B_full.size()), 0); // NOLINT
 
     // Reference
-    auto C_ref = create_zero_tensor<double>("C_ref", N_dim, I_dim, J_dim);
-    reference_einsum("nij <- nik ; njk", &C_ref, A_full, B_full);
+    auto const C_ref = reference_einsum("nij <- nik ; njk", A_full, B_full);
 
     // Graph: deferred C, pre-allocated A and B
     cg::Graph graph("dist_batched_trans");
@@ -1028,13 +976,7 @@ TEST_CASE("Distributed - batched transposed GEMM", "[ComputeGraph][Distributed]"
         size_t const i_start = balanced_start(I_dim, pr, grid.my_row());
         size_t const j_start = balanced_start(J_dim, pc, grid.my_col());
 
-        for (size_t nn = 0; nn < C.dim(0); nn++) {
-            for (size_t ii = 0; ii < C.dim(1); ii++) {
-                for (size_t jj = 0; jj < C.dim(2); jj++) {
-                    CHECK(C(nn, ii, jj) == Catch::Approx(C_ref(n_start + nn, i_start + ii, j_start + jj)).margin(1e-10));
-                }
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref.block({n_start, i_start, j_start}, {C.dim(0), C.dim(1), C.dim(2)}));
     }
 }
 
@@ -1086,7 +1028,7 @@ TEST_CASE("Distributed - declare_tensor_filled with range/global", "[ComputeGrap
     REQUIRE(T.is_materialized());
 
     if (nprocs == 1) {
-        check_tensors_equal(T, ref);
+        check_tensors_equal(T, testing::reference_of(ref));
     } else {
         auto &grid    = comm::ProcessGrid::default_grid();
         auto [i0, i1] = T.range(0);
@@ -1131,8 +1073,7 @@ TEST_CASE("Distributed - batch ERI fill + contraction", "[ComputeGraph][Distribu
                 for (size_t s = 0; s < nao; s++)
                     eri_ref(p, q, r, s) = 1.0 / (r + 1.0 + p + q + s); // NOLINT Fake ERI
 
-    auto half_ref = create_zero_tensor<double>("half_ref", nao, nao, nao, nmo);
-    reference_einsum("pqra <- pqrs ; sa", &half_ref, eri_ref, C);
+    auto const half_ref = reference_einsum("pqra <- pqrs ; sa", eri_ref, C);
 
     // Graph: fill ERIs using batch pattern, then contract
     cg::Graph graph("dist_eri");
@@ -1202,7 +1143,7 @@ TEST_CASE("Distributed - batch ERI fill + contraction", "[ComputeGraph][Distribu
     REQUIRE(half.is_materialized());
 
     if (nprocs == 1) {
-        check_tensors_equal(half, half_ref, 1e-10);
+        check_tensors_equal(half, half_ref);
     } else {
         // Verify local portion of half-transformed integrals
         auto [p0, p1] = half.range(0);
@@ -1217,6 +1158,6 @@ TEST_CASE("Distributed - batch ERI fill + contraction", "[ComputeGraph][Distribu
             for (size_t qq = q0; qq < q1; qq++)
                 for (size_t rr = r0; rr < r1; rr++)
                     for (size_t aa = a0; aa < a1; aa++)
-                        CHECK(half.global(pp, qq, rr, aa) == Catch::Approx(half_ref(pp, qq, rr, aa)).margin(1e-10));
+                        CHECK_THAT(half.global(pp, qq, rr, aa), einsums::testing::close_to(half_ref.block({pp, qq, rr, aa}, {1, 1, 1, 1})));
     }
 }

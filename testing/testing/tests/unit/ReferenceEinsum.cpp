@@ -559,6 +559,28 @@ TEST_CASE("reference einsum - to_tensor materializes the value for use as an inp
     CHECK_THROWS_AS((ref.to_tensor<einsums::Tensor<double, 3>>("wrong")), einsums::RankError);
 }
 
+TEST_CASE("reference einsum - block keeps each element's value, magnitude and term count", "[Testing][ReferenceEinsum]") {
+    auto const A   = einsums::create_random_tensor<double>("A", 5, 4);
+    auto const B   = einsums::create_random_tensor<double>("B", 4, 6);
+    auto const ref = reference_einsum("ij <- ik ; kj", A, B);
+
+    // Rows [1, 4) and columns [2, 6): both storages are column-major, so (i, j) sits at i + rows * j.
+    auto const block = ref.block({1, 2}, {3, 4});
+    REQUIRE(block.dims() == std::vector<std::size_t>{3, 4});
+    CHECK(block.terms() == ref.terms());
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < 4; ++j) {
+            size_t const in_block = i + 3 * j;
+            size_t const in_full  = (i + 1) + 5 * (j + 2);
+            CHECK(block.impl().data()[in_block] == ref.impl().data()[in_full]);
+            CHECK(block.magnitude().data()[in_block] == ref.magnitude().data()[in_full]);
+        }
+    }
+
+    CHECK_THROWS_AS(ref.block({3, 0}, {3, 6}), einsums::DimensionError); // rows [3, 6) of 5
+    CHECK_THROWS_AS(ref.block({0}, {5}), einsums::RankError);
+}
+
 TEST_CASE("reference einsum - reference_of is a tensor's own values, exact", "[Testing][ReferenceEinsum]") {
     auto x         = einsums::create_zero_tensor<float>("x", 2, 3);
     x(0, 1)        = -2.5f;

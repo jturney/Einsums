@@ -510,6 +510,44 @@ class ReferenceResult {
         return out;
     }
 
+    /**
+     * @brief The block of extents @p extents starting at @p start, with its magnitudes and term count.
+     *
+     * For a result that holds only part of the output, such as one rank's tile of a distributed
+     * tensor: ``require_tensors_close(local, ref.block({row0, col0}, {rows, cols}))``.
+     */
+    [[nodiscard]] ReferenceResult block(std::vector<std::size_t> const &start, std::vector<std::size_t> const &extents) const {
+        if (start.size() != _dims.size() || extents.size() != _dims.size()) {
+            EINSUMS_THROW_EXCEPTION(RankError, "block: the reference has rank {} but the block is given {} starts and {} extents",
+                                    _dims.size(), start.size(), extents.size());
+        }
+        for (std::size_t d = 0; d < _dims.size(); ++d) {
+            if (start[d] + extents[d] > _dims[d]) {
+                EINSUMS_THROW_EXCEPTION(DimensionError, "block: axis {} runs [{}, {}) past the reference's extent {}", d, start[d],
+                                        start[d] + extents[d], _dims[d]);
+            }
+        }
+        ReferenceResult out(extents);
+        out._terms = _terms;
+        std::vector<std::size_t> index(extents.size(), 0);
+        for (std::size_t n = 0; n < out._value.size(); ++n) {
+            std::size_t off = 0, stride = 1;
+            for (std::size_t d = 0; d < index.size(); ++d) {
+                off += (start[d] + index[d]) * stride;
+                stride *= _dims[d];
+            }
+            out._value[n]     = _value[off];
+            out._magnitude[n] = _magnitude[off];
+            for (std::size_t d = 0; d < index.size(); ++d) {
+                if (++index[d] < extents[d]) {
+                    break;
+                }
+                index[d] = 0;
+            }
+        }
+        return out;
+    }
+
     /// For the reference functions that build one.
     [[nodiscard]] T            *value_data() { return _value.data(); }
     [[nodiscard]] double       *magnitude_data() { return _magnitude.data(); }
