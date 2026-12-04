@@ -39,6 +39,11 @@ void require_close(Tensor<T, Rank> const &got, Tensor<T, Rank> const &ref) {
     einsums::testing::require_tensors_close(got, ref, {.rtol = tol<T>(), .atol = tol<T>()});
 }
 
+template <typename T, size_t Rank, typename W>
+void require_close(Tensor<T, Rank> const &got, testing::ReferenceResult<W> const &ref) {
+    einsums::testing::require_tensors_close(got, ref);
+}
+
 template <typename T>
 T pf(double re, double im) {
     return testing::prefactor<T>(re, im);
@@ -59,8 +64,7 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: 2D transpose absorbed into einsum A slot
     auto B = create_random_tensor<T>("B", 4, 5);
 
     // Reference: the fused (direct) computation.
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 5);
-    reference_einsum("ij;jk->ik", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij;jk->ik", A, B);
 
     // Under test: the unfused graph (permute then einsum).
     auto      C = create_zero_tensor<T>("C", 3, 5);
@@ -100,11 +104,10 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: 2D transpose absorbed into einsum B slot
     auto A = create_random_tensor<T>("A", 3, 4);
     auto B = create_random_tensor<T>("B", 4, 5);
 
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 5);
-    reference_einsum("ij;jk->ik", &C_ref, A, B);
-    auto      C = create_zero_tensor<T>("C", 3, 5);
-    cg::Graph graph("fusion_b_slot");
-    auto     &B_T = graph.scratch<T, 2>("B_T", 5, 4);
+    auto const C_ref = reference_einsum("ij;jk->ik", A, B);
+    auto       C     = create_zero_tensor<T>("C", 3, 5);
+    cg::Graph  graph("fusion_b_slot");
+    auto      &B_T = graph.scratch<T, 2>("B_T", 5, 4);
     {
         cg::CaptureGuard const guard(graph);
         cg::permute("kj <- jk", &B_T, B);
@@ -132,12 +135,11 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: both inputs permuted in same einsum", "[
     auto A = create_random_tensor<T>("A", 3, 4);
     auto B = create_random_tensor<T>("B", 4, 5);
 
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 5);
-    reference_einsum("ij;jk->ik", &C_ref, A, B);
-    auto      C = create_zero_tensor<T>("C", 3, 5);
-    cg::Graph graph("both");
-    auto     &A_T = graph.scratch<T, 2>("A_T", 4, 3);
-    auto     &B_T = graph.scratch<T, 2>("B_T", 5, 4);
+    auto const C_ref = reference_einsum("ij;jk->ik", A, B);
+    auto       C     = create_zero_tensor<T>("C", 3, 5);
+    cg::Graph  graph("both");
+    auto      &A_T = graph.scratch<T, 2>("A_T", 4, 3);
+    auto      &B_T = graph.scratch<T, 2>("B_T", 5, 4);
     {
         cg::CaptureGuard const guard(graph);
         cg::permute("ji <- ij", &A_T, A);
@@ -168,11 +170,10 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: 3D permute on A slot (rank-3 × matrix)"
     auto X = create_random_tensor<T>("X", 2, 3, 4);
     auto M = create_random_tensor<T>("M", 4, 5);
 
-    auto C_ref = create_zero_tensor<T>("C_ref", 2, 3, 5);
-    reference_einsum("pqr;rs->pqs", &C_ref, X, M);
-    auto      C = create_zero_tensor<T>("C", 2, 3, 5);
-    cg::Graph graph("rank3");
-    auto     &T_perm = graph.scratch<T, 3>("T_perm", 4, 2, 3);
+    auto const C_ref = reference_einsum("pqr;rs->pqs", X, M);
+    auto       C     = create_zero_tensor<T>("C", 2, 3, 5);
+    cg::Graph  graph("rank3");
+    auto      &T_perm = graph.scratch<T, 3>("T_perm", 4, 2, 3);
     {
         cg::CaptureGuard const guard(graph);
         cg::permute("rpq <- pqr", &T_perm, X);
@@ -200,11 +201,10 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: identity permute is still fused (no-op r
     auto A = create_random_tensor<T>("A", 3, 4);
     auto B = create_random_tensor<T>("B", 4, 5);
 
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 5);
-    reference_einsum("ij;jk->ik", &C_ref, A, B);
-    auto      C = create_zero_tensor<T>("C", 3, 5);
-    cg::Graph graph("identity");
-    auto     &A_copy = graph.scratch<T, 2>("A_copy", 3, 4);
+    auto const C_ref = reference_einsum("ij;jk->ik", A, B);
+    auto       C     = create_zero_tensor<T>("C", 3, 5);
+    cg::Graph  graph("identity");
+    auto      &A_copy = graph.scratch<T, 2>("A_copy", 3, 4);
     {
         cg::CaptureGuard const guard(graph);
         cg::permute("ij <- ij", &A_copy, A); // NOLINT
@@ -262,11 +262,9 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: skip when one einsum reads the permute o
     using T = TestType;
     // One consumer node, but two reads: the fusion rewrites one slot, so removing the permute
     // would leave the other slot reading a buffer nothing writes.
-    auto A     = create_random_tensor<T>("A", 3, 3);
-    auto A_ref = create_zero_tensor<T>("A_ref", 3, 3);
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 3);
-    reference_permute("ji <- ij", T{0}, &A_ref, T{1}, A);
-    reference_einsum("ij;jk->ik", &C_ref, A_ref, A_ref);
+    auto       A     = create_random_tensor<T>("A", 3, 3);
+    auto const A_ref = reference_permute("ji <- ij", A);
+    auto const C_ref = reference_einsum("ij;jk->ik", A_ref, A_ref);
 
     auto      C = create_zero_tensor<T>("C", 3, 3);
     cg::Graph graph("both_slots");
@@ -339,8 +337,7 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: skip when a complex permute has an imagi
     graph.execute();
 
     // Reference: C = ((1+3i) * A^T)^T-contracted with B, i.e. (1+3i)*(A·B).
-    auto C_ref = create_zero_tensor<Complex>("C_ref", 3, 5);
-    reference_einsum("ik <- ij ; jk", Complex{0.0, 0.0}, &C_ref, Complex{1.0, 3.0}, A, B);
+    auto const C_ref = reference_einsum("ik <- ij ; jk", Complex{1.0, 3.0}, A, B);
     require_close(C, C_ref);
 }
 
@@ -429,14 +426,12 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: fused einsum output feeding a downstream
     auto E = create_random_tensor<T>("E", 3, 5);
 
     // Reference: direct computation, no permute.
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 3);
-    auto D_ref = create_zero_tensor<T>("D_ref", 3, 5);
-    reference_einsum("ij;jk->ik", &C_ref, A, B);
-    reference_einsum("ij;jk->ik", &D_ref, C_ref, E);
-    auto      C = create_zero_tensor<T>("C", 3, 3);
-    auto      D = create_zero_tensor<T>("D", 3, 5);
-    cg::Graph graph("fusion_consumer");
-    auto     &A_T = graph.scratch<T, 2>("A_T", 4, 3);
+    auto const C_ref = reference_einsum("ij;jk->ik", A, B);
+    auto const D_ref = reference_einsum("ij;jk->ik", C_ref, E);
+    auto       C     = create_zero_tensor<T>("C", 3, 3);
+    auto       D     = create_zero_tensor<T>("D", 3, 5);
+    cg::Graph  graph("fusion_consumer");
+    auto      &A_T = graph.scratch<T, 2>("A_T", 4, 3);
     {
         cg::CaptureGuard const guard(graph);
         cg::permute("ji <- ij", &A_T, A);
@@ -491,8 +486,7 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: skip a permute that carries a permutatio
             W_ref(i, j) = A(j, i) - A(i, j);
         }
     }
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 4);
-    einsums::testing::reference_einsum("ik <- ij ; jk", 0.0, &C_ref, 1.0, W_ref, B);
+    auto const C_ref = einsums::testing::reference_einsum("ik <- ij ; jk", W_ref, B);
     require_close(C, C_ref);
 }
 
@@ -521,8 +515,7 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: skip when the caller owns the permute ou
     // The skipped permute's scratch output is still deferred; allocate it before running.
     graph.apply<cg::passes::Materialization>();
     graph.execute();
-    auto A_T_ref = create_zero_tensor<T>("A_T_ref", 4, 3);
-    einsums::testing::reference_permute("ji <- ij", 0.0, &A_T_ref, 1.0, A);
+    auto const A_T_ref = einsums::testing::reference_permute("ji <- ij", A);
     require_close(A_T, A_T_ref);
 }
 
@@ -556,8 +549,7 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: skip when a loop body reads the permute 
     // The skipped permute's scratch output is still deferred; allocate it before running.
     graph.apply<cg::passes::Materialization>();
     graph.execute();
-    auto D_ref = create_zero_tensor<T>("D_ref", 3, 5);
-    einsums::testing::reference_einsum("ik <- ij ; jk", 0.0, &D_ref, 1.0, A, B);
+    auto const D_ref = einsums::testing::reference_einsum("ik <- ij ; jk", A, B);
     require_close(D, D_ref);
 }
 
@@ -593,10 +585,8 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: skip when the source is written between 
     CHECK(pass.num_rewrites() == 0);
     graph.execute();
 
-    auto S_ref = create_zero_tensor<T>("S_ref", 4, 4);
-    auto C_ref = create_zero_tensor<T>("C_ref", 4, 2);
-    reference_permute("ji <- ij", 0.0, &S_ref, 1.0, A_old);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, S_ref, B);
+    auto const S_ref = reference_permute("ji <- ij", A_old);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", S_ref, B);
     require_close(C, C_ref);
 }
 
@@ -626,10 +616,8 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: skip when something else writes the perm
     graph.execute();
 
     require_close(A, A_old);
-    auto S_ref = create_zero_tensor<T>("S_ref", 4, 4);
-    auto C_ref = create_zero_tensor<T>("C_ref", 4, 2);
-    reference_permute("ji <- ij", 0.0, &S_ref, 1.0, A_old);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, S_ref, B);
+    auto const S_ref = reference_permute("ji <- ij", A_old);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", S_ref, B);
     require_close(C, C_ref);
 }
 
@@ -668,14 +656,10 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: a reader merged in by CSE still counts",
     graph.execute();
 
     require_close(A, A_old);
-    auto XY    = create_zero_tensor<T>("XY", 4, 4);
-    auto S_ref = create_zero_tensor<T>("S_ref", 4, 4);
-    auto C_ref = create_zero_tensor<T>("C_ref", 4, 2);
-    reference_einsum("ij <- ik ; kj", 0.0, &XY, 1.0, X, Y);
-    reference_permute("ji <- ij", 0.0, &S_ref, 1.0, A_old);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, S_ref, B);
-    auto R_ref = R_old;
-    reference_permute("ij <- ij", 1.0, &R_ref, 1.0, XY);
+    auto const XY    = reference_einsum("ij <- ik ; kj", X, Y);
+    auto const S_ref = reference_permute("ji <- ij", A_old);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", S_ref, B);
+    auto const R_ref = reference_permute("ij <- ij", 1.0, R_old, 1.0, XY);
     require_close(C, C_ref);
     require_close(R, R_ref);
 }
@@ -694,10 +678,8 @@ TEMPLATE_LIST_TEST_CASE("PermuteFusion: a fused einsum's GEMM hint follows its n
     auto             D = create_random_tensor<T>("D", n, n);
     auto             E = create_random_tensor<T>("E", n, n);
 
-    auto C1_ref = create_zero_tensor<T>("C1_ref", n, n);
-    auto C2_ref = create_zero_tensor<T>("C2_ref", n, n);
-    reference_einsum("ij <- ki ; kj", &C1_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &C2_ref, D, E);
+    auto const C1_ref = reference_einsum("ij <- ki ; kj", A, B);
+    auto const C2_ref = reference_einsum("ij <- ik ; kj", D, E);
 
     auto      C1 = create_zero_tensor<T>("C1", n, n);
     auto      C2 = create_zero_tensor<T>("C2", n, n);
