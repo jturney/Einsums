@@ -31,6 +31,7 @@
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -41,6 +42,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -62,37 +64,23 @@ constexpr std::size_t kIterations = 3;
 
 using RT = RuntimeTensor<double>;
 
-/// Every tensor the program touches. Inputs and outputs alike are compared after
-/// execution, so a pass that writes into a caller's input is caught as well.
-struct Operands {
-    RT A{create_random_tensor<double>("A", kI, kK)};
-    RT B1{create_random_tensor<double>("B1", kK, kJ)};
-    RT B2{create_random_tensor<double>("B2", kK, kJ)};
-    RT S{create_random_tensor<double>("S", kK, kI)};
-    RT M{create_random_tensor<double>("M", kK, kK)};
-    RT X{create_random_tensor<double>("X", kI, kJ)};
-    RT Y{create_random_tensor<double>("Y", kI, kJ)};
-    RT R{create_random_tensor<double>("R", kI, kJ)};
-    RT G1{create_random_tensor<double>("G1", kI, kJ)};
-    RT G2{create_random_tensor<double>("G2", kI, kJ)};
-    RT Z{create_random_tensor<double>("Z", kI, kJ)};
-    RT v{create_random_tensor<double>("v", kK)};
-    RT W3{create_random_tensor<double>("W3", kK, kI, kI)};
-    RT O{create_random_tensor<double>("O", kI, kI)};
-    RT TEI{create_random_tensor<double>("TEI", kK, kK, kK, kK)};
-    RT Dm{create_random_tensor<double>("Dm", kK, kK)};
-    RT J{create_random_tensor<double>("J", kK, kK)};
-    RT K{create_random_tensor<double>("K", kK, kK)};
+using Ref = einsums::testing::ReferenceResult<double>;
 
-    void                                                           capture(cg::Graph &graph);
-    void                                                           reference();
-    [[nodiscard]] std::vector<std::pair<char const *, RT const *>> tensors() const;
+template <typename... Dims>
+RT random(char const *name, Dims... dims) {
+    return RT(create_random_tensor<double>(name, dims...));
+}
+
+/// Every tensor the program touches, held as @p X: RT for the operands a graph runs on, Ref for
+/// the expected state. Inputs and outputs alike are compared after execution, so a pass that
+/// writes into a caller's input is caught as well.
+template <typename X>
+struct OperandsState {
+    X A, B1, B2, S, M, X_, Y, R, G1, G2, Z, v, W3, O, TEI, Dm, J, K;
+
+    static constexpr std::array names = {"A", "B1", "B2", "S", "M", "X", "Y", "R", "G1", "G2", "Z", "v", "W3", "O", "TEI", "Dm", "J", "K"};
+    auto                        members() const { return std::tie(A, B1, B2, S, M, X_, Y, R, G1, G2, Z, v, W3, O, TEI, Dm, J, K); }
 };
-
-constexpr std::array kMembers = {&Operands::A,  &Operands::B1, &Operands::B2,  &Operands::S,  &Operands::M, &Operands::X,
-                                 &Operands::Y,  &Operands::R,  &Operands::G1,  &Operands::G2, &Operands::Z, &Operands::v,
-                                 &Operands::W3, &Operands::O,  &Operands::TEI, &Operands::Dm, &Operands::J, &Operands::K};
-constexpr std::array kNames   = {"A", "B1", "B2", "S", "M", "X", "Y", "R", "G1", "G2", "Z", "v", "W3", "O", "TEI", "Dm", "J", "K"};
 
 /// Capture the mixed program into @p graph. One statement per pattern a pass exists to rewrite:
 ///   - a scale followed by an einsum accumulating into the same tensor (ScaleAbsorption),
@@ -103,85 +91,75 @@ constexpr std::array kNames   = {"A", "B1", "B2", "S", "M", "X", "Y", "R", "G1",
 ///   - a two-step chain through a graph-owned intermediate (ContractionPlanning, InplaceOptimization),
 ///   - the 2J - K transpose pair over one operand (LinearCombinationContractionFolding),
 ///   - J and K contracted from one four-index stream (StreamContractionFusion).
-void capture_program(cg::Graph &graph, Operands &o) {
-    auto &P = graph.create_zero_runtime_tensor<double>("P", std::vector<std::size_t>{kI, kK});
-    auto &T = graph.create_zero_runtime_tensor<double>("T", std::vector<std::size_t>{kI, kK});
+struct Operands : OperandsState<RT> {
+    Operands()
+        : OperandsState<RT>{random("A", kI, kK),      random("B1", kK, kJ), random("B2", kK, kJ),          random("S", kK, kI),
+                            random("M", kK, kK),      random("X", kI, kJ),  random("Y", kI, kJ),           random("R", kI, kJ),
+                            random("G1", kI, kJ),     random("G2", kI, kJ), random("Z", kI, kJ),           random("v", kK),
+                            random("W3", kK, kI, kI), random("O", kI, kI),  random("TEI", kK, kK, kK, kK), random("Dm", kK, kK),
+                            random("J", kK, kK),      random("K", kK, kK)} {}
 
-    cg::CaptureGuard const guard(graph);
-    cg::scale(3.0, &o.R);
-    cg::einsum("ij <- ik ; kj", 1.0, &o.R, 1.0, o.A, o.B1);
-    cg::einsum("ij <- ik ; kj", 1.0, &o.R, 1.0, o.A, o.B2);
+    void capture(cg::Graph &graph) {
+        auto &P = graph.create_zero_runtime_tensor<double>("P", std::vector<std::size_t>{kI, kK});
+        auto &T = graph.create_zero_runtime_tensor<double>("T", std::vector<std::size_t>{kI, kK});
 
-    cg::permute("ik <- ki", 0.0, &P, 1.0, o.S);
-    cg::einsum("ij <- ik ; kj", 0.0, &o.G1, 1.0, P, o.B1);
-    cg::einsum("ij <- ik ; kj", 0.0, &o.G2, 1.0, o.A, o.B2);
+        cg::CaptureGuard const guard(graph);
+        cg::scale(3.0, &R);
+        cg::einsum("ij <- ik ; kj", 1.0, &R, 1.0, A, B1);
+        cg::einsum("ij <- ik ; kj", 1.0, &R, 1.0, A, B2);
 
-    cg::axpby(0.5, o.X, 2.0, &o.Y);
-    cg::axpby(1.0, o.X, 0.5, &o.Y);
+        cg::permute("ik <- ki", 0.0, &P, 1.0, S);
+        cg::einsum("ij <- ik ; kj", 0.0, &G1, 1.0, P, B1);
+        cg::einsum("ij <- ik ; kj", 0.0, &G2, 1.0, A, B2);
 
-    cg::einsum("ik <- il ; lk", 0.0, &T, 1.0, o.A, o.M);
-    cg::einsum("ij <- ik ; kj", 0.0, &o.Z, 1.0, T, o.B1);
+        cg::axpby(0.5, X_, 2.0, &Y);
+        cg::axpby(1.0, X_, 0.5, &Y);
 
-    cg::einsum("i,j <- k ; k,i,j", 0.0, &o.O, 2.0, o.v, o.W3);
-    cg::einsum("i,j <- k ; k,j,i", 1.0, &o.O, -1.0, o.v, o.W3);
+        cg::einsum("ik <- il ; lk", 0.0, &T, 1.0, A, M);
+        cg::einsum("ij <- ik ; kj", 0.0, &Z, 1.0, T, B1);
 
-    cg::einsum("i,j <- i,j,k,l ; k,l", 0.0, &o.J, 2.0, o.TEI, o.Dm);
-    cg::einsum("i,j <- i,k,j,l ; k,l", 0.0, &o.K, -1.0, o.TEI, o.Dm);
-}
+        cg::einsum("i,j <- k ; k,i,j", 0.0, &O, 2.0, v, W3);
+        cg::einsum("i,j <- k ; k,j,i", 1.0, &O, -1.0, v, W3);
 
-/// One execution of the program, by brute force and by hand.
-void reference_once(Operands &o) {
-    for (std::size_t n = 0; n < o.R.size(); ++n) {
-        o.R.data()[n] *= 3.0;
-    }
-    reference_einsum("ij <- ik ; kj", 1.0, &o.R, 1.0, o.A, o.B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &o.R, 1.0, o.A, o.B2);
-
-    RT P("P", std::vector<std::size_t>{kI, kK});
-    reference_permute("ik <- ki", 0.0, &P, 1.0, o.S);
-    reference_einsum("ij <- ik ; kj", 0.0, &o.G1, 1.0, P, o.B1);
-    reference_einsum("ij <- ik ; kj", 0.0, &o.G2, 1.0, o.A, o.B2);
-
-    for (std::size_t n = 0; n < o.Y.size(); ++n) {
-        double const x    = o.X.data()[n];
-        double const once = 0.5 * x + 2.0 * o.Y.data()[n];
-        o.Y.data()[n]     = 1.0 * x + 0.5 * once;
+        cg::einsum("i,j <- i,j,k,l ; k,l", 0.0, &J, 2.0, TEI, Dm);
+        cg::einsum("i,j <- i,k,j,l ; k,l", 0.0, &K, -1.0, TEI, Dm);
     }
 
-    RT T("T", std::vector<std::size_t>{kI, kK});
-    reference_einsum("ik <- il ; lk", 0.0, &T, 1.0, o.A, o.M);
-    reference_einsum("ij <- ik ; kj", 0.0, &o.Z, 1.0, T, o.B1);
+    /// One execution of the program by the brute-force reference, extending @p o.
+    static void reference(OperandsState<Ref> &o) {
+        o.R = reference_permute("ij <- ij", 0.0, o.R, 3.0, o.R);
+        o.R = reference_einsum("ij <- ik ; kj", 1.0, o.R, 1.0, o.A, o.B1);
+        o.R = reference_einsum("ij <- ik ; kj", 1.0, o.R, 1.0, o.A, o.B2);
 
-    reference_einsum("ij <- k ; kij", 0.0, &o.O, 2.0, o.v, o.W3);
-    reference_einsum("ij <- k ; kji", 1.0, &o.O, -1.0, o.v, o.W3);
+        auto const P = reference_permute("ik <- ki", o.S);
+        o.G1         = reference_einsum("ij <- ik ; kj", P, o.B1);
+        o.G2         = reference_einsum("ij <- ik ; kj", o.A, o.B2);
 
-    reference_einsum("ij <- ijkl ; kl", 0.0, &o.J, 2.0, o.TEI, o.Dm);
-    reference_einsum("ij <- ikjl ; kl", 0.0, &o.K, -1.0, o.TEI, o.Dm);
-}
+        auto const once = reference_permute("ij <- ij", 2.0, o.Y, 0.5, o.X_);
+        o.Y             = reference_permute("ij <- ij", 0.5, once, 1.0, o.X_);
 
-void Operands::capture(cg::Graph &graph) {
-    capture_program(graph, *this);
-}
+        o.Z = reference_einsum("ij <- ik ; kj", reference_einsum("ik <- il ; lk", o.A, o.M), o.B1);
 
-void Operands::reference() {
-    reference_once(*this);
-}
+        auto const two_j = reference_einsum("ij <- k ; kij", 2.0, o.v, o.W3);
+        o.O              = reference_einsum("ij <- k ; kji", 1.0, two_j, -1.0, o.v, o.W3);
 
-std::vector<std::pair<char const *, RT const *>> Operands::tensors() const {
-    std::vector<std::pair<char const *, RT const *>> out;
-    for (std::size_t m = 0; m < kMembers.size(); ++m) {
-        out.emplace_back(kNames[m], &(this->*kMembers[m]));
+        o.J = reference_einsum("ij <- ijkl ; kl", 2.0, o.TEI, o.Dm);
+        o.K = reference_einsum("ij <- ikjl ; kl", -1.0, o.TEI, o.Dm);
     }
-    return out;
-}
+};
 
 /// ``T1 = A B`` then ``out = T1 C`` with a 100x1 * 1x100 * 100x1 shape, whose cheap
 /// parenthesization is the other one, through a graph-owned interior.
-struct ChainProgram {
-    RT A{create_random_tensor<double>("A", 100, 1)};
-    RT B{create_random_tensor<double>("B", 1, 100)};
-    RT C{create_random_tensor<double>("C", 100, 1)};
-    RT out{create_random_tensor<double>("out", 100, 1)};
+template <typename X>
+struct ChainState {
+    X A, B, C, out;
+
+    static constexpr std::array names = {"A", "B", "C", "out"};
+    auto                        members() const { return std::tie(A, B, C, out); }
+};
+
+struct ChainProgram : ChainState<RT> {
+    ChainProgram() : ChainState<RT>{random("A", 100, 1), random("B", 1, 100), random("C", 100, 1), random("out", 100, 1)} {}
 
     void capture(cg::Graph &graph) {
         auto                  &T1 = graph.create_zero_runtime_tensor<double>("T1", std::vector<std::size_t>{100, 100});
@@ -189,90 +167,97 @@ struct ChainProgram {
         cg::einsum("ik;kj->ij", 0.0, &T1, 1.0, A, B);
         cg::einsum("ik;kj->ij", 0.0, &out, 1.0, T1, C);
     }
-    void reference() {
-        RT T1("T1", std::vector<std::size_t>{100, 100});
-        reference_einsum("ij <- ik ; kj", 0.0, &T1, 1.0, A, B);
-        reference_einsum("ij <- ik ; kj", 0.0, &out, 1.0, T1, C);
-    }
-    [[nodiscard]] std::vector<std::pair<char const *, RT const *>> tensors() const {
-        return {{"A", &A}, {"B", &B}, {"C", &C}, {"out", &out}};
+    static void reference(ChainState<Ref> &s) {
+        s.out = reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", s.A, s.B), s.C);
     }
 };
 
 /// ``R += A B1`` and ``R += A B2``, the two-term sum over a shared operand. Accumulating,
 /// so every iteration of the loop shows in the answer.
-struct FactorProgram {
-    RT A{create_random_tensor<double>("A", kI, kK)};
-    RT B1{create_random_tensor<double>("B1", kK, kJ)};
-    RT B2{create_random_tensor<double>("B2", kK, kJ)};
-    RT R{create_random_tensor<double>("R", kI, kJ)};
+template <typename X>
+struct FactorState {
+    X A, B1, B2, R;
+
+    static constexpr std::array names = {"A", "B1", "B2", "R"};
+    auto                        members() const { return std::tie(A, B1, B2, R); }
+};
+
+struct FactorProgram : FactorState<RT> {
+    FactorProgram() : FactorState<RT>{random("A", kI, kK), random("B1", kK, kJ), random("B2", kK, kJ), random("R", kI, kJ)} {}
 
     void capture(cg::Graph &graph) {
         cg::CaptureGuard const guard(graph);
         cg::einsum("ik;kj->ij", 1.0, &R, 1.0, A, B1);
         cg::einsum("ik;kj->ij", 1.0, &R, 1.0, A, B2);
     }
-    void reference() {
-        reference_einsum("ij <- ik ; kj", 1.0, &R, 1.0, A, B1);
-        reference_einsum("ij <- ik ; kj", 1.0, &R, 1.0, A, B2);
-    }
-    [[nodiscard]] std::vector<std::pair<char const *, RT const *>> tensors() const {
-        return {{"A", &A}, {"B1", &B1}, {"B2", &B2}, {"R", &R}};
+    static void reference(FactorState<Ref> &s) {
+        s.R = reference_einsum("ij <- ik ; kj", 1.0, s.R, 1.0, s.A, s.B1);
+        s.R = reference_einsum("ij <- ik ; kj", 1.0, s.R, 1.0, s.A, s.B2);
     }
 };
 
 /// J and K from one four-index operand large enough to clear the stream threshold.
-struct StreamProgram {
+template <typename X>
+struct StreamState {
+    X TEI, D, J, K;
+
+    static constexpr std::array names = {"TEI", "D", "J", "K"};
+    auto                        members() const { return std::tie(TEI, D, J, K); }
+};
+
+struct StreamProgram : StreamState<RT> {
     static constexpr std::size_t kN = 40;
 
-    RT TEI{create_random_tensor<double>("TEI", kN, kN, kN, kN)};
-    RT D{create_random_tensor<double>("D", kN, kN)};
-    RT J{create_random_tensor<double>("J", kN, kN)};
-    RT K{create_random_tensor<double>("K", kN, kN)};
+    StreamProgram() : StreamState<RT>{random("TEI", kN, kN, kN, kN), random("D", kN, kN), random("J", kN, kN), random("K", kN, kN)} {}
 
     void capture(cg::Graph &graph) {
         cg::CaptureGuard const guard(graph);
         cg::einsum("i,j <- i,j,k,l ; k,l", 0.0, &J, 2.0, TEI, D);
         cg::einsum("i,j <- i,k,j,l ; k,l", 0.0, &K, -1.0, TEI, D);
     }
-    void reference() {
-        reference_einsum("ij <- ijkl ; kl", 0.0, &J, 2.0, TEI, D);
-        reference_einsum("ij <- ikjl ; kl", 0.0, &K, -1.0, TEI, D);
-    }
-    [[nodiscard]] std::vector<std::pair<char const *, RT const *>> tensors() const {
-        return {{"TEI", &TEI}, {"D", &D}, {"J", &J}, {"K", &K}};
+    static void reference(StreamState<Ref> &s) {
+        s.J = reference_einsum("ij <- ijkl ; kl", 2.0, s.TEI, s.D);
+        s.K = reference_einsum("ij <- ikjl ; kl", -1.0, s.TEI, s.D);
     }
 };
 
 /// Two independent GEMMs of one shape and one set of prefactors.
-struct BatchProgram {
-    RT A1{create_random_tensor<double>("A1", 8, 6)};
-    RT B1{create_random_tensor<double>("B1", 6, 7)};
-    RT A2{create_random_tensor<double>("A2", 8, 6)};
-    RT B2{create_random_tensor<double>("B2", 6, 7)};
-    RT C1{create_random_tensor<double>("C1", 8, 7)};
-    RT C2{create_random_tensor<double>("C2", 8, 7)};
+template <typename X>
+struct BatchState {
+    X A1, B1, A2, B2, C1, C2;
+
+    static constexpr std::array names = {"A1", "B1", "A2", "B2", "C1", "C2"};
+    auto                        members() const { return std::tie(A1, B1, A2, B2, C1, C2); }
+};
+
+struct BatchProgram : BatchState<RT> {
+    BatchProgram()
+        : BatchState<RT>{random("A1", 8, 6), random("B1", 6, 7), random("A2", 8, 6),
+                         random("B2", 6, 7), random("C1", 8, 7), random("C2", 8, 7)} {}
 
     void capture(cg::Graph &graph) {
         cg::CaptureGuard const guard(graph);
         cg::einsum("ik;kj->ij", 0.0, &C1, 1.0, A1, B1);
         cg::einsum("ik;kj->ij", 0.0, &C2, 1.0, A2, B2);
     }
-    void reference() {
-        reference_einsum("ij <- ik ; kj", 0.0, &C1, 1.0, A1, B1);
-        reference_einsum("ij <- ik ; kj", 0.0, &C2, 1.0, A2, B2);
-    }
-    [[nodiscard]] std::vector<std::pair<char const *, RT const *>> tensors() const {
-        return {{"A1", &A1}, {"B1", &B1}, {"A2", &A2}, {"B2", &B2}, {"C1", &C1}, {"C2", &C2}};
+    static void reference(BatchState<Ref> &s) {
+        s.C1 = reference_einsum("ij <- ik ; kj", s.A1, s.B1);
+        s.C2 = reference_einsum("ij <- ik ; kj", s.A2, s.B2);
     }
 };
 
 /// ``X = A B``, ``Y = 2 (X * B)`` elementwise, ``out = Y A``: X dies at the elementwise
 /// product whose output is aligned with it, so Y can take X's storage.
-struct InplaceProgram {
-    RT A{create_random_tensor<double>("A", 6, 6)};
-    RT B{create_random_tensor<double>("B", 6, 6)};
-    RT out{create_random_tensor<double>("out", 6, 6)};
+template <typename X>
+struct InplaceState {
+    X A, B, out;
+
+    static constexpr std::array names = {"A", "B", "out"};
+    auto                        members() const { return std::tie(A, B, out); }
+};
+
+struct InplaceProgram : InplaceState<RT> {
+    InplaceProgram() : InplaceState<RT>{random("A", 6, 6), random("B", 6, 6), random("out", 6, 6)} {}
 
     void capture(cg::Graph &graph) {
         auto                  &X = graph.create_zero_runtime_tensor<double>("X", std::vector<std::size_t>{6, 6});
@@ -282,15 +267,18 @@ struct InplaceProgram {
         cg::direct_product(2.0, X, B, 0.0, &Y);
         cg::einsum("ik;kj->ij", 0.0, &out, 1.0, Y, A);
     }
-    void reference() {
-        RT X("X", std::vector<std::size_t>{6, 6});
-        RT Y("Y", std::vector<std::size_t>{6, 6});
-        reference_einsum("ij <- ik ; kj", 0.0, &X, 1.0, A, B);
-        reference_einsum("ij <- ij ; ij", 0.0, &Y, 2.0, X, B);
-        reference_einsum("ij <- ik ; kj", 0.0, &out, 1.0, Y, A);
+    static void reference(InplaceState<Ref> &s) {
+        auto const X = reference_einsum("ij <- ik ; kj", s.A, s.B);
+        auto const Y = reference_einsum("ij <- ij ; ij", 2.0, X, s.B);
+        s.out        = reference_einsum("ij <- ik ; kj", Y, s.A);
     }
-    [[nodiscard]] std::vector<std::pair<char const *, RT const *>> tensors() const { return {{"A", &A}, {"B", &B}, {"out", &out}}; }
 };
+
+/// The expected state of @p ops before anything runs: each tensor's own values, exactly.
+template <template <typename> class State>
+State<Ref> reference_state(State<RT> const &ops) {
+    return std::apply([](auto const &...m) { return State<Ref>{einsums::testing::reference_of(m)...}; }, ops.members());
+}
 
 /// A fast CPU whose GEMM time is dominated by FLOP count, so ContractionPlanning prefers the
 /// cheap parenthesization on any machine.
@@ -314,24 +302,16 @@ cg::CostModel favors_factoring() {
     return model;
 }
 
-/// Every tensor of @p got within a relative tolerance of the same tensor of @p want.
-template <typename Program>
-void require_close(Program const &got, Program const &want, std::string_view where) {
-    auto const got_tensors  = got.tensors();
-    auto const want_tensors = want.tensors();
-    REQUIRE(got_tensors.size() == want_tensors.size());
-    for (std::size_t m = 0; m < got_tensors.size(); ++m) {
-        RT const &g = *got_tensors[m].second;
-        RT const &w = *want_tensors[m].second;
-        REQUIRE(g.size() == w.size());
-        double worst = 0.0;
-        for (std::size_t n = 0; n < g.size(); ++n) {
-            double const scale = std::max(1.0, std::abs(w.data()[n]));
-            worst              = std::max(worst, std::abs(g.data()[n] - w.data()[n]) / scale);
-        }
-        INFO(where << ": operand " << got_tensors[m].first);
-        REQUIRE(worst < 1.0e-11);
-    }
+/// Every tensor of @p got within the reference's bound of the same tensor of @p want.
+template <template <typename> class State>
+void require_close(State<RT> const &got, State<Ref> const &want, std::string_view where) {
+    auto const one = [&](char const *name, RT const &g, Ref const &w) {
+        INFO(where << ": operand " << name);
+        einsums::testing::require_tensors_close(g, w);
+    };
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (one(State<RT>::names[I], std::get<I>(got.members()), std::get<I>(want.members())), ...);
+    }(std::make_index_sequence<State<RT>::names.size()>{});
 }
 
 void require_well_formed(cg::Graph const &graph) {
@@ -386,19 +366,21 @@ template <typename Program, typename Pass, typename... Args>
 FlatOutcome check_direct_apply(Args const &...args) {
     // The flat program: what this pass does when nothing hides the program from it.
     Program   flat_ops;
-    Program   flat_ref = flat_ops;
+    auto      flat_ref = reference_state(flat_ops);
     cg::Graph flat("direct_apply_flat");
     flat_ops.capture(flat);
     auto [flat_modified, flat_pass] = flat.template apply<Pass>(args...);
     require_well_formed(flat);
     std::size_t const flat_nodes = flat.num_nodes();
     flat.execute();
-    flat_ref.reference();
+    Program::reference(flat_ref);
     require_close(flat_ops, flat_ref, "flat");
 
     // The nested program: the same statements, once in a loop body and once in each branch.
     Program loop_ops, then_ops, else_ops;
-    Program loop_ref = loop_ops, then_ref = then_ops, else_ref = else_ops;
+    auto    loop_ref = reference_state(loop_ops);
+    auto    then_ref = reference_state(then_ops);
+    auto    else_ref = reference_state(else_ops);
 
     cg::Graph graph("direct_apply_nested");
     auto     &body = graph.add_loop("iters", kIterations + 2, [](std::size_t iter) { return iter + 1 < kIterations; });
@@ -430,9 +412,9 @@ FlatOutcome check_direct_apply(Args const &...args) {
 
     graph.execute();
     for (std::size_t iter = 0; iter < kIterations; ++iter) {
-        loop_ref.reference();
+        Program::reference(loop_ref);
     }
-    then_ref.reference();
+    Program::reference(then_ref);
     require_close(loop_ops, loop_ref, "loop body");
     require_close(then_ops, then_ref, "taken branch");
     require_close(else_ops, else_ref, "untaken branch");
@@ -440,9 +422,9 @@ FlatOutcome check_direct_apply(Args const &...args) {
     // A replay runs the rewritten bodies again from the state the first run left.
     graph.execute();
     for (std::size_t iter = 0; iter < kIterations; ++iter) {
-        loop_ref.reference();
+        Program::reference(loop_ref);
     }
-    then_ref.reference();
+    Program::reference(then_ref);
     require_close(loop_ops, loop_ref, "loop body, replay");
     require_close(then_ops, then_ref, "taken branch, replay");
     require_close(else_ops, else_ref, "untaken branch, replay");
