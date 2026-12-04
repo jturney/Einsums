@@ -27,6 +27,8 @@ Typical usage::
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -355,6 +357,153 @@ def ordered_extremum_reduce(op: str, x: Any, axes: Any) -> np.ndarray:
     return np.asarray(out, dtype=x.dtype)
 
 
+# ---------------------------------------------------------------------------
+# Comparison against an oracle's own rounding bound
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Reference:
+    """An oracle's value together with the rounding bound a correct computation of it must meet.
+
+    A computed sum of K terms is within about ``K u sum|term|`` of the exact sum, whatever order it
+    was added in, where ``u`` is the unit roundoff of the arithmetic. An element whose terms cancel
+    is therefore only as accurate as its terms are large, which a tolerance relative to the result
+    cannot express. This carries, per element, the magnitude of the terms that went into it and the
+    number of roundings along the way; :func:`assert_close_to` turns them into the bound for the
+    dtype under test. The C++ twin is ``einsums::testing::ReferenceResult``.
+
+    :ivar value: The reference values, in float64 or complex128.
+    :ivar magnitude: The magnitude of the terms summed into each element (float64, same shape).
+    :ivar terms: The number of roundings along the whole computation, per element.
+    """
+
+    value: np.ndarray
+    magnitude: np.ndarray
+    terms: int
+
+
+def _parts(operand: Any) -> tuple[np.ndarray, np.ndarray, int]:
+    """An operand as (wide value, magnitude, terms): a Reference's own, or a plain array, exact."""
+    if isinstance(operand, Reference):
+        return operand.value, operand.magnitude, operand.terms
+    array = np.asarray(operand)
+    wide = array.astype(np.complex128 if np.iscomplexobj(array) else np.float64)
+    return wide, np.abs(wide), 0
+
+
+def reference_einsum(
+    subscripts: str,
+    *operands: Any,
+    c_pf: complex = 0.0,
+    start: Any = None,
+    ab_pf: complex = 1.0,
+    conj: Sequence[bool] | None = None,
+) -> Reference:
+    """``c_pf * start + ab_pf * einsum(subscripts, *operands)``, returned with its rounding bound.
+
+    The value is formed by :func:`numpy.einsum` in float64 or complex128, so the oracle's own
+    rounding is negligible next to a float32 computation's. Operands and ``start`` may be arrays,
+    einsums tensors, or earlier :class:`Reference` results, whose magnitudes and term counts then
+    carry through the chain.
+
+    :param subscripts: numpy einsum subscripts with an explicit output, e.g. ``"ik,kj->ij"``.
+    :param operands: The inputs, one per comma-separated operand in ``subscripts``.
+    :param c_pf: The prefactor on ``start``; ``start`` is ignored when it is zero.
+    :param start: The destination's value before the call.
+    :param ab_pf: The prefactor on the contraction.
+    :param conj: Per operand, whether it is conjugated.
+    :returns: The :class:`Reference` to compare against with :func:`assert_close_to`.
+    :raises ValueError: If ``subscripts`` has no ``->`` or its operand count does not match.
+    """
+    if "->" not in subscripts:
+        raise ValueError(f"reference_einsum: '{subscripts}' needs an explicit '->' output")
+    inputs, output = subscripts.replace(" ", "").split("->")
+    letters = inputs.split(",")
+    if len(letters) != len(operands):
+        raise ValueError(f"reference_einsum: '{subscripts}' names {len(letters)} operands but {len(operands)} were given")
+    conj = list(conj) if conj is not None else [False] * len(operands)
+
+    parts = [_parts(op) for op in operands]
+    values = [np.conj(v) if c else v for (v, _, _), c in zip(parts, conj)]
+    value = ab_pf * np.einsum(subscripts, *values)
+    magnitude = abs(ab_pf) * np.einsum(subscripts, *[m for _, m, _ in parts])
+
+    # Products summed into each element: the product of the extents of every summed letter.
+    extent: dict[str, int] = {}
+    for names, (v, _, _) in zip(letters, parts):
+        extent.update(zip(names, v.shape))
+    summed = 1
+    for name in set("".join(letters)) - set(output):
+        summed *= extent[name]
+    # A K-term sum of two-factor products rounds about K times, products included; each factor beyond
+    # the second rounds once more per term, and storing the result rounds once. For two operands
+    # this is the C++ count, K + 1.
+    terms = sum(t for _, _, t in parts) + summed + max(len(operands) - 2, 0) + 1
+
+    if c_pf != 0 and start is not None:
+        start_value, start_magnitude, start_terms = _parts(start)
+        value = c_pf * start_value + value
+        magnitude = abs(c_pf) * start_magnitude + magnitude
+        terms += start_terms
+    return Reference(np.asarray(value), np.asarray(magnitude, dtype=np.float64), terms)
+
+
+def reference_bound(dtype: Any, terms: int, magnitude: Any) -> np.ndarray:
+    """The most a correct computation in ``dtype`` may differ from a reference element.
+
+    ``c (K + 2) u M``: the rounding of a K-term sum in ``dtype``, of the oracle's own sum, and of
+    storing the result, with ``u`` the unit roundoff of ``dtype``. ``c`` is 2 for real dtypes and 4
+    for complex ones, whose multiply-add rounds more. The smallest normal number per rounding keeps
+    an element whose terms underflow from demanding exactness. Matches the C++ ``reference_bound``.
+
+    :param dtype: The dtype the computation under test produced.
+    :param terms: :attr:`Reference.terms`.
+    :param magnitude: :attr:`Reference.magnitude`, or one element of it.
+    :returns: The bound, shaped like ``magnitude``.
+    """
+    finfo = np.finfo(np.dtype(dtype))
+    c = 4.0 if np.issubdtype(np.dtype(dtype), np.complexfloating) else 2.0
+    rounds = float(terms) + 2.0
+    return c * rounds * (float(finfo.eps) / 2.0) * np.asarray(magnitude) + rounds * float(finfo.tiny)
+
+
+def assert_close_to(actual: Any, reference: Reference, *, graph: Any = None, output: str = "") -> None:
+    """Assert ``actual`` matches ``reference`` within the bound each element's terms allow.
+
+    The bound is :func:`reference_bound` for ``actual``'s dtype, so one reference serves every
+    dtype. A graph whose approximation records say it was computed lossily widens the bound by
+    exactly what those records report, as :func:`tolerance_for_graph` does for :func:`assert_close`.
+
+    :param actual: The value produced by the code under test; anything :func:`numpy.asarray` takes.
+    :param reference: The result of :func:`reference_einsum`.
+    :param graph: A graph whose approximation records widen the bound, or ``None``.
+    :param output: The manifest name the comparison is about, when ``graph`` is given.
+    :raises AssertionError: If the shapes differ or any element is outside its bound, naming the
+        first such element.
+    """
+    got = np.asarray(actual)
+    want = reference.value
+    if got.size == 1 and want.size == 1:
+        got, want = got.reshape(()), want.reshape(())
+    if got.shape != want.shape:
+        raise AssertionError(f"got shape {got.shape} but the reference has {want.shape}")
+    bound = reference_bound(got.dtype, reference.terms, reference.magnitude.reshape(want.shape))
+    reader = getattr(graph, "approximation_tolerance", None) if graph is not None else None
+    if reader is not None:
+        widened = reader(output)
+        bound = bound + widened.relative * np.abs(want) + widened.absolute
+    error = np.abs(got.astype(want.dtype) - want)
+    outside = ~(error <= bound)  # written this way round so a NaN on either side fails
+    if np.any(outside):
+        first = np.unravel_index(int(np.argmax(outside)), outside.shape) if outside.ndim else ()
+        raise AssertionError(
+            f"{int(outside.sum())} of {outside.size} elements outside the reference's rounding bound; the first is at "
+            f"{tuple(int(i) for i in first)}: got {got[first]} want {want[first]}, |diff| {error[first]:.3e} > bound "
+            f"{bound[first]:.3e} ({reference.terms} roundings over terms of total magnitude {reference.magnitude.reshape(want.shape)[first]:.3e})"
+        )
+
+
 __all__ = [
     "REAL_DTYPES",
     "COMPLEX_DTYPES",
@@ -368,4 +517,8 @@ __all__ = [
     "ordered_extremum",
     "ordered_extremum_accumulate",
     "ordered_extremum_reduce",
+    "Reference",
+    "reference_einsum",
+    "reference_bound",
+    "assert_close_to",
 ]

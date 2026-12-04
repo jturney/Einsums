@@ -28,7 +28,7 @@ from _sanitizer_scaling import sanitizer_examples
 
 import einsums
 import einsums.graph as cg
-from einsums.testing import ALL_DTYPES, tolerance_for
+from einsums.testing import ALL_DTYPES, assert_close_to, reference_einsum
 
 _LETTERS = "ijklmn"
 _ctr = itertools.count()
@@ -123,16 +123,9 @@ def test_hyp_nary_einsum_diff(problem):
             graph.apply(cg.default_pass_manager())
         graph.execute()
 
-    oracle_inputs = [np.conj(a) if c else a for a, c in zip(arrays, conj)]
     numpy_spec = ",".join("".join(op) for op in operands) + "->" + "".join(output)
-    want = np.asarray(c_pf * start + ab_pf * np.einsum(numpy_spec, *oracle_inputs), dtype=dtype)
-
-    # Each output element is a sum, and rounding in a sum is bounded by the magnitude of its terms,
-    # not of its result: the same contraction over the operands' absolute values is that magnitude.
-    # A wrong plan, a dropped letter or a misplaced conjugate is off by a fraction of it that no
-    # multiple of epsilon reaches.
-    magnitude = abs(c_pf) * np.abs(start) + abs(ab_pf) * np.einsum(numpy_spec, *[np.abs(a).astype(np.float64) for a in arrays])
-    rtol, atol = tolerance_for(dtype)
-    bound = rtol * np.abs(want) + atol + 32.0 * np.finfo(np.dtype(dtype)).eps * magnitude
-    error = np.abs(np.asarray(C) - want)
-    assert np.all(error <= bound), f"{spec}: largest error {error.max()} against a bound of {bound.flat[error.argmax()]}"
+    # Each output element is a sum, and its rounding is bounded by the magnitude of its terms, not of
+    # its result. A wrong plan, a dropped letter or a misplaced conjugate is off by a fraction of that
+    # magnitude no multiple of epsilon reaches.
+    reference = reference_einsum(numpy_spec, *arrays, c_pf=c_pf, start=start, ab_pf=ab_pf, conj=conj)
+    assert_close_to(C, reference)
