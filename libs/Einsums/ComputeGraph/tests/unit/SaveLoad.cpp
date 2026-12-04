@@ -95,27 +95,6 @@ cg::Graph must_load(std::string const &text) {
     return std::move(*graph);
 }
 
-/// How far a computed ``i,j <- i,k ; k,j`` may sit from reference_einsum's, element by element.
-///
-/// Rounding in a sum grows with its terms, not with what they cancel to, so a bound relative to the
-/// result fails whenever random terms nearly cancel: one seed in many drew an element of 6.5e-5 from
-/// terms near 1, which differed from the reference in its last bits and missed a relative 1e-13. Each
-/// of the two sums, computed and reference, is within k units of rounding of sum_k |A(i,k)| |B(k,j)|.
-Tensor<double, 2> gemm_rounding_bound(Tensor<double, 2> const &A, Tensor<double, 2> const &B) {
-    Tensor<double, 2> bound("bound", A.dim(0), B.dim(1));
-    auto const        k = static_cast<double>(A.dim(1));
-    for (size_t i = 0; i < A.dim(0); ++i) {
-        for (size_t j = 0; j < B.dim(1); ++j) {
-            double magnitude = 0.0;
-            for (size_t p = 0; p < A.dim(1); ++p) {
-                magnitude += std::abs(A(i, p)) * std::abs(B(p, j));
-            }
-            bound(i, j) = 2.0 * k * std::numeric_limits<double>::epsilon() * magnitude;
-        }
-    }
-    return bound;
-}
-
 /// The message a refused save produced.
 std::string save_refusal(cg::Graph const &graph) {
     auto text = cg::save_graph_string(graph);
@@ -604,22 +583,22 @@ TEMPLATE_LIST_TEST_CASE("SaveLoad - gemv, ger and gerc round-trip against the re
     REQUIRE(loaded.unbound_manifest_entries().empty());
     loaded.execute();
 
-    auto y_ref = y0;
-    auto w_ref = w0;
-    auto z_ref = z0;
-    auto M_ref = M0;
-    reference_einsum("i <- ij ; j", b_n, &y_ref, a_n, A0, x0);
-    reference_einsum("j <- ij ; i", T{0}, &w_ref, a_t, A0, u0);
-    reference_einsum("j <- ij ; i", b_c, &z_ref, a_c, A0, u0, /*conj_a=*/true);
-    reference_einsum("ij <- i ; j", T{1}, &M_ref, a_r, u0, x0);
-    if constexpr (IsComplexV<T>) {
-        reference_einsum("ij <- i ; j", T{1}, &M_ref, a_h, u0, x0, /*conj_a=*/false, /*conj_b=*/true);
-    }
+    auto const y_ref  = reference_einsum("i <- ij ; j", b_n, y0, a_n, A0, x0);
+    auto const w_ref  = reference_einsum("j <- ij ; i", a_t, A0, u0);
+    auto const z_ref  = reference_einsum("j <- ij ; i", b_c, z0, a_c, A0, u0, /*conj_a=*/true);
+    auto const M_real = reference_einsum("ij <- i ; j", T{1}, M0, a_r, u0, x0);
+    auto const M_ref  = [&] {
+        if constexpr (IsComplexV<T>) {
+            return reference_einsum("ij <- i ; j", T{1}, M_real, a_h, u0, x0, /*conj_a=*/false, /*conj_b=*/true);
+        } else {
+            return M_real;
+        }
+    }();
 
-    testing::require_tensors_close(y2, y_ref, blas_tolerance<T>());
-    testing::require_tensors_close(w2, w_ref, blas_tolerance<T>());
-    testing::require_tensors_close(z2, z_ref, blas_tolerance<T>());
-    testing::require_tensors_close(M2, M_ref, blas_tolerance<T>());
+    testing::require_tensors_close(y2, y_ref);
+    testing::require_tensors_close(w2, w_ref);
+    testing::require_tensors_close(z2, z_ref);
+    testing::require_tensors_close(M2, M_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("SaveLoad - gesv and invert round-trip and solve what they were given", "[ComputeGraph][SaveLoad]",
@@ -665,16 +644,13 @@ TEMPLATE_LIST_TEST_CASE("SaveLoad - gesv and invert round-trip and solve what th
     // The defining identities, against the untouched originals: S0 X = B0, R0 x = b0, and
     // N0 N^{-1} = I. A loaded node that solved the wrong system, or left an operand alone, fails
     // one of them.
-    auto SX = create_zero_tensor<T>("SX", 4, 2);
-    reference_einsum("ij <- ik ; kj", &SX, S0, B2);
+    auto const SX = reference_einsum("ij <- ik ; kj", S0, B2);
     testing::require_tensors_close(SX, B0, blas_tolerance<T>());
 
-    auto Rx = create_zero_tensor<T>("Rx", 4);
-    reference_einsum("i <- ik ; k", &Rx, R0, b2);
+    auto const Rx = reference_einsum("i <- ik ; k", R0, b2);
     testing::require_tensors_close(Rx, b0, blas_tolerance<T>());
 
-    auto NN = create_zero_tensor<T>("NN", 4, 4);
-    reference_einsum("ij <- ik ; kj", &NN, N0, N2);
+    auto const NN = reference_einsum("ij <- ik ; kj", N0, N2);
     testing::require_tensors_close(NN, identity_matrix<T>(4), blas_tolerance<T>());
 }
 
@@ -735,11 +711,9 @@ TEMPLATE_LIST_TEST_CASE("SaveLoad - an LU factorization and its solves round-tri
         REQUIRE(loaded.unbound_manifest_entries().empty());
         loaded.execute();
 
-        auto AX = create_zero_tensor<T>("AX", 4, 2);
-        reference_einsum("ij <- ik ; kj", &AX, Am, B2);
+        auto const AX = reference_einsum("ij <- ik ; kj", Am, B2);
         testing::require_tensors_close(AX, B0, blas_tolerance<T>());
-        auto Ax = create_zero_tensor<T>("Ax", 4);
-        reference_einsum("i <- ik ; k", &Ax, Am, b2);
+        auto const Ax = reference_einsum("i <- ik ; k", Am, b2);
         testing::require_tensors_close(Ax, b0, blas_tolerance<T>());
     }
 }
@@ -805,9 +779,8 @@ TEMPLATE_LIST_TEST_CASE("SaveLoad - a Hermitian eigendecomposition round-trips a
 
     // H0 V = V diag(W), and V^H V = I: the decomposition is a decomposition OF H0, which an
     // eager-against-replay comparison could not tell from one of some other matrix.
-    auto HV = create_zero_tensor<T>("HV", 4, 4);
-    auto VW = create_zero_tensor<T>("VW", 4, 4);
-    reference_einsum("ij <- ik ; kj", &HV, H0, H2);
+    auto       VW = create_zero_tensor<T>("VW", 4, 4);
+    auto const HV = reference_einsum("ij <- ik ; kj", H0, H2);
     for (size_t i = 0; i < 4; ++i) {
         for (size_t j = 0; j < 4; ++j) {
             VW(i, j) = H2(i, j) * static_cast<T>(W2(j));
@@ -815,8 +788,7 @@ TEMPLATE_LIST_TEST_CASE("SaveLoad - a Hermitian eigendecomposition round-trips a
     }
     testing::require_tensors_close(HV, VW, blas_tolerance<T>());
 
-    auto VV = create_zero_tensor<T>("VV", 4, 4);
-    reference_einsum("ij <- ki ; kj", T{0}, &VV, T{1}, H2, H2, /*conj_a=*/true);
+    auto const VV = reference_einsum("ij <- ki ; kj", T{1}, H2, H2, /*conj_a=*/true);
     testing::require_tensors_close(VV, identity_matrix<T>(4), blas_tolerance<T>());
 
     // The eigenvalues-only job agrees on the eigenvalues, and leaves something other than the
@@ -1552,13 +1524,8 @@ TEMPLATE_LIST_TEST_CASE("SaveLoad - spaces, dim symbols and a re-bind at a new s
 
     // Checked against the reference to a tolerance, not bitwise: the reference sums in its own order,
     // and the property under test is that the rebound graph computes this product at all.
-    auto expected = create_zero_tensor<T>("expected", 5, 5);
-    reference_einsum("ij <- ia ; aj", &expected, F2, G2);
-    for (size_t i = 0; i < 5; ++i) {
-        for (size_t j = 0; j < 5; ++j) {
-            REQUIRE_THAT(H2(i, j), CheckWithinRel(expected(i, j), 1000.0 * std::numeric_limits<RemoveComplexT<T>>::epsilon()));
-        }
-    }
+    auto const expected = reference_einsum("ij <- ia ; aj", F2, G2);
+    einsums::testing::require_tensors_close(H2, expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("SaveLoad - a deferred intermediate comes back deferred and rebinds", "[ComputeGraph][SaveLoad][Symbolic]",
@@ -2392,14 +2359,8 @@ TEST_CASE("SaveLoad - a backed tensor keeps its backing and is reopened through 
 
     Tensor<double, 2> ones("B1", 4, 2);
     ones.set_all(1.5);
-    auto expected = create_zero_tensor<double>("E", 3, 2);
-    reference_einsum("i,j <- i,k ; k,j", &expected, A, ones);
-    auto const bound = gemm_rounding_bound(A, ones);
-    for (size_t i = 0; i < 3; ++i) {
-        for (size_t j = 0; j < 2; ++j) {
-            CHECK_THAT(C2(i, j), Catch::Matchers::WithinAbs(expected(i, j), bound(i, j)));
-        }
-    }
+    auto const expected = reference_einsum("i,j <- i,k ; k,j", A, ones);
+    CHECK_THAT(C2, einsums::testing::close_to(expected));
 
     SECTION("a kind nobody registered is refused naming the tensor and the kind") {
         std::string text = saved;
@@ -2504,17 +2465,12 @@ TEST_CASE("SaveLoad - a write backing keeps its access and is reopened for writi
     loaded.apply(manager);
     loaded.execute();
 
-    auto expected = create_zero_tensor<double>("E", 3, 2);
-    reference_einsum("i,j <- i,k ; k,j", &expected, A, B);
-    auto const  bound  = gemm_rounding_bound(A, B);
-    auto const &stored = sink_buffers()["saved"];
+    auto const  expected = reference_einsum("i,j <- i,k ; k,j", A, B);
+    auto const &stored   = sink_buffers()["saved"];
     REQUIRE(stored.size() == 6);
     // The sink holds the backing's column-major order.
-    for (size_t i = 0; i < 3; ++i) {
-        for (size_t j = 0; j < 2; ++j) {
-            CHECK_THAT(stored[i + (j * 3)], Catch::Matchers::WithinAbs(expected(i, j), bound(i, j)));
-        }
-    }
+    einsums::detail::TensorImpl<double> const got(const_cast<double *>(stored.data()), std::vector<size_t>{3, 2}, false);
+    einsums::testing::require_tensors_close(got, expected);
 
     SECTION("an access other than read or write is refused") {
         std::string text = saved;
@@ -2565,17 +2521,11 @@ TEST_CASE("SaveLoad - a result declared at zero is zeroed at every replay of the
     loaded.bind("A", A, "X", X);
     auto manager = cg::PassManager::create_default();
     loaded.apply(manager);
-    auto expected = create_zero_tensor<double>("E", 3, 2);
-    reference_einsum("i,j <- i,k ; k,j", &expected, A, X);
-    auto const bound = gemm_rounding_bound(A, X);
+    auto const expected = reference_einsum("i,j <- i,k ; k,j", A, X);
     for (int replay = 0; replay < 2; ++replay) {
         INFO("replay " << replay);
         loaded.execute();
-        for (size_t i = 0; i < 3; ++i) {
-            for (size_t j = 0; j < 2; ++j) {
-                CHECK_THAT(result(i, j), Catch::Matchers::WithinAbs(expected(i, j), bound(i, j)));
-            }
-        }
+        CHECK_THAT(result, einsums::testing::close_to(expected));
     }
 }
 
@@ -2621,17 +2571,11 @@ TEST_CASE("SaveLoad - a result declared at zero and saved after a bind keeps its
     loaded.bind("A", A, "X", X);
     auto manager = cg::PassManager::create_default();
     loaded.apply(manager);
-    auto expected = create_zero_tensor<double>("E", 3, 2);
-    reference_einsum("i,j <- i,k ; k,j", &expected, A, X);
-    auto const bound = gemm_rounding_bound(A, X);
+    auto const expected = reference_einsum("i,j <- i,k ; k,j", A, X);
     for (int replay = 0; replay < 2; ++replay) {
         INFO("replay " << replay);
         loaded.execute();
-        for (size_t i = 0; i < 3; ++i) {
-            for (size_t j = 0; j < 2; ++j) {
-                CHECK_THAT(result(i, j), Catch::Matchers::WithinAbs(expected(i, j), bound(i, j)));
-            }
-        }
+        CHECK_THAT(result, einsums::testing::close_to(expected));
     }
 }
 
@@ -2676,14 +2620,11 @@ TEST_CASE("SaveLoad - a graph that creates its own intermediate round-trips", "[
     loaded.apply(manager);
     loaded.execute();
 
-    auto T_ref    = create_zero_tensor<double>("T_ref", 3, 2);
-    auto expected = create_zero_tensor<double>("E", 3, 3);
-    reference_einsum("i,j <- i,k ; k,j", &T_ref, A, B);
-    reference_einsum("i,j <- i,k ; k,j", &expected, T_ref, C);
-    // The terms are O(1) and an entry can cancel to almost nothing, where a bound relative to the
-    // entry alone fails on rounding the terms carry (a CI draw gave -1.95e-6), so the bound has a
-    // floor at the terms' scale.
-    testing::require_tensors_close(result, expected, {.rtol = 1e-13, .atol = 1e-13});
+    auto const T_ref    = reference_einsum("i,j <- i,k ; k,j", A, B);
+    auto const expected = reference_einsum("i,j <- i,k ; k,j", T_ref, C);
+    // The terms are O(1) and an entry can cancel to almost nothing (a CI draw gave -1.95e-6); the
+    // reference's bound comes from the terms.
+    testing::require_tensors_close(result, expected);
 
     SECTION("an alloc node that reads a tensor is refused") {
         std::string text = saved;
@@ -3113,9 +3054,8 @@ TEMPLATE_LIST_TEST_CASE("SaveLoad - a rank-0 tensor object loads, binds and comp
     loaded.bind("A", A2, "e", e2);
     loaded.execute();
 
-    RuntimeTensor<T> expected("expected", std::vector<size_t>{});
-    reference_einsum(" <- ij ; ij", T{0}, &expected, testing::prefactor<T>(1.0, 0.5), A2, A2);
-    CHECK_THAT(e2.data()[0], CheckWithinRel(expected.data()[0], 1000.0 * std::numeric_limits<RemoveComplexT<T>>::epsilon()));
+    auto const expected = reference_einsum(" <- ij ; ij", testing::prefactor<T>(1.0, 0.5), A2, A2);
+    CHECK_THAT(e2.data()[0], einsums::testing::close_to(expected));
 }
 
 // Defends: the two rank-0 kinds are not interchangeable at bind. A bare-scalar slot is written
@@ -3194,17 +3134,7 @@ TEST_CASE("SaveLoad - a tensor with a fill function refuses a save", "[ComputeGr
     auto pm = cg::PassManager::create_default();
     graph.apply(pm);
     graph.execute();
-    auto expected = create_zero_tensor<double>("expected", 3, 4);
-    for (size_t i = 0; i < 3; ++i) {
-        for (size_t j = 0; j < 4; ++j) {
-            for (size_t k = 0; k < 3; ++k) {
-                expected(i, j) += 3.0 * B(k, j);
-            }
-        }
-    }
-    for (size_t i = 0; i < 3; ++i) {
-        for (size_t j = 0; j < 4; ++j) {
-            CHECK_THAT(C(i, j), Catch::Matchers::WithinAbs(expected(i, j), 1e-12));
-        }
-    }
+    auto threes = create_zero_tensor<double>("threes", 3, 3); // what the fill function writes
+    threes.set_all(3.0);
+    CHECK_THAT(C, einsums::testing::close_to(reference_einsum("ij <- ik ; kj", threes, B)));
 }
