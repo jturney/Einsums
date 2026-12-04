@@ -77,7 +77,7 @@ inline std::vector<std::string> parse_operand(std::string_view text, std::string
     if (text.empty()) {
         return names;
     }
-    auto check = [&](std::string_view name) {
+    auto const check = [&](std::string_view name) {
         if (name.empty()) {
             EINSUMS_THROW_EXCEPTION(std::invalid_argument, "reference_einsum: empty index name in '{}'", spec);
         }
@@ -467,6 +467,49 @@ class ReferenceResult {
     [[nodiscard]] std::vector<std::size_t> const &dims() const { return _dims; }
     [[nodiscard]] std::size_t                     rank() const { return _dims.size(); }
 
+    /**
+     * @brief The values as a new tensor, for a test that builds an input with the oracle.
+     *
+     * ``auto half = ref.to_tensor<Tensor<double, 3>>("half")`` or ``to_tensor<RuntimeTensor<float>>``:
+     * a static-rank tensor of the same rank or a runtime tensor, each element converted to its type.
+     * Compare a result with @ref close_to instead; this is for feeding values to the code under test.
+     */
+    template <typename TensorType>
+    [[nodiscard]] TensorType to_tensor(std::string name) const {
+        auto out = [&] {
+            if constexpr (std::is_constructible_v<TensorType, std::string, std::vector<std::size_t>, bool>) {
+                return TensorType(std::move(name), _dims, false);
+            } else {
+                static_assert(requires { TensorType::Rank; }, "to_tensor needs a static-rank or runtime tensor type");
+                if (_dims.size() != TensorType::Rank) {
+                    EINSUMS_THROW_EXCEPTION(RankError, "to_tensor: the reference has rank {} but the tensor type has rank {}", _dims.size(),
+                                            TensorType::Rank);
+                }
+                return [&]<std::size_t... I>(std::index_sequence<I...>) {
+                    return TensorType(std::move(name), _dims[I]...);
+                }(std::make_index_sequence<TensorType::Rank>{});
+            }
+        }();
+        using V                       = typename TensorType::ValueType;
+        auto                     dest = out.impl();
+        std::size_t              flat = 0;
+        std::vector<std::size_t> index(_dims.size(), 0);
+        for (std::size_t n = 0; n < _value.size(); ++n) {
+            std::size_t off = 0;
+            for (std::size_t d = 0; d < index.size(); ++d) {
+                off += index[d] * dest.stride(static_cast<int>(d));
+            }
+            dest.data()[off] = static_cast<V>(_value[flat++]);
+            for (std::size_t d = 0; d < index.size(); ++d) {
+                if (++index[d] < _dims[d]) {
+                    break;
+                }
+                index[d] = 0;
+            }
+        }
+        return out;
+    }
+
     /// For the reference functions that build one.
     [[nodiscard]] T            *value_data() { return _value.data(); }
     [[nodiscard]] double       *magnitude_data() { return _magnitude.data(); }
@@ -576,6 +619,37 @@ template <typename AType, typename BType>
 using ResultTypeT = WideT<AccumulatorT<typename AType::ValueType, typename BType::ValueType>>;
 
 } // namespace detail
+
+/**
+ * @brief A tensor's own values as a reference: exact, so its magnitude is |x| and it carries no roundings.
+ *
+ * For an oracle that keeps evolving state in one container, such as a program interpreted
+ * statement by statement: the starting values go in as these, and each statement replaces its
+ * output with the reference that consumed them.
+ */
+template <typename XType>
+    requires requires(XType const &x) { x.impl(); }
+ReferenceResult<detail::WideT<typename XType::ValueType>> reference_of(XType const &x) {
+    using W                    = detail::WideT<typename XType::ValueType>;
+    auto const               v = x.impl();
+    ReferenceResult<W>       result(std::vector<std::size_t>(v.dims().begin(), v.dims().end()));
+    std::vector<std::size_t> index(v.rank(), 0);
+    for (std::size_t flat = 0; flat < v.size(); ++flat) {
+        std::size_t off = 0;
+        for (std::size_t d = 0; d < index.size(); ++d) {
+            off += index[d] * v.stride(static_cast<int>(d));
+        }
+        result.value_data()[flat]     = static_cast<W>(v.data()[off]);
+        result.magnitude_data()[flat] = detail::magnitude_of(v.data()[off]);
+        for (std::size_t d = 0; d < index.size(); ++d) {
+            if (++index[d] < v.dim(static_cast<int>(d))) {
+                break;
+            }
+            index[d] = 0;
+        }
+    }
+    return result;
+}
 
 /**
  * @brief contract(A, B), returned with its rounding bound. See @ref ReferenceResult.

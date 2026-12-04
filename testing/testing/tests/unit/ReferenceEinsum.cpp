@@ -7,6 +7,7 @@
 // Two checks here: small cases worked by hand, and agreement with the templated einsum engine on
 // every spec class the Python fuzzers draw, while that engine still exists to agree with.
 
+#include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/TensorAlgebra.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
@@ -536,4 +537,39 @@ TEST_CASE("reference permute - the returning form", "[Testing][ReferenceEinsum]"
 
     CHECK_THROWS_AS(reference_permute("jj <- ij", A), std::invalid_argument);
     CHECK_THROWS_AS(reference_permute("jk <- ij", A), std::invalid_argument);
+}
+
+TEST_CASE("reference einsum - to_tensor materializes the value for use as an input", "[Testing][ReferenceEinsum]") {
+    auto const A    = einsums::create_random_tensor<double>("A", 3, 4);
+    auto const B    = einsums::create_random_tensor<double>("B", 4, 2);
+    auto const ref  = reference_einsum("ij <- ik ; kj", A, B);
+    auto       want = einsums::create_zero_tensor<double>("want", 3, 2);
+    reference_einsum("ij <- ik ; kj", &want, A, B);
+
+    auto const as_float = ref.to_tensor<einsums::Tensor<float, 2>>("f");
+    CHECK(as_float.name() == "f");
+    auto const as_runtime = ref.to_tensor<einsums::RuntimeTensor<double>>("r");
+    REQUIRE(as_runtime.rank() == 2);
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < 2; ++j) {
+            CHECK(as_float(i, j) == static_cast<float>(want(i, j)));
+            CHECK(as_runtime(i, j) == want(i, j));
+        }
+    }
+    CHECK_THROWS_AS((ref.to_tensor<einsums::Tensor<double, 3>>("wrong")), einsums::RankError);
+}
+
+TEST_CASE("reference einsum - reference_of is a tensor's own values, exact", "[Testing][ReferenceEinsum]") {
+    auto x         = einsums::create_zero_tensor<float>("x", 2, 3);
+    x(0, 1)        = -2.5f;
+    x(1, 2)        = 4.0f;
+    auto const ref = einsums::testing::reference_of(x);
+    CHECK(ref.terms() == 0);
+    REQUIRE(ref.dims() == std::vector<size_t>{2, 3});
+    CHECK(ref.impl().data()[0 + 1 * 2] == -2.5);
+    CHECK(ref.magnitude().data()[0 + 1 * 2] == 2.5);
+    CHECK(ref.impl().data()[1 + 2 * 2] == 4.0);
+    // As an operand it adds nothing to the chain but the contraction's own roundings.
+    auto const y = einsums::create_random_tensor<double>("y", 3, 2);
+    CHECK(reference_einsum("ij <- ik ; kj", ref, y).terms() == 3 + 1);
 }
