@@ -43,60 +43,56 @@ bool close_to(T got, T want) {
 } // namespace
 
 TEMPLATE_LIST_TEST_CASE("String einsum - arrow notation, direct execute", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 4, 3);
-    auto B          = create_random_tensor<T>("B", 3, 5);
-    auto C          = create_zero_tensor<T>("C", 4, 5);
-    auto C_expected = create_zero_tensor<T>("Ce", 4, 5);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 4, 3);
+    auto B  = create_random_tensor<T>("B", 3, 5);
+    auto C  = create_zero_tensor<T>("C", 4, 5);
 
     // Reference via template-based einsum
-    reference_einsum("ij <- ik ; kj", &C_expected, A, B);
+    auto const C_expected = reference_einsum("ij <- ik ; kj", A, B);
 
     // String-based direct execution (no capture)
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ij <- ik ; kj", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - numpy notation, direct execute", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 4, 3);
-    auto B          = create_random_tensor<T>("B", 3, 5);
-    auto C          = create_zero_tensor<T>("C", 4, 5);
-    auto C_expected = create_zero_tensor<T>("Ce", 4, 5);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 4, 3);
+    auto B  = create_random_tensor<T>("B", 3, 5);
+    auto C  = create_zero_tensor<T>("C", 4, 5);
 
-    reference_einsum("ij <- ik ; kj", &C_expected, A, B);
+    auto const C_expected = reference_einsum("ij <- ik ; kj", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ik;kj -> ij", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - with prefactors", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 3, 4);
-    auto B          = create_random_tensor<T>("B", 4, 3);
-    auto C          = create_random_tensor<T>("C", 3, 3);
-    auto C_expected = Tensor<T, 2>(C);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 3, 4);
+    auto B  = create_random_tensor<T>("B", 4, 3);
+    auto C  = create_random_tensor<T>("C", 3, 3);
 
-    reference_einsum("ij <- ik ; kj", T(2.0), &C_expected, T(3.0), A, B);
+    auto const C_expected = reference_einsum("ij <- ik ; kj", T(2.0), C, T(3.0), A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ij <- ik ; kj", T(2.0), &C, T(3.0), A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - graph capture and execute", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 5, 3);
-    auto B          = create_random_tensor<T>("B", 3, 4);
-    auto C          = create_zero_tensor<T>("C", 5, 4);
-    auto C_expected = create_zero_tensor<T>("Ce", 5, 4);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 5, 3);
+    auto B  = create_random_tensor<T>("B", 3, 4);
+    auto C  = create_zero_tensor<T>("C", 5, 4);
 
-    reference_einsum("ij <- ik ; kj", &C_expected, A, B);
+    auto const C_expected = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("string_einsum_test");
     {
@@ -107,21 +103,19 @@ TEMPLATE_LIST_TEST_CASE("String einsum - graph capture and execute", "[ComputeGr
     REQUIRE(graph.num_nodes() == 1);
     graph.execute();
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - chain in graph", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
-    using T     = TestType;
-    auto A      = create_random_tensor<T>("A", 4, 3);
-    auto B      = create_random_tensor<T>("B", 3, 5);
-    auto D      = create_random_tensor<T>("D", 5, 2);
-    auto T1     = create_zero_tensor<T>("T1", 4, 5);
-    auto E      = create_zero_tensor<T>("E", 4, 2);
-    auto T1_ref = create_zero_tensor<T>("T1r", 4, 5);
-    auto E_ref  = create_zero_tensor<T>("Er", 4, 2);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 4, 3);
+    auto B  = create_random_tensor<T>("B", 3, 5);
+    auto D  = create_random_tensor<T>("D", 5, 2);
+    auto T1 = create_zero_tensor<T>("T1", 4, 5);
+    auto E  = create_zero_tensor<T>("E", 4, 2);
 
-    reference_einsum("ij <- ik ; kj", &T1_ref, A, B);
-    reference_einsum("il <- ij ; jl", &E_ref, T1_ref, D);
+    auto const T1_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const E_ref  = reference_einsum("il <- ij ; jl", T1_ref, D);
 
     cg::Graph graph("string_chain");
     {
@@ -133,7 +127,7 @@ TEMPLATE_LIST_TEST_CASE("String einsum - chain in graph", "[ComputeGraph][String
     REQUIRE(graph.num_nodes() == 2);
     graph.execute();
 
-    einsums::testing::require_tensors_close(E, E_ref, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(E, E_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - works with optimization passes", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
@@ -142,9 +136,7 @@ TEMPLATE_LIST_TEST_CASE("String einsum - works with optimization passes", "[Comp
     auto B  = create_random_tensor<T>("B", 3, 5);
     auto C  = create_random_tensor<T>("C", 4, 5);
 
-    auto C_ref = Tensor<T, 2>(C);
-    linear_algebra::scale(2.0, &C_ref);
-    reference_einsum("ij <- ik ; kj", T(0.0), &C_ref, T(1.0), A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B); // the zero prefactor overwrites C
 
     cg::Graph graph("string_with_passes");
     {
@@ -162,7 +154,7 @@ TEMPLATE_LIST_TEST_CASE("String einsum - works with optimization passes", "[Comp
 
     graph.execute();
 
-    einsums::testing::require_tensors_close(C, C_ref, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - pipeline with loop", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
@@ -195,31 +187,23 @@ TEMPLATE_LIST_TEST_CASE("String einsum - pipeline with loop", "[ComputeGraph][St
 
     REQUIRE(count == 3);
 
-    // acc = 3 * C = 3 * A * B
-    auto C_ref = create_zero_tensor<T>("Cref", 3, 3);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE(close_to<T>(acc(ii, jj), T(3.0) * C_ref(ii, jj)));
-        }
-    }
+    // acc = C + C + C, with C = A * B: three additions, each rounded.
+    einsums::testing::require_tensors_close(acc, einsums::testing::reference_accumulated(reference_einsum("ij <- ik ; kj", A, B), 3));
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - transposed A", "[ComputeGraph][StringEinsum]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 3, 4);
-    auto B          = create_random_tensor<T>("B", 3, 5);
-    auto C          = create_zero_tensor<T>("C", 4, 5);
-    auto C_expected = create_zero_tensor<T>("Ce", 4, 5);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 3, 4);
+    auto B  = create_random_tensor<T>("B", 3, 5);
+    auto C  = create_zero_tensor<T>("C", 4, 5);
 
     // C[i,j] = A[k,i] * B[k,j]  (A is transposed)
-    reference_einsum("ij <- ki ; kj", &C_expected, A, B);
+    auto const C_expected = reference_einsum("ij <- ki ; kj", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ij <- ki ; kj", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -227,77 +211,63 @@ TEMPLATE_LIST_TEST_CASE("String einsum - transposed A", "[ComputeGraph][StringEi
 // ═══════════════════════════════════════════════════════════════════════════
 
 TEMPLATE_LIST_TEST_CASE("String einsum - GEMV (matrix-vector)", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 4, 3);
-    auto x          = create_random_tensor<T>("x", 3);
-    auto y          = create_zero_tensor<T>("y", 4);
-    auto y_expected = create_zero_tensor<T>("ye", 4);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 4, 3);
+    auto x  = create_random_tensor<T>("x", 3);
+    auto y  = create_zero_tensor<T>("y", 4);
 
-    reference_einsum("i <- ik ; k", &y_expected, A, x);
+    auto const y_expected = reference_einsum("i <- ik ; k", A, x);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("i <- ik ; k", &y, A, x);
     CHECK(std::string{cg::dispatch::last_dispatch_route()} == "gemv_mat_vec_runtime");
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        REQUIRE(std::abs(y(ii) - y_expected(ii)) < route_tolerance<T>());
-    }
+    einsums::testing::require_tensors_close(y, y_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - GEMV transposed", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 3, 4);
-    auto x          = create_random_tensor<T>("x", 3);
-    auto y          = create_zero_tensor<T>("y", 4);
-    auto y_expected = create_zero_tensor<T>("ye", 4);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 3, 4);
+    auto x  = create_random_tensor<T>("x", 3);
+    auto y  = create_zero_tensor<T>("y", 4);
 
-    reference_einsum("i <- ki ; k", &y_expected, A, x);
+    auto const y_expected = reference_einsum("i <- ki ; k", A, x);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("i <- ki ; k", &y, A, x);
     CHECK(std::string{cg::dispatch::last_dispatch_route()} == "gemv_mat_vec_runtime");
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        REQUIRE(std::abs(y(ii) - y_expected(ii)) < route_tolerance<T>());
-    }
+    einsums::testing::require_tensors_close(y, y_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - GEMV vector * matrix", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto x          = create_random_tensor<T>("x", 3);
-    auto B          = create_random_tensor<T>("B", 3, 5);
-    auto y          = create_zero_tensor<T>("y", 5);
-    auto y_expected = create_zero_tensor<T>("ye", 5);
+    using T = TestType;
+    auto x  = create_random_tensor<T>("x", 3);
+    auto B  = create_random_tensor<T>("B", 3, 5);
+    auto y  = create_zero_tensor<T>("y", 5);
 
-    reference_einsum("j <- k ; kj", &y_expected, x, B);
+    auto const y_expected = reference_einsum("j <- k ; kj", x, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("j <- k ; kj", &y, x, B);
     CHECK(std::string{cg::dispatch::last_dispatch_route()} == "gemv_vec_mat_runtime");
 
-    for (size_t jj = 0; jj < 5; jj++) {
-        REQUIRE(std::abs(y(jj) - y_expected(jj)) < route_tolerance<T>());
-    }
+    einsums::testing::require_tensors_close(y, y_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - GER (outer product)", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto x          = create_random_tensor<T>("x", 4);
-    auto y          = create_random_tensor<T>("y", 5);
-    auto C          = create_zero_tensor<T>("C", 4, 5);
-    auto C_expected = create_zero_tensor<T>("Ce", 4, 5);
+    using T = TestType;
+    auto x  = create_random_tensor<T>("x", 4);
+    auto y  = create_random_tensor<T>("y", 5);
+    auto C  = create_zero_tensor<T>("C", 4, 5);
 
-    reference_einsum("ij <- i ; j", &C_expected, x, y);
+    auto const C_expected = reference_einsum("ij <- i ; j", x, y);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture, einsums-no-link-index)
     cg::einsum("ij <- i ; j", &C, x, y);
     CHECK(std::string{cg::dispatch::last_dispatch_route()} == "ger_runtime");
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_expected(ii, jj)) < route_tolerance<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - DOT product", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
@@ -334,33 +304,26 @@ TEMPLATE_LIST_TEST_CASE("String einsum - DOT product", "[ComputeGraph][StringEin
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - direct product (element-wise)", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 3, 4);
-    auto B          = create_random_tensor<T>("B", 3, 4);
-    auto C          = create_zero_tensor<T>("C", 3, 4);
-    auto C_expected = create_zero_tensor<T>("Ce", 3, 4);
-
-    linear_algebra::direct_product(T{1}, A, B, T{0}, &C_expected);
+    using T               = TestType;
+    auto       A          = create_random_tensor<T>("A", 3, 4);
+    auto       B          = create_random_tensor<T>("B", 3, 4);
+    auto       C          = create_zero_tensor<T>("C", 3, 4);
+    auto const C_expected = reference_einsum("ij <- ij ; ij", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ij <- ij ; ij", &C, A, B);
     CHECK(std::string{cg::dispatch::last_dispatch_route()} == "direct_product_runtime");
 
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_expected(ii, jj)) < route_tolerance<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - GEMV in graph capture", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 4, 3);
-    auto x          = create_random_tensor<T>("x", 3);
-    auto y          = create_zero_tensor<T>("y", 4);
-    auto y_expected = create_zero_tensor<T>("ye", 4);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 4, 3);
+    auto x  = create_random_tensor<T>("x", 3);
+    auto y  = create_zero_tensor<T>("y", 4);
 
-    reference_einsum("i <- ik ; k", &y_expected, A, x);
+    auto const y_expected = reference_einsum("i <- ik ; k", A, x);
 
     cg::Graph graph("gemv_graph");
     {
@@ -370,19 +333,16 @@ TEMPLATE_LIST_TEST_CASE("String einsum - GEMV in graph capture", "[ComputeGraph]
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        REQUIRE(std::abs(y(ii) - y_expected(ii)) < route_tolerance<T>());
-    }
+    einsums::testing::require_tensors_close(y, y_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - GER in graph capture", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto x          = create_random_tensor<T>("x", 3);
-    auto y          = create_random_tensor<T>("y", 4);
-    auto C          = create_zero_tensor<T>("C", 3, 4);
-    auto C_expected = create_zero_tensor<T>("Ce", 3, 4);
+    using T = TestType;
+    auto x  = create_random_tensor<T>("x", 3);
+    auto y  = create_random_tensor<T>("y", 4);
+    auto C  = create_zero_tensor<T>("C", 3, 4);
 
-    reference_einsum("ij <- i ; j", &C_expected, x, y);
+    auto const C_expected = reference_einsum("ij <- i ; j", x, y);
 
     cg::Graph graph("ger_graph");
     {
@@ -393,26 +353,21 @@ TEMPLATE_LIST_TEST_CASE("String einsum - GER in graph capture", "[ComputeGraph][
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_expected(ii, jj)) < route_tolerance<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - multi-char indices with GEMM", "[ComputeGraph][StringEinsum][Phase2]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 4, 3);
-    auto B          = create_random_tensor<T>("B", 3, 5);
-    auto C          = create_zero_tensor<T>("C", 4, 5);
-    auto C_expected = create_zero_tensor<T>("Ce", 4, 5);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 4, 3);
+    auto B  = create_random_tensor<T>("B", 3, 5);
+    auto C  = create_zero_tensor<T>("C", 4, 5);
 
-    reference_einsum("ij <- ik ; kj", &C_expected, A, B);
+    auto const C_expected = reference_einsum("ij <- ik ; kj", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("mu,nu <- mu,rho ; rho,nu", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -422,61 +377,57 @@ TEMPLATE_LIST_TEST_CASE("String einsum - multi-char indices with GEMM", "[Comput
 TEMPLATE_LIST_TEST_CASE("String einsum - rank-3 contraction to rank-2", "[ComputeGraph][StringEinsum][HighRank]", testing::AllScalarTypes) {
     using T = TestType;
     // C[i,l] = A[i,j,k] * B[j,k,l]  (contract over j,k)
-    auto A          = create_random_tensor<T>("A", 3, 4, 5);
-    auto B          = create_random_tensor<T>("B", 4, 5, 2);
-    auto C          = create_zero_tensor<T>("C", 3, 2);
-    auto C_expected = create_zero_tensor<T>("Ce", 3, 2);
+    auto A = create_random_tensor<T>("A", 3, 4, 5);
+    auto B = create_random_tensor<T>("B", 4, 5, 2);
+    auto C = create_zero_tensor<T>("C", 3, 2);
 
-    reference_einsum("il <- ijk ; jkl", &C_expected, A, B);
+    auto const C_expected = reference_einsum("il <- ijk ; jkl", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("il <- ijk ; jkl", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - rank-3 contraction to rank-1", "[ComputeGraph][StringEinsum][HighRank]", testing::AllScalarTypes) {
     using T = TestType;
     // C[i] = A[i,j,k] * B[j,i,k]  (contract over j,k)
-    auto A          = create_random_tensor<T>("A", 3, 4, 5);
-    auto B          = create_random_tensor<T>("B", 4, 3, 5);
-    auto C          = create_zero_tensor<T>("C", 3);
-    auto C_expected = create_zero_tensor<T>("Ce", 3);
+    auto A = create_random_tensor<T>("A", 3, 4, 5);
+    auto B = create_random_tensor<T>("B", 4, 3, 5);
+    auto C = create_zero_tensor<T>("C", 3);
 
-    reference_einsum("i <- ijk ; jik", &C_expected, A, B);
+    auto const C_expected = reference_einsum("i <- ijk ; jik", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("i <- ijk ; jik", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - rank-3 × rank-2 contraction", "[ComputeGraph][StringEinsum][HighRank]", testing::AllScalarTypes) {
     using T = TestType;
     // C[i,j] = A[i,j,k] * B[k,j]  (contract over k)
     // Note: j appears in A, B, and C, it's a target index, not a link
-    auto A          = create_random_tensor<T>("A", 3, 4, 5);
-    auto B          = create_random_tensor<T>("B", 5, 4);
-    auto C          = create_zero_tensor<T>("C", 3, 4);
-    auto C_expected = create_zero_tensor<T>("Ce", 3, 4);
+    auto A = create_random_tensor<T>("A", 3, 4, 5);
+    auto B = create_random_tensor<T>("B", 5, 4);
+    auto C = create_zero_tensor<T>("C", 3, 4);
 
-    reference_einsum("ij <- ijk ; kj", &C_expected, A, B);
+    auto const C_expected = reference_einsum("ij <- ijk ; kj", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ij <- ijk ; kj", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - rank-3 × rank-3 to rank-2 in graph", "[ComputeGraph][StringEinsum][HighRank]",
                         testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 3, 4, 5);
-    auto B          = create_random_tensor<T>("B", 4, 5, 2);
-    auto C          = create_zero_tensor<T>("C", 3, 2);
-    auto C_expected = create_zero_tensor<T>("Ce", 3, 2);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 3, 4, 5);
+    auto B  = create_random_tensor<T>("B", 4, 5, 2);
+    auto C  = create_zero_tensor<T>("C", 3, 2);
 
-    reference_einsum("il <- ijk ; jkl", &C_expected, A, B);
+    auto const C_expected = reference_einsum("il <- ijk ; jkl", A, B);
 
     cg::Graph graph("rank3_graph");
     {
@@ -486,38 +437,36 @@ TEMPLATE_LIST_TEST_CASE("String einsum - rank-3 × rank-3 to rank-2 in graph", "
 
     graph.execute();
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - rank-4 contraction", "[ComputeGraph][StringEinsum][HighRank]", testing::AllScalarTypes) {
     using T = TestType;
     // C[i,j,k,l] = A[i,j,p] * B[k,l,p]  (contract over p)
-    auto A          = create_random_tensor<T>("A", 2, 3, 4);
-    auto B          = create_random_tensor<T>("B", 2, 3, 4);
-    auto C          = create_zero_tensor<T>("C", 2, 3, 2, 3);
-    auto C_expected = create_zero_tensor<T>("Ce", 2, 3, 2, 3);
+    auto A = create_random_tensor<T>("A", 2, 3, 4);
+    auto B = create_random_tensor<T>("B", 2, 3, 4);
+    auto C = create_zero_tensor<T>("C", 2, 3, 2, 3);
 
-    reference_einsum("ijkl <- ijp ; klp", &C_expected, A, B);
+    auto const C_expected = reference_einsum("ijkl <- ijp ; klp", A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ijkl <- ijp ; klp", &C, A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String einsum - higher-rank with prefactors", "[ComputeGraph][StringEinsum][HighRank]", testing::AllScalarTypes) {
-    using T         = TestType;
-    auto A          = create_random_tensor<T>("A", 3, 4, 5);
-    auto B          = create_random_tensor<T>("B", 4, 5, 2);
-    auto C          = create_random_tensor<T>("C", 3, 2);
-    auto C_expected = Tensor<T, 2>(C);
+    using T = TestType;
+    auto A  = create_random_tensor<T>("A", 3, 4, 5);
+    auto B  = create_random_tensor<T>("B", 4, 5, 2);
+    auto C  = create_random_tensor<T>("C", 3, 2);
 
-    reference_einsum("il <- ijk ; jkl", T(2.0), &C_expected, T(3.0), A, B);
+    auto const C_expected = reference_einsum("il <- ijk ; jkl", T(2.0), C, T(3.0), A, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("il <- ijk ; jkl", T(2.0), &C, T(3.0), A, B);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -529,13 +478,12 @@ TEMPLATE_LIST_TEST_CASE("String permute - matrix transpose, direct execute", "[C
     auto A  = create_random_tensor<T>("A", 4, 3);
     auto C  = create_zero_tensor<T>("C", 3, 4);
 
-    auto C_expected = create_zero_tensor<T>("Ce", 3, 4);
-    reference_permute("ji <- ij", T(0.0), &C_expected, T(1.0), A);
+    auto const C_expected = reference_permute("ji <- ij", A);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::permute("ji <- ij", &C, A);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String permute - with prefactors", "[ComputeGraph][StringPermute]", testing::AllScalarTypes) {
@@ -543,13 +491,12 @@ TEMPLATE_LIST_TEST_CASE("String permute - with prefactors", "[ComputeGraph][Stri
     auto A  = create_random_tensor<T>("A", 4, 3);
     auto C  = create_random_tensor<T>("C", 3, 4);
 
-    auto C_expected = Tensor<T, 2>(C);
-    reference_permute("ji <- ij", T(2.0), &C_expected, T(3.0), A);
+    auto const C_expected = reference_permute("ji <- ij", T(2.0), C, T(3.0), A);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::permute("ji <- ij", T(2.0), &C, T(3.0), A);
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String permute - rank-3 transpose", "[ComputeGraph][StringPermute]", testing::AllScalarTypes) {
@@ -557,16 +504,12 @@ TEMPLATE_LIST_TEST_CASE("String permute - rank-3 transpose", "[ComputeGraph][Str
     auto A  = create_random_tensor<T>("A", 3, 4, 5);
     auto C  = create_zero_tensor<T>("C", 5, 3, 4);
 
-    auto C_expected = create_zero_tensor<T>("Ce", 5, 3, 4);
-    reference_permute("kij <- ijk", T(0.0), &C_expected, T(1.0), A);
+    auto const C_expected = reference_permute("kij <- ijk", A);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::permute("kij <- ijk", &C, A);
 
-    for (size_t ii = 0; ii < 5; ii++)
-        for (size_t jj = 0; jj < 3; jj++)
-            for (size_t kk = 0; kk < 4; kk++)
-                REQUIRE(close_to<T>(C(ii, jj, kk), C_expected(ii, jj, kk)));
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String permute - graph capture and execute", "[ComputeGraph][StringPermute]", testing::AllScalarTypes) {
@@ -574,8 +517,7 @@ TEMPLATE_LIST_TEST_CASE("String permute - graph capture and execute", "[ComputeG
     auto A  = create_random_tensor<T>("A", 4, 3);
     auto C  = create_zero_tensor<T>("C", 3, 4);
 
-    auto C_expected = create_zero_tensor<T>("Ce", 3, 4);
-    reference_permute("ji <- ij", T(0.0), &C_expected, T(1.0), A);
+    auto const C_expected = reference_permute("ji <- ij", A);
 
     cg::Graph graph("string_permute_test");
     {
@@ -586,7 +528,7 @@ TEMPLATE_LIST_TEST_CASE("String permute - graph capture and execute", "[ComputeG
     REQUIRE(graph.num_nodes() == 1);
     graph.execute();
 
-    einsums::testing::require_tensors_close(C, C_expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, C_expected);
 }
 
 TEMPLATE_LIST_TEST_CASE("String permute - identity (no reorder)", "[ComputeGraph][StringPermute]", testing::AllScalarTypes) {
@@ -903,9 +845,8 @@ TEMPLATE_TEST_CASE("String einsum - eager exchange contraction streams", "[Compu
     auto         TEI = create_random_tensor<T>("TEI", n, n, n, n);
     auto         D   = create_random_tensor<T>("D", n, n);
     auto         K   = create_zero_tensor<T>("K", n, n);
-    auto         K_r = create_zero_tensor<T>("K_r", n, n);
 
-    reference_einsum("ij <- ikjl ; kl", T{0}, &K_r, T{-1}, TEI, D);
+    auto const K_r = reference_einsum("ij <- ikjl ; kl", T{-1}, TEI, D);
 
     packed_gemm::last_contraction_route() = "none";
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
@@ -914,11 +855,7 @@ TEMPLATE_TEST_CASE("String einsum - eager exchange contraction streams", "[Compu
     CHECK(std::string{packed_gemm::last_contraction_route()} == "stream");
 
     using R = RemoveComplexT<T>;
-    for (size_t a = 0; a < n; a++) {
-        for (size_t b = 0; b < n; b++) {
-            REQUIRE(std::abs(K(a, b) - K_r(a, b)) <= R(1000) * std::numeric_limits<R>::epsilon() * static_cast<R>(n * n));
-        }
-    }
+    einsums::testing::require_tensors_close(K, K_r);
 }
 
 namespace {
@@ -933,16 +870,9 @@ void check_rewritten_route(std::string const &spec, std::string const &prefix, A
     T const ab_pf = testing::prefactor<T>(-1.25, 0.3);
 
     cg::EinsumFormatString const format{std::string_view{spec}};
-    auto                         expected = C0;
-    reference_einsum(spec, c_pf, &expected, ab_pf, A, B);
+    auto const                   expected = reference_einsum(spec, c_pf, C0, ab_pf, A, B);
 
-    auto const same = [&](auto const &C) {
-        auto const *got  = C.data();
-        auto const *want = expected.data();
-        for (size_t e = 0; e < C.size(); e++) {
-            REQUIRE(std::abs(got[e] - want[e]) < route_tolerance<T>());
-        }
-    };
+    auto const same = [&](auto const &C) { einsums::testing::require_tensors_close(C, expected); };
 
     INFO("spec " << spec);
     auto eager = C0;
@@ -1059,16 +989,13 @@ TEMPLATE_LIST_TEST_CASE("String einsum - a repeated output letter over an aliase
 
     // "ii <- ii ; i" with C as A: the aliased operand's index list is C's own, which is the one
     // in-place shape the dispatcher permits.
-    auto expected = C;
-    auto A_copy   = C;
-    reference_einsum("ii <- ii ; i", c_pf, &expected, ab_pf, A_copy, B);
+    auto       A_copy   = C;
+    auto const expected = reference_einsum("ii <- ii ; i", c_pf, C, ab_pf, A_copy, B);
 
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ii <- ii ; i", c_pf, &C, ab_pf, C, B);
     REQUIRE(std::string{cg::dispatch::last_dispatch_route()} == "generic_loop_repeated_indices");
-    for (size_t e = 0; e < C.size(); e++) {
-        REQUIRE(std::abs(C.data()[e] - expected.data()[e]) < route_tolerance<T>());
-    }
+    einsums::testing::require_tensors_close(C, expected);
 }
 
 // ── One GEMM over merged axes ─────────────────────────────────────────────────
@@ -1094,16 +1021,15 @@ RuntimeTensor<T> filled_runtime(std::string const &name, std::vector<size_t> con
 template <typename T>
 std::string fused_case(std::string const &spec, std::vector<size_t> const &c_dims, std::vector<size_t> const &a_dims,
                        std::vector<size_t> const &b_dims) {
-    auto A        = filled_runtime<T>("A", a_dims, 0.1);
-    auto B        = filled_runtime<T>("B", b_dims, 0.7);
-    auto C        = filled_runtime<T>("C", c_dims, 1.3);
-    auto expected = C;
-    reference_einsum(spec, T{0.5}, &expected, T{-2}, A, B);
+    auto       A        = filled_runtime<T>("A", a_dims, 0.1);
+    auto       B        = filled_runtime<T>("B", b_dims, 0.7);
+    auto       C        = filled_runtime<T>("C", c_dims, 1.3);
+    auto const expected = reference_einsum(spec, T{0.5}, C, T{-2}, A, B);
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum(cg::EinsumFormatString{std::string_view{spec}}, T{0.5}, &C, T{-2}, A, B);
     std::string route{cg::dispatch::last_dispatch_route()};
     INFO("spec " << spec << " route " << route);
-    einsums::testing::require_tensors_close(C, expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, expected);
     return route;
 }
 
@@ -1142,16 +1068,15 @@ TEMPLATE_LIST_TEST_CASE("String einsum - the fused route reads views through the
     using T = TestType;
     // A permuted view whose merged group is still one run in memory: A(i, j, l) viewed from a
     // tensor stored as (l, i, j).
-    auto stored = filled_runtime<T>("stored", {2, 3, 4}, 0.4);
-    auto A      = stored.permute_view({1, 2, 0});
-    auto B      = filled_runtime<T>("B", {2, 5}, 0.9);
-    auto C      = filled_runtime<T>("C", {3, 4, 5}, 1.1);
-    auto expect = C;
-    reference_einsum("ijk <- ijl ; lk", T{0}, &expect, T{1}, A, B);
+    auto       stored = filled_runtime<T>("stored", {2, 3, 4}, 0.4);
+    auto       A      = stored.permute_view({1, 2, 0});
+    auto       B      = filled_runtime<T>("B", {2, 5}, 0.9);
+    auto       C      = filled_runtime<T>("C", {3, 4, 5}, 1.1);
+    auto const expect = reference_einsum("ijk <- ijl ; lk", A, B);
     // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
     cg::einsum("ijk <- ijl ; lk", &C, A, B);
     CHECK(std::string{cg::dispatch::last_dispatch_route()} == "gemm_fused_runtime");
-    einsums::testing::require_tensors_close(C, expect, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+    einsums::testing::require_tensors_close(C, expect);
 }
 
 // ── The parse cache ───────────────────────────────────────────────────────────
@@ -1185,11 +1110,10 @@ TEST_CASE("String einsum - a cached spec is never conjugated by the call that us
 
     for (bool const conj : {true, false, true, false}) {
         INFO("conj_a " << conj);
-        auto expected = create_zero_tensor<T>("expected", 3, 2);
-        reference_einsum("ij <- ik ; kj", T{0}, &expected, T{1}, A, B, conj, false);
+        auto const expected = reference_einsum("ij <- ik ; kj", T{1}, A, B, conj, false);
         // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
         cg::einsum("ij <- ik ; kj", T{0}, &C, T{1}, A, B, conj, false);
-        einsums::testing::require_tensors_close(C, expected, {.rtol = route_tolerance<T>(), .atol = route_tolerance<T>()});
+        einsums::testing::require_tensors_close(C, expected);
     }
     auto const cached = cg::detail::parse_einsum_cached("ij <- ik ; kj");
     CHECK_FALSE(cached->conj_a);
