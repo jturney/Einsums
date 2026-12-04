@@ -12,6 +12,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cstring>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include <Einsums/Testing.hpp>
 
 using einsums::testing::reference_einsum;
+using einsums::testing::reference_permute;
 
 using namespace einsums;
 namespace cg = einsums::compute_graph;
@@ -360,10 +362,7 @@ TEST_CASE("TransferInsertion - loop seam: body GPU consumer of a parent producer
         auto acc = create_zero_tensor<float>("acc", 128, 128);
 
         // Reference: X = A*B (parent), acc = X*Cc (one loop iteration).
-        auto X_ref   = Tensor<float, 2>("X_ref", 128, 128);
-        auto acc_ref = Tensor<float, 2>("acc_ref", 128, 128);
-        reference_einsum("ij <- ik ; kj", 0.0, &X_ref, 1.0, A, B);
-        reference_einsum("ij <- ik ; kj", 0.0, &acc_ref, 1.0, X_ref, Cc);
+        auto const acc_ref = reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, B), Cc);
 
         cg::Graph graph("loop-seam-fwd");
         {
@@ -415,9 +414,7 @@ TEST_CASE("TransferInsertion - loop seam: body GPU consumer of a parent producer
         // End-to-end numerics (correct under the memory-transparent mock; the
         // structure above is what keeps it correct on real hardware).
         graph.execute();
-        for (size_t ii = 0; ii < 128; ii++)
-            for (size_t jj = 0; jj < 128; jj++)
-                CHECK(acc(ii, jj) == Catch::Approx(acc_ref(ii, jj)).margin(1e-3f));
+        CHECK_THAT(acc, einsums::testing::close_to(acc_ref));
     }
 }
 
@@ -736,17 +733,12 @@ TEST_CASE("TransferInsertion - skips H2D for dead input (c_prefactor=0)", "[Comp
     CHECK(tc.h2d_total == 2); // A and B, not C
 
     // The graph should still execute correctly.
-    auto C_ref = Tensor<float, 2>("C_ref", 128, 128);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     graph.apply<cg::passes::TransferElimination>();
     graph.execute();
 
-    for (size_t ii = 0; ii < 128; ii++) {
-        for (size_t jj = 0; jj < 128; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-4f));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 TEST_CASE("TransferInsertion - GPU→GPU chain: no D2H between consecutive GPU nodes", "[ComputeGraph][GPU]") {
@@ -1409,10 +1401,8 @@ TEST_CASE("GPU pass pipeline end-to-end: chained GEMMs", "[ComputeGraph][GPU]") 
     auto D = create_zero_tensor<float>("D", 128, 128);
 
     // Reference: compute on CPU.
-    auto C_ref = Tensor<float, 2>(C);
-    auto D_ref = Tensor<float, 2>(D);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &D_ref, 1.0, C_ref, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", C_ref, B);
 
     cg::Graph graph("gpu-pipeline");
     {
@@ -1438,12 +1428,8 @@ TEST_CASE("GPU pass pipeline end-to-end: chained GEMMs", "[ComputeGraph][GPU]") 
     graph.execute();
 
     // Verify BOTH intermediates and final output.
-    for (size_t ii = 0; ii < 128; ii++) {
-        for (size_t jj = 0; jj < 128; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-4f));
-            CHECK(D(ii, jj) == Catch::Approx(D_ref(ii, jj)).margin(1e-4f));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
+    CHECK_THAT(D, einsums::testing::close_to(D_ref));
 }
 
 TEST_CASE("GPU pass pipeline: mixed GPU/CPU graph produces correct results", "[ComputeGraph][GPU]") {
@@ -1454,9 +1440,7 @@ TEST_CASE("GPU pass pipeline: mixed GPU/CPU graph produces correct results", "[C
     auto C = create_zero_tensor<float>("C", 128, 128);
 
     // Reference.
-    auto C_ref = Tensor<float, 2>(C);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
-    linear_algebra::scale(2.0, &C_ref);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", 2.0, A, B);
 
     cg::Graph graph("mixed-gpu-cpu");
     {
@@ -1480,12 +1464,7 @@ TEST_CASE("GPU pass pipeline: mixed GPU/CPU graph produces correct results", "[C
 
     // Execute and verify correctness.
     graph.execute();
-
-    for (size_t ii = 0; ii < 128; ii++) {
-        for (size_t jj = 0; jj < 128; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-4f));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 TEST_CASE("GPU runtime fallback when dispatch is not applicable", "[ComputeGraph][GPU]") {
@@ -1543,9 +1522,8 @@ TEST_CASE("GPU dispatch leaves a GEMM-shaped einsum with a permutation operator 
     auto             B = create_random_tensor<float>("B", n, n);
     auto             C = create_zero_tensor<float>("C", n, n);
 
-    Tensor<float, 2> AB("AB", n, n);
-    AB.zero();
-    reference_einsum("ij <- ik ; kj", 0.0f, &AB, 1.0f, A, B);
+    auto const AB   = reference_einsum("ij <- ik ; kj", A, B);
+    auto const want = reference_permute("ij <- ji", 1.0, AB, -1.0, AB); // A B - (A B)^T
 
     cg::Graph graph("gpu-operator-gemm");
     {
@@ -1559,11 +1537,7 @@ TEST_CASE("GPU dispatch leaves a GEMM-shaped einsum with a permutation operator 
 
     // Defends against try_gpu_gemm reading only the index lists: the plain GEMM it
     // issued for this node wrote A B and dropped the transposed term.
-    for (size_t ii = 0; ii < n; ii++) {
-        for (size_t jj = 0; jj < n; jj++) {
-            REQUIRE(C(ii, jj) == Catch::Approx(AB(ii, jj) - AB(jj, ii)).margin(1e-4f));
-        }
-    }
+    einsums::testing::require_tensors_close(C, want);
 }
 
 TEST_CASE("StreamAssignment - transfers get stream 1, compute gets stream 0", "[ComputeGraph][GPU]") {
@@ -1623,9 +1597,7 @@ TEST_CASE("GPU pipeline: GEMM then Scale stays on GPU", "[ComputeGraph][GPU]") {
     auto C = create_zero_tensor<float>("C", 128, 128);
 
     // Reference.
-    auto C_ref = Tensor<float, 2>(C);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
-    linear_algebra::scale(2.0f, &C_ref);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", 2.0, A, B);
 
     cg::Graph graph("gemm-then-scale");
     {
@@ -1672,12 +1644,7 @@ TEST_CASE("GPU pipeline: GEMM then Scale stays on GPU", "[ComputeGraph][GPU]") {
 
     // Execute and verify correctness.
     graph.execute();
-
-    for (size_t ii = 0; ii < 128; ii++) {
-        for (size_t jj = 0; jj < 128; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-4f));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 TEST_CASE("StreamAssignment - idempotent across runs", "[ComputeGraph][GPU]") {

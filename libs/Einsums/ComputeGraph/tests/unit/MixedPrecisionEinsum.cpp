@@ -11,6 +11,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 #include <complex>
@@ -26,19 +27,12 @@ using einsums::testing::reference_einsum;
 
 namespace {
 
-template <typename T>
-constexpr bool single_precision = std::is_same_v<T, float> || std::is_same_v<T, std::complex<float>>;
-
-/// Tolerance: a float anywhere in the chain limits the agreement to a float's precision.
-template <typename TC, typename TA, typename TB>
-constexpr double tolerance = (single_precision<TC> || single_precision<TA> || single_precision<TB>) ? 1.0e-5 : 1.0e-12;
-
-template <typename TC, typename TA, typename TB, typename CT>
-void check_against(CT const &got, CT const &want) {
-    for (size_t n = 0; n < want.size(); ++n) {
-        CAPTURE(n);
-        CHECK(std::abs(got.data()[n] - want.data()[n]) <= tolerance<TC, TA, TB> * (1.0 + std::abs(want.data()[n])));
-    }
+/// @p got against the reference. The products and the sum are formed in the type promoted from A
+/// and B, so the bound is that type's when it is coarser than C's: two float operands into a double
+/// output round as floats.
+template <typename TC, typename TA, typename TB, typename CT, typename W>
+void check_against(CT const &got, testing::ReferenceResult<W> const &want) {
+    testing::require_tensors_close<cg::detail::PromoteT<TA, TB>>(got, want);
 }
 
 } // namespace
@@ -82,8 +76,7 @@ TEMPLATE_LIST_TEST_CASE("mixed precision einsum - every allowed combination, eag
     cg::einsum("ij <- ik ; kj", TC{0.5}, &C, TR{1.5}, A, B);
     CHECK(std::string(cg::dispatch::last_dispatch_route()) == "generic_loop_mixed_precision");
 
-    reference_einsum("ij <- ik ; kj", TC{0.5}, &expected, TR{1.5}, A, B);
-    check_against<TC, TA, TB>(C, expected);
+    check_against<TC, TA, TB>(C, reference_einsum("ij <- ik ; kj", TC{0.5}, expected, TR{1.5}, A, B));
 }
 
 TEST_CASE("mixed precision einsum - complex<float> times double keeps both the imaginary part and the precision",
@@ -109,23 +102,19 @@ TEST_CASE("mixed precision einsum - conjugation, runtime-rank operands and other
     using cf = std::complex<float>;
 
     SECTION("conjugating a complex operand, and a no-op on a real one") {
-        auto const A        = create_random_tensor<cf>("A", 3, 4);
-        auto const B        = create_random_tensor<double>("B", 4, 2);
-        auto       C        = create_zero_tensor<cd>("C", 3, 2);
-        auto       expected = C;
+        auto const A = create_random_tensor<cf>("A", 3, 4);
+        auto const B = create_random_tensor<double>("B", 4, 2);
+        auto       C = create_zero_tensor<cd>("C", 3, 2);
         cg::einsum("ij <- ik ; kj", cd{0}, &C, cd{1}, A, B, /*conj_a=*/true, /*conj_b=*/true);
-        reference_einsum("ij <- ik ; kj", cd{0}, &expected, cd{1}, A, B, true, true);
-        check_against<cd, cf, double>(C, expected);
+        check_against<cd, cf, double>(C, reference_einsum("ij <- ik ; kj", cd{1}, A, B, true, true));
     }
 
     SECTION("runtime-rank operands") {
-        RuntimeTensor<double> A        = create_random_tensor<double>("A", {3, 4});
-        RuntimeTensor<float>  B        = create_random_tensor<float>("B", {4, 5});
-        RuntimeTensor<double> C        = create_zero_tensor<double>("C", {3, 5});
-        auto                  expected = C;
+        RuntimeTensor<double> A = create_random_tensor<double>("A", {3, 4});
+        RuntimeTensor<float>  B = create_random_tensor<float>("B", {4, 5});
+        RuntimeTensor<double> C = create_zero_tensor<double>("C", {3, 5});
         cg::einsum("ij <- ik ; kj", &C, A, B);
-        reference_einsum("ij <- ik ; kj", &expected, A, B);
-        check_against<double, double, float>(C, expected);
+        check_against<double, double, float>(C, reference_einsum("ij <- ik ; kj", A, B));
     }
 
     SECTION("an outer product, a diagonal and a lone summed letter") {
@@ -136,15 +125,13 @@ TEST_CASE("mixed precision einsum - conjugation, runtime-rank operands and other
             CAPTURE(spec);
             std::string const s = spec;
             if (s == "ijk <- ij ; k") {
-                auto C = create_zero_tensor<double>("C", 3, 3, 3), expected = C;
+                auto C = create_zero_tensor<double>("C", 3, 3, 3);
                 cg::einsum(cg::EinsumFormatString(s), &C, A, x);
-                reference_einsum(s, &expected, A, x);
-                check_against<double, float, double>(C, expected);
+                check_against<double, float, double>(C, reference_einsum(s, A, x));
             } else {
-                auto C = create_zero_tensor<double>("C", 3), expected = C;
+                auto C = create_zero_tensor<double>("C", 3);
                 cg::einsum(cg::EinsumFormatString(s), &C, A, x);
-                reference_einsum(s, &expected, A, x);
-                check_against<double, float, double>(C, expected);
+                check_against<double, float, double>(C, reference_einsum(s, A, x));
             }
         }
     }
@@ -228,8 +215,7 @@ TEMPLATE_LIST_TEST_CASE("mixed precision einsum - every allowed combination, cap
         }
         auto expected = C;
         graph.execute();
-        reference_einsum("ij <- ik ; kj", TC{0.5}, &expected, TR{1.5}, A, B);
-        check_against<TC, TA, TB>(C, expected);
+        check_against<TC, TA, TB>(C, reference_einsum("ij <- ik ; kj", TC{0.5}, expected, TR{1.5}, A, B));
     }
 }
 
@@ -265,10 +251,7 @@ TEST_CASE("mixed precision einsum - a node a pass builds", "[ComputeGraph][Mixed
         graph.add_node(std::move(node));
         graph.execute();
 
-        RuntimeTensor<double> expected("E", std::vector<size_t>{3, 2});
-        expected.zero();
-        reference_einsum("ij <- ik ; kj", 0.0, &expected, 2.0, A, B);
-        check_against<double, float, double>(C, expected);
+        check_against<double, float, double>(C, reference_einsum("ij <- ik ; kj", 2.0, A, B));
     }
 
     SECTION("rejects a complex prefactor into a real output") {
@@ -356,10 +339,9 @@ TEST_CASE("mixed precision einsum - scratch privatization rebuilds a mixed node 
     graph.optimize(); // the default pipeline, which materializes the clones
     graph.execute();
 
-    RuntimeTensor<double> expected("expected", std::vector<size_t>{12, 12});
-    expected.zero();
+    auto expected = testing::reference_of(create_zero_tensor<double>("zero", 12, 12));
     for (auto const &A : ops) {
-        reference_einsum("ij <- ik ; kj", 1.0, &expected, 1.0, A, B);
+        expected = reference_einsum("ij <- ik ; kj", 1.0, expected, 1.0, A, B);
     }
     check_against<double, float, double>(acc, expected);
 }
