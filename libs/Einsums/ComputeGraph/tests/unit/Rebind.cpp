@@ -9,6 +9,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -38,14 +39,7 @@ TEST_CASE("Rebind - basic tensor rebind", "[ComputeGraph][Rebind]") {
     // Execute with A1
     graph.execute();
 
-    auto C_ref1 = create_zero_tensor<double>("Cr1", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref1, A1, B);
-
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref1(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", A1, B));
 
     // Rebind A1 → A2 (one line!)
     graph.rebind(A1, A2);
@@ -54,14 +48,7 @@ TEST_CASE("Rebind - basic tensor rebind", "[ComputeGraph][Rebind]") {
     C.zero();
     graph.execute();
 
-    auto C_ref2 = create_zero_tensor<double>("Cr2", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref2, A2, B);
-
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref2(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", A2, B));
 }
 
 TEST_CASE("Rebind - dimension mismatch throws", "[ComputeGraph][Rebind]") {
@@ -121,14 +108,7 @@ TEST_CASE("Rebind - string einsum", "[ComputeGraph][Rebind]") {
     C.zero();
     graph.execute();
 
-    auto C_ref = create_zero_tensor<double>("Cr", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A2, B);
-
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", A2, B));
 }
 
 TEST_CASE("update_prefactors - correct after CSE removes an earlier einsum", "[ComputeGraph][Rebind][CSE]") {
@@ -162,16 +142,13 @@ TEST_CASE("update_prefactors - correct after CSE removes an earlier einsum", "[C
 
     graph.execute();
 
-    auto AB = create_zero_tensor<double>("AB", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    auto out_ref = create_zero_tensor<double>("OUTref", 4, 4);
-    reference_einsum("ij <- ik ; kj", 0.0, &out_ref, 2.0, AB, AB);
+    auto const AB = reference_einsum("ij <- ik ; kj", A, B);
+    einsums::testing::require_tensors_close(out, reference_einsum("ij <- ik ; kj", 2.0, AB, AB));
 
     double max_abs = 0.0;
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 4; jj++) {
             max_abs = std::max(max_abs, std::abs(out(ii, jj)));
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-12);
         }
     }
     REQUIRE(max_abs > 1e-10);
@@ -199,13 +176,7 @@ TEST_CASE("update_prefactors - finds its einsum after Materialization inserts no
     graph.update_prefactors(einsum_id, 0.0, 2.0);
     graph.execute();
 
-    auto C_ref = create_zero_tensor<double>("Cref", 4, 4);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 2.0, A, B);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", 2.0, A, B));
 }
 
 TEST_CASE("update_prefactors - changes computation", "[ComputeGraph][Rebind]") {
@@ -234,14 +205,7 @@ TEST_CASE("update_prefactors - changes computation", "[ComputeGraph][Rebind]") {
     graph.execute();
 
     // Verify: C_new = C_v1 + 2*A*B
-    auto C_ref = Tensor<double, 2>(C_v1);
-    reference_einsum("ij <- ik ; kj", 1.0, &C_ref, 2.0, A, B);
-
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", 1.0, C_v1, 2.0, A, B));
 }
 
 TEST_CASE("Rebind - the pointer index follows the rebound tensor", "[ComputeGraph][Rebind]") {
@@ -321,13 +285,7 @@ RuntimeTensor<double> filled(char const *name, std::size_t rows, std::size_t col
 }
 
 void check_against(RuntimeTensor<double> const &got, RuntimeTensor<double> const &a, RuntimeTensor<double> const &b) {
-    RuntimeTensor<double> want("want", std::vector<size_t>{got.dim(0), got.dim(1)});
-    want.zero();
-    reference_einsum("ik;kj->ij", &want, a, b);
-    for (std::size_t n = 0; n < want.size(); ++n) {
-        INFO("element " << n);
-        CHECK_THAT(got.data()[n], Catch::Matchers::WithinAbs(want.data()[n], 1e-12));
-    }
+    CHECK_THAT(got, einsums::testing::close_to(reference_einsum("ik;kj->ij", a, b)));
 }
 
 } // namespace
@@ -403,18 +361,9 @@ struct DeclaredAccumulator {
     /// starts from 7, and the graph's own shell, which nothing reads any more, is never given
     /// storage.
     void check_redefined() {
-        auto expected = create_zero_tensor<double>("expected", 3, 5);
-        for (size_t i = 0; i < 3; ++i) {
-            for (size_t j = 0; j < 5; ++j) {
-                expected(i, j) = 7.0;
-            }
-        }
-        reference_einsum("ik;kj->ij", 1.0, &expected, 1.0, A, B);
-        for (size_t i = 0; i < 3; ++i) {
-            for (size_t j = 0; j < 5; ++j) {
-                CHECK_THAT(user(i, j), Catch::Matchers::WithinAbs(expected(i, j), 1e-12));
-            }
-        }
+        auto start = create_zero_tensor<double>("start", 3, 5);
+        start.set_all(7.0);
+        CHECK_THAT(user, einsums::testing::close_to(reference_einsum("ik;kj->ij", 1.0, start, 1.0, A, B)));
         CHECK_FALSE(C.is_materialized());
     }
 };
@@ -469,13 +418,7 @@ TEST_CASE("Rebind - a declared tensor rebound to itself keeps its lifecycle", "[
     fixture.graph.execute();
 
     REQUIRE(fixture.C.is_materialized());
-    auto expected = create_zero_tensor<double>("expected", 3, 5);
-    reference_einsum("ik;kj->ij", 0.0, &expected, 1.0, fixture.A, fixture.B);
-    for (size_t i = 0; i < 3; ++i) {
-        for (size_t j = 0; j < 5; ++j) {
-            CHECK_THAT(fixture.C(i, j), Catch::Matchers::WithinAbs(expected(i, j), 1e-12));
-        }
-    }
+    CHECK_THAT(fixture.C, einsums::testing::close_to(reference_einsum("ik;kj->ij", fixture.A, fixture.B)));
 }
 
 // A scratch the graph frees after its last use, rebound to caller storage once the Free exists.
@@ -507,16 +450,9 @@ TEST_CASE("Rebind - a Free built before a rebind leaves the caller's storage alo
     graph.execute();
 
     REQUIRE(user.is_materialized());
-    Tensor<double, 2> AB("AB", n, n);
-    Tensor<double, 2> ABB("ABB", n, n);
-    reference_einsum("ik;kj->ij", 0.0, &AB, 1.0, A, B);
-    reference_einsum("ik;kj->ij", 0.0, &ABB, 1.0, AB, B);
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t j = 0; j < n; ++j) {
-            CHECK_THAT(user(i, j), Catch::Matchers::WithinAbs(AB(i, j), 1e-12));
-            CHECK_THAT(C(i, j), Catch::Matchers::WithinAbs(ABB(i, j), 1e-12));
-        }
-    }
+    auto const AB = reference_einsum("ik;kj->ij", A, B);
+    CHECK_THAT(user, einsums::testing::close_to(AB));
+    CHECK_THAT(C, einsums::testing::close_to(reference_einsum("ik;kj->ij", AB, B)));
 }
 
 // A slot bound to a tensor that has no storage yet, here another graph's deferred declaration. The
@@ -549,17 +485,8 @@ TEST_CASE("Rebind - a slot bound to a tensor with no storage is reported, not ru
             }
         }
         fixture.graph.execute();
-        auto expected = create_zero_tensor<double>("expected", 3, 5);
-        for (size_t i = 0; i < 3; ++i) {
-            for (size_t j = 0; j < 5; ++j) {
-                expected(i, j) = 7.0;
-            }
-        }
-        reference_einsum("ik;kj->ij", 1.0, &expected, 1.0, fixture.A, fixture.B);
-        for (size_t i = 0; i < 3; ++i) {
-            for (size_t j = 0; j < 5; ++j) {
-                CHECK_THAT(D(i, j), Catch::Matchers::WithinAbs(expected(i, j), 1e-12));
-            }
-        }
+        auto start = create_zero_tensor<double>("start", 3, 5);
+        start.set_all(7.0);
+        CHECK_THAT(D, einsums::testing::close_to(reference_einsum("ik;kj->ij", 1.0, start, 1.0, fixture.A, fixture.B)));
     }
 }
