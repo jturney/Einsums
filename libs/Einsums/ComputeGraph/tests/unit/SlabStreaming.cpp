@@ -24,6 +24,7 @@
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/TensorBase/Options.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -256,6 +257,10 @@ std::vector<std::byte> bytes_of(RuntimeTensor<double> const &tensor) {
     return out;
 }
 
+void check_close(RuntimeTensor<double> const &got, testing::ReferenceResult<double> const &want) {
+    einsums::testing::require_tensors_close(got, want);
+}
+
 void check_close(RuntimeTensor<double> const &got, RuntimeTensor<double> const &want, double terms) {
     double scale = 0.0;
     for (std::size_t n = 0; n < want.size(); ++n) {
@@ -330,9 +335,8 @@ TEST_CASE("SlabStreaming reads a backed operand whose last letter the output kee
     }
     CHECK(columns == std::vector<std::pair<std::size_t, std::size_t>>{{0, 2}, {2, 4}, {4, 6}, {6, 7}});
 
-    auto expected = c0;
-    testing::reference_einsum("i,j <- i,k ; k,j", 0.5, &expected, 2.0, a, store.source);
-    check_close(c, expected, static_cast<double>(nk));
+    auto const expected = testing::reference_einsum("i,j <- i,k ; k,j", 0.5, c0, 2.0, a, store.source);
+    check_close(c, expected);
 
     // A block of one index is still a block. The walk once made it a point, which drops the axis,
     // so the loop's views had no end bound and kept the axis whole ("index 'j' spans 1 elements in
@@ -351,14 +355,14 @@ TEST_CASE("SlabStreaming reads a backed operand whose last letter the output kee
         REQUIRE(one->blocks() == std::vector<std::int64_t>{1});
         single.execute();
         CHECK(store.reads.size() == nj);
-        check_close(d, expected, static_cast<double>(nk));
+        check_close(d, expected);
     }
     SECTION("and a replay reads the same blocks again, from the start") {
         store.reads.clear();
         c = c0;
         graph.execute();
         CHECK(store.reads.size() == 4);
-        check_close(c, expected, static_cast<double>(nk));
+        check_close(c, expected);
     }
 }
 
@@ -388,9 +392,8 @@ TEST_CASE("SlabStreaming adds the blocks of a summed last letter, the destinatio
     CHECK_FALSE(store.read_whole());
     CHECK(store.reads.size() == 5); // [0,2) [2,4) [4,6) [6,8) [8,9)
 
-    auto expected = c0;
-    testing::reference_einsum("i,j <- i,k ; j,k", 0.5, &expected, 1.0, a, store.source);
-    check_close(c, expected, static_cast<double>(nk));
+    auto const expected = testing::reference_einsum("i,j <- i,k ; j,k", 0.5, c0, 1.0, a, store.source);
+    check_close(c, expected);
 
     SECTION("an overwriting contraction stays an overwrite") {
         cg::Graph overwrite("overwrite");
@@ -404,10 +407,8 @@ TEST_CASE("SlabStreaming adds the blocks of a summed last letter, the destinatio
         }
         stream(overwrite, static_cast<std::int64_t>(2 * nj * sizeof(double)));
         overwrite.execute();
-        auto want = RuntimeTensor<double>("W", std::vector<std::size_t>{ni, nj});
-        want.zero();
-        testing::reference_einsum("i,j <- i,k ; j,k", 0.0, &want, 1.0, a, store.source);
-        check_close(d, want, static_cast<double>(nk));
+        auto const want = testing::reference_einsum("i,j <- i,k ; j,k", a, store.source);
+        check_close(d, want);
     }
 }
 
@@ -441,14 +442,8 @@ TEST_CASE("SlabStreaming reads slabs into row-major buffers in their own layout"
     graph.execute();
     CHECK_FALSE(store.read_whole());
 
-    auto expected = RuntimeTensor<double>("E", std::vector<std::size_t>{ni, nj});
-    expected.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", &expected, a, store.source);
-    for (std::size_t i = 0; i < ni; ++i) {
-        for (std::size_t j = 0; j < nj; ++j) {
-            CHECK_THAT(c(i, j), Catch::Matchers::WithinAbs(expected(i, j), 1e-12));
-        }
-    }
+    auto const expected = testing::reference_einsum("i,j <- i,k ; k,j", a, store.source);
+    CHECK_THAT(c, einsums::testing::close_to(expected));
 }
 
 // A contraction of two backed operands, both over their share, loaded both whole. On the CCSD
@@ -486,10 +481,8 @@ TEST_CASE("SlabStreaming streams the larger of two backed operands over their sh
     CHECK_FALSE(store_b.read_whole());
     CHECK(store_b.reads.size() == 4);
 
-    auto expected = RuntimeTensor<double>("C", std::vector<std::size_t>{ni, nj});
-    expected.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", 0.0, &expected, 1.0, store_a.source, store_b.source);
-    check_close(c, expected, static_cast<double>(nk));
+    auto const expected = testing::reference_einsum("i,j <- i,k ; k,j", store_a.source, store_b.source);
+    check_close(c, expected);
 }
 
 TEST_CASE("SlabStreaming leaves a backed tensor that fits its share to the whole load", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -624,14 +617,9 @@ TEST_CASE("SlabStreaming streams the shared integrals inside AxisTiling's block 
     CHECK_FALSE(store.read_whole());
     CHECK_FALSE(store.reads.empty());
 
-    auto expected = r20;
-    {
-        RuntimeTensor<double> half("Href", std::vector<std::size_t>{naux, v, v, o, o});
-        half.zero();
-        testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", &half, store.source, tau);
-        testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", 1.0, &expected, 1.0, half, store.source);
-    }
-    check_close(r2, expected, static_cast<double>(naux * v * v));
+    auto const half     = testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", store.source, tau);
+    auto const expected = testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", 1.0, r20, 1.0, half, store.source);
+    check_close(r2, expected);
 }
 
 TEST_CASE("SlabStreaming reads the box AxisTiling's view names, at every iteration of its loop", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -695,13 +683,9 @@ TEST_CASE("SlabStreaming reads the box AxisTiling's view names, at every iterati
     }
     CHECK(std::ranges::all_of(covered, [](int count) { return count == 1; }));
 
-    RuntimeTensor<double> half("Href", std::vector<std::size_t>{naux, v, w});
-    half.zero();
-    testing::reference_einsum("Q,a,f <- Q,a,e ; e,f", &half, store.source, x);
-    RuntimeTensor<double> expected("out_ref", std::vector<std::size_t>{v});
-    expected.zero();
-    testing::reference_einsum("a <- Q,a,f ; Q,f", &expected, half, y);
-    check_close(out, expected, static_cast<double>(naux * v * w));
+    auto const half     = testing::reference_einsum("Q,a,f <- Q,a,e ; e,f", store.source, x);
+    auto const expected = testing::reference_einsum("a <- Q,a,f ; Q,f", half, y);
+    check_close(out, expected);
 }
 
 TEST_CASE("SlabStreaming writes the box AxisTiling's view names, at every iteration of its loop", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -770,13 +754,9 @@ TEST_CASE("SlabStreaming writes the box AxisTiling's view names, at every iterat
     }
     CHECK(std::ranges::all_of(covered, [](int count) { return count == 1; }));
 
-    RuntimeTensor<double> half("Href", std::vector<std::size_t>{naux, v, nbf});
-    half.zero();
-    testing::reference_einsum("Q,a,n <- Q,m,n ; m,a", &half, p, c);
-    RuntimeTensor<double> want("W_ref", std::vector<std::size_t>{naux, v, v});
-    want.zero();
-    testing::reference_einsum("Q,a,b <- Q,a,n ; n,b", &want, half, c);
-    check_close(store.stored(), want, static_cast<double>(nbf * nbf));
+    auto const half = testing::reference_einsum("Q,a,n <- Q,m,n ; m,a", p, c);
+    auto const want = testing::reference_einsum("Q,a,b <- Q,a,n ; n,b", half, c);
+    check_close(store.stored(), want);
 }
 
 TEST_CASE("SlabStreaming reads both backed operands of a contraction a box at a time", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -823,13 +803,9 @@ TEST_CASE("SlabStreaming reads both backed operands of a contraction a box at a 
     graph.execute();
     CHECK_FALSE(store.read_whole());
 
-    RuntimeTensor<double> t("Tref", std::vector<std::size_t>{naux, v, v});
-    t.zero();
-    testing::reference_einsum("Q,a,b <- Q,a,e ; Q,b,e", &t, store.source, store.source);
-    RuntimeTensor<double> expected("out_ref", std::vector<std::size_t>{v, v, 2});
-    expected.zero();
-    testing::reference_einsum("a,b,c <- Q,a,b ; Q,c", &expected, t, y);
-    check_close(out, expected, static_cast<double>(naux * e));
+    auto const t        = testing::reference_einsum("Q,a,b <- Q,a,e ; Q,b,e", store.source, store.source);
+    auto const expected = testing::reference_einsum("a,b,c <- Q,a,b ; Q,c", t, y);
+    check_close(out, expected);
 }
 
 TEST_CASE("SlabStreaming writes a box a contraction computes from a box it reads", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -892,13 +868,9 @@ TEST_CASE("SlabStreaming writes a box a contraction computes from a box it reads
     }
     CHECK(std::ranges::all_of(covered, [](int count) { return count == 1; }));
 
-    RuntimeTensor<double> half("Href", std::vector<std::size_t>{naux, v, e});
-    half.zero();
-    testing::reference_einsum("Q,a,f <- Q,a,e ; e,f", &half, p, x);
-    RuntimeTensor<double> want("W_ref", std::vector<std::size_t>{naux, v, v});
-    want.zero();
-    testing::reference_einsum("Q,a,b <- Q,a,f ; Q,b,f", &want, half, source.source);
-    check_close(store.stored(), want, static_cast<double>(e * e));
+    auto const half = testing::reference_einsum("Q,a,f <- Q,a,e ; e,f", p, x);
+    auto const want = testing::reference_einsum("Q,a,b <- Q,a,f ; Q,b,f", half, source.source);
+    check_close(store.stored(), want);
 }
 
 TEST_CASE("SlabStreaming writes a box several statements write in turn, once after the last of them",
@@ -965,12 +937,10 @@ TEST_CASE("SlabStreaming writes a box several statements write in turn, once aft
     }
     CHECK(std::ranges::all_of(covered, [](int count) { return count == 1; }));
 
-    RuntimeTensor<double> want("W_ref", std::vector<std::size_t>{ni, nb});
-    want.zero();
-    testing::reference_einsum("i,b <- i,k ; k,b", &want, a, b);
-    testing::reference_einsum("i,b <- i,k ; k,b", 1.0, &want, 1.0, c, d);
-    testing::reference_einsum("i,b <- i,b ; b", 1.0, &want, 1.0, f, g);
-    check_close(store.stored(), want, 3.0);
+    auto const ab   = testing::reference_einsum("i,b <- i,k ; k,b", a, b);
+    auto const abcd = testing::reference_einsum("i,b <- i,k ; k,b", 1.0, ab, 1.0, c, d);
+    auto const want = testing::reference_einsum("i,b <- i,b ; b", 1.0, abcd, 1.0, f, g);
+    check_close(store.stored(), want);
 }
 
 TEST_CASE("SlabStreaming keeps a box whole in memory when its first writer adds into it", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -1051,15 +1021,11 @@ TEST_CASE("SlabStreaming produces a write-backed tensor a slab per block, straig
     CHECK(written == std::vector<std::pair<std::size_t, std::size_t>>{{0, 2}, {2, 4}, {4, 6}, {6, 7}});
     CHECK(store.reads.size() == 4);
 
-    auto want_t = RuntimeTensor<double>("T", std::vector<std::size_t>{ni, nj});
-    want_t.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", 0.0, &want_t, 2.0, a, b);
-    check_close(store.stored(), want_t, static_cast<double>(nk));
+    auto const want_t = testing::reference_einsum("i,j <- i,k ; k,j", 2.0, a, b);
+    check_close(store.stored(), want_t);
 
-    auto want_d = RuntimeTensor<double>("D", std::vector<std::size_t>{ni, nl});
-    want_d.zero();
-    testing::reference_einsum("i,l <- i,j ; j,l", &want_d, want_t, e);
-    check_close(d, want_d, static_cast<double>(nk * nj));
+    auto const want_d = testing::reference_einsum("i,l <- i,j ; j,l", want_t, e);
+    check_close(d, want_d);
 
     SECTION("and a replay writes every block again") {
         store.writes.clear();
@@ -1067,7 +1033,7 @@ TEST_CASE("SlabStreaming produces a write-backed tensor a slab per block, straig
         std::ranges::fill(store.storage, std::numeric_limits<double>::quiet_NaN());
         graph.execute();
         CHECK(store.writes.size() == 4);
-        check_close(store.stored(), want_t, static_cast<double>(nk));
+        check_close(store.stored(), want_t);
     }
 }
 
@@ -1089,11 +1055,8 @@ TEST_CASE("SlabStreaming builds its loops over the graph's operands, not the cal
     auto                                 d  = filled("D", {ni, nl}, 5U);
     auto const                           d0 = d;
 
-    auto want_t = RuntimeTensor<double>("T", std::vector<std::size_t>{ni, nj});
-    want_t.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", 0.0, &want_t, 2.0, *a, *b);
-    auto want_d = d0;
-    testing::reference_einsum("i,l <- i,j ; j,l", &want_d, want_t, *e);
+    auto const want_t = testing::reference_einsum("i,j <- i,k ; k,j", 2.0, *a, *b);
+    auto const want_d = testing::reference_einsum("i,l <- i,j ; j,l", want_t, *e);
 
     cg::Graph graph("dropped operands");
     auto     &t = graph.declare_runtime_tensor<double>("T", {ni, nj});
@@ -1116,8 +1079,8 @@ TEST_CASE("SlabStreaming builds its loops over the graph's operands, not the cal
     graph.execute();
     CHECK(store.writes.size() == 4);
     CHECK(store.reads.size() == 4);
-    check_close(store.stored(), want_t, static_cast<double>(nk));
-    check_close(d, want_d, static_cast<double>(nk * nj));
+    check_close(store.stored(), want_t);
+    check_close(d, want_d);
 }
 
 TEST_CASE("SlabStreaming produces a write-backed tensor its setup body computes", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -1145,10 +1108,8 @@ TEST_CASE("SlabStreaming produces a write-backed tensor its setup body computes"
 
     graph.execute();
     CHECK_FALSE(t.is_materialized());
-    auto want = RuntimeTensor<double>("T", std::vector<std::size_t>{ni, nj});
-    want.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", 0.0, &want, 2.0, a, b);
-    check_close(store.stored(), want, static_cast<double>(nk));
+    auto const want = testing::reference_einsum("i,j <- i,k ; k,j", 2.0, a, b);
+    check_close(store.stored(), want);
 }
 
 TEST_CASE("SlabStreaming loads a streamed-out tensor whole for a reader it cannot stream, after the writes",
@@ -1207,13 +1168,9 @@ TEST_CASE("SlabStreaming loads a streamed-out tensor whole for a reader it canno
     REQUIRE(store.reads.size() == 1);
     CHECK(store.reads[0] == Ranges{{0, ni}, {0, nj}});
 
-    auto want_t = RuntimeTensor<double>("T", std::vector<std::size_t>{ni, nj});
-    want_t.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", &want_t, a, b);
-    auto want_d = RuntimeTensor<double>("D", std::vector<std::size_t>{ni, ni});
-    want_d.zero();
-    testing::reference_einsum("i,l <- i,j ; l,j", &want_d, want_t, want_t);
-    check_close(d, want_d, static_cast<double>(nk * nj));
+    auto const want_t = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
+    auto const want_d = testing::reference_einsum("i,l <- i,j ; l,j", want_t, want_t);
+    check_close(d, want_d);
 }
 
 TEST_CASE("Reorder keeps a reader of a streamed-out tensor after the loops that write its storage", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -1271,13 +1228,9 @@ TEST_CASE("Reorder keeps a reader of a streamed-out tensor after the loops that 
     CHECK(*fill < *reader);
 
     graph.execute();
-    auto want_t = RuntimeTensor<double>("T", std::vector<std::size_t>{ni, nj});
-    want_t.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", &want_t, a, b);
-    auto want_d = RuntimeTensor<double>("D", std::vector<std::size_t>{ni, ni});
-    want_d.zero();
-    testing::reference_einsum("i,l <- i,j ; l,j", &want_d, want_t, want_t);
-    check_close(d, want_d, static_cast<double>(nk * nj));
+    auto const want_t = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
+    auto const want_d = testing::reference_einsum("i,l <- i,j ; l,j", want_t, want_t);
+    check_close(d, want_d);
 }
 
 TEST_CASE("A write-backed tensor computed in memory is stored after its last writer", "[ComputeGraph][Pass][SlabStreaming]") {
@@ -1292,10 +1245,7 @@ TEST_CASE("A write-backed tensor computed in memory is stored after its last wri
     auto const            b2 = filled("B2", {nk, nj}, 13U);
     auto const            e  = filled("E", {nj, 2}, 9U);
 
-    auto want = RuntimeTensor<double>("T", std::vector<std::size_t>{ni, nj});
-    want.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", &want, a, b);
-    testing::reference_einsum("i,j <- i,k ; k,j", 1.0, &want, 1.0, a, b2);
+    auto const want = testing::reference_einsum("i,j <- i,k ; k,j", 1.0, testing::reference_einsum("i,j <- i,k ; k,j", a, b), 1.0, a, b2);
 
     auto const capture = [&](cg::Graph &graph, WriteStore &store, RuntimeTensor<double> &d, RuntimeTensor<double> &f) {
         auto &t = graph.declare_runtime_tensor<double>("T", {ni, nj});
@@ -1306,12 +1256,8 @@ TEST_CASE("A write-backed tensor computed in memory is stored after its last wri
         cg::einsum("i,l <- i,j ; l,j", &d, t, t);
         cg::einsum("i,m <- i,j ; j,m", &f, t, e);
     };
-    auto want_d = RuntimeTensor<double>("D", std::vector<std::size_t>{ni, ni});
-    want_d.zero();
-    testing::reference_einsum("i,l <- i,j ; l,j", &want_d, want, want);
-    auto want_f = RuntimeTensor<double>("F", std::vector<std::size_t>{ni, 2});
-    want_f.zero();
-    testing::reference_einsum("i,m <- i,j ; j,m", &want_f, want, e);
+    auto const want_d = testing::reference_einsum("i,l <- i,j ; l,j", want, want);
+    auto const want_f = testing::reference_einsum("i,m <- i,j ; j,m", want, e);
 
     SECTION("under a budget the producers do not fit") {
         WriteStore store("T");
@@ -1329,9 +1275,9 @@ TEST_CASE("A write-backed tensor computed in memory is stored after its last wri
         graph.execute();
         CHECK(store.reads.empty());
         CHECK(store.writes == std::vector<Ranges>{Ranges{{0, ni}, {0, nj}}});
-        check_close(store.stored(), want, static_cast<double>(2 * nk));
-        check_close(d, want_d, static_cast<double>(4 * nk * nj));
-        check_close(f, want_f, static_cast<double>(2 * nk * nj));
+        check_close(store.stored(), want);
+        check_close(d, want_d);
+        check_close(f, want_f);
     }
     SECTION("with the pass off") {
         WriteStore store("T");
@@ -1349,9 +1295,9 @@ TEST_CASE("A write-backed tensor computed in memory is stored after its last wri
         }
         graph.execute();
         CHECK(store.writes.size() == 1);
-        check_close(store.stored(), want, static_cast<double>(2 * nk));
-        check_close(d, want_d, static_cast<double>(4 * nk * nj));
-        check_close(f, want_f, static_cast<double>(2 * nk * nj));
+        check_close(store.stored(), want);
+        check_close(d, want_d);
+        check_close(f, want_f);
     }
 }
 
@@ -1381,15 +1327,10 @@ TEST_CASE("SlabStreaming writes slabs out of row-major buffers in the storage's 
     REQUIRE(pass->num_written() == 1);
     graph.execute();
 
-    auto want = RuntimeTensor<double>("E", std::vector<std::size_t>{ni, nj});
-    want.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", &want, a, b);
+    auto const want = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
     // The storage is column-major whatever the tensors are: element (i, j) at i + j * ni.
-    for (std::size_t i = 0; i < ni; ++i) {
-        for (std::size_t j = 0; j < nj; ++j) {
-            CHECK_THAT(store.storage[i + (j * ni)], Catch::Matchers::WithinAbs(want(i, j), 1e-12));
-        }
-    }
+    einsums::detail::TensorImpl<double> const stored(store.storage.data(), std::vector<std::size_t>{ni, nj}, false);
+    einsums::testing::require_tensors_close(stored, want);
 }
 
 TEST_CASE("verify refuses a write backing nothing writes", "[ComputeGraph][Pass][SlabStreaming]") {
