@@ -58,6 +58,11 @@ void require_close(TensorType const &got, TensorType const &want) {
     einsums::testing::require_tensors_close(got, want, {.rtol = 1.0e-12, .atol = 1.0e-12});
 }
 
+template <typename TensorType, typename W>
+void require_close(TensorType const &got, einsums::testing::ReferenceResult<W> const &want) {
+    einsums::testing::require_tensors_close(got, want);
+}
+
 size_t count_occurrences(std::string const &haystack, std::string const &needle) {
     size_t count = 0;
     for (size_t pos = haystack.find(needle); pos != std::string::npos; pos = haystack.find(needle, pos + needle.size())) {
@@ -94,14 +99,8 @@ struct SymbolicChain {
         cg::einsum("ia;ja->ij", &out, tmp, amp);
     }
 
-    static RuntimeTensor<double> reference(RuntimeTensor<double> const &amp) {
-        std::size_t const     no = amp.dim(0);
-        std::size_t const     nv = amp.dim(1);
-        RuntimeTensor<double> tmp("tmp", std::vector<std::size_t>{no, nv});
-        RuntimeTensor<double> out("out", std::vector<std::size_t>{no, no});
-        reference_einsum("ia <- ia ; ia", 0.0, &tmp, 1.0, amp, amp);
-        reference_einsum("ij <- ia ; ja", 0.0, &out, 1.0, tmp, amp);
-        return out;
+    static einsums::testing::ReferenceResult<double> reference(RuntimeTensor<double> const &amp) {
+        return reference_einsum("ij <- ia ; ja", reference_einsum("ia <- ia ; ia", amp, amp), amp);
     }
 };
 
@@ -201,8 +200,7 @@ TEST_CASE("Graph state - rebind, move, execute, move-assign, rebind, execute", "
         cg::einsum("ik;kj->ij", &C, A1, B);
     }
     graph.execute();
-    auto expected = create_zero_tensor<double>("expected", 4, 5);
-    reference_einsum("ij <- ik ; kj", &expected, A1, B);
+    auto const expected = reference_einsum("ij <- ik ; kj", A1, B);
     require_close(C, expected);
 
     graph.rebind(A1, A2);
@@ -212,8 +210,7 @@ TEST_CASE("Graph state - rebind, move, execute, move-assign, rebind, execute", "
     require_well_formed(moved);
     C.zero();
     moved.execute();
-    reference_einsum("ij <- ik ; kj", &expected, A2, B);
-    require_close(C, expected);
+    require_close(C, reference_einsum("ij <- ik ; kj", A2, B));
 
     cg::Graph owner("gsc_rebind_owner");
     owner = std::move(moved);
@@ -222,8 +219,7 @@ TEST_CASE("Graph state - rebind, move, execute, move-assign, rebind, execute", "
     require_well_formed(owner);
     C.zero();
     owner.execute();
-    reference_einsum("ij <- ik ; kj", &expected, A3, B);
-    require_close(C, expected);
+    require_close(C, reference_einsum("ij <- ik ; kj", A3, B));
 }
 
 // Defends: move-assignment releasing what the assigned-over graph held, exactly as its
@@ -285,8 +281,7 @@ TEST_CASE("Graph state - move-assigning over a graph runs its cleanups once and 
         require_well_formed(target);
         target.execute();
 
-        auto expected = create_zero_tensor<double>("expected", 4, 5);
-        reference_einsum("ij <- ik ; kj", &expected, A_src, B_src);
+        auto const expected = reference_einsum("ij <- ik ; kj", A_src, B_src);
         require_close(C_src, expected);
         auto zero = create_zero_tensor<double>("zero", 4, 5);
         require_close(C_tgt, zero);
@@ -319,8 +314,7 @@ TEST_CASE("Graph state - adopted cleanups run once, when the last owner dies", "
         CHECK(runs == 0);
         require_well_formed(*last);
         last->execute();
-        auto expected = create_zero_tensor<double>("expected", 3, 3);
-        reference_einsum("ij <- ik ; kj", &expected, A, A);
+        auto const expected = reference_einsum("ij <- ik ; kj", A, A);
         require_close(C, expected);
         CHECK(runs == 0);
     }
@@ -338,15 +332,10 @@ TEST_CASE("Graph state - execute, optimize, move, execute, move-assign, execute"
     auto R  = create_random_tensor<double>("R", 6, 5);
     auto R0 = R;
 
-    auto expected_c = create_zero_tensor<double>("expected_c", 6, 3);
-    {
-        auto T = create_zero_tensor<double>("T", 6, 5);
-        reference_einsum("ij <- ik ; kj", &T, A, B);
-        reference_einsum("ij <- ik ; kj", &expected_c, T, D);
-    }
+    auto const expected_c = reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, B), D);
     // R += 0.5 A B on every execute.
-    auto accumulate_r = [&](Tensor<double, 2> &r) { reference_einsum("ij <- ik ; kj", 1.0, &r, 0.5, A, B); };
-    auto expected_r   = R0;
+    auto expected_r   = einsums::testing::reference_of(R0);
+    auto accumulate_r = [&](auto &r) { r = reference_einsum("ij <- ik ; kj", 1.0, r, 0.5, A, B); };
 
     cg::Graph graph("gsc_optimize_move");
     {
@@ -412,9 +401,8 @@ TEST_CASE("Graph state - a graph folded by LCCF survives a move", "[ComputeGraph
     RuntimeTensor<double> out("out", std::vector<std::size_t>{3, 3});
     out.zero();
 
-    RuntimeTensor<double> expected("expected", std::vector<std::size_t>{3, 3});
-    reference_einsum("ij <- k ; kij", 0.0, &expected, 2.0, v, W);
-    reference_einsum("ij <- k ; kji", 1.0, &expected, -1.0, v, W);
+    auto const first    = reference_einsum("ij <- k ; kij", 2.0, v, W);
+    auto const expected = reference_einsum("ij <- k ; kji", 1.0, first, -1.0, v, W);
 
     std::optional<cg::Graph> holder;
     {
@@ -456,10 +444,8 @@ TEST_CASE("Graph state - a graph fused by StreamContractionFusion survives a mov
     J.zero();
     K.zero();
 
-    RuntimeTensor<double> J_ref("J_ref", std::vector<std::size_t>{kN, kN});
-    RuntimeTensor<double> K_ref("K_ref", std::vector<std::size_t>{kN, kN});
-    reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
-    reference_einsum("ij <- ikjl ; kl", 0.0, &K_ref, -1.0, TEI, D);
+    auto const J_ref = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
+    auto const K_ref = reference_einsum("ij <- ikjl ; kl", -1.0, TEI, D);
 
     std::optional<cg::Graph> holder;
     {
@@ -542,8 +528,7 @@ TEST_CASE("Graph state - a graph moved twice is listed once and unlisted when it
 
         second.execute();
         CHECK(registry_entries(name) == 1);
-        auto expected = create_zero_tensor<double>("expected", 4, 4);
-        reference_einsum("ij <- ik ; kj", &expected, A, A);
+        auto const expected = reference_einsum("ij <- ik ; kj", A, A);
         require_close(C, expected);
     }
     CHECK(registry_entries(name) == 0);
@@ -598,12 +583,9 @@ TEST_CASE("Graph state - save after optimize, load, bind, move, execute", "[Comp
     require_well_formed(runner);
     runner.execute();
 
-    auto T_ref = create_zero_tensor<double>("T_ref", 6, 5);
-    auto C_ref = create_zero_tensor<double>("C_ref", 6, 3);
-    auto R_ref = R0;
-    reference_einsum("ij <- ik ; kj", &T_ref, A2, B2);
-    reference_einsum("ij <- ik ; kj", &C_ref, T_ref, D2);
-    reference_einsum("ij <- ik ; kj", 2.0, &R_ref, 0.5, A2, B2);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", A2, B2);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T_ref, D2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 2.0, R0, 0.5, A2, B2);
     require_close(T2, T_ref);
     require_close(C2, C_ref);
     require_close(R2, R_ref);
@@ -611,9 +593,8 @@ TEST_CASE("Graph state - save after optimize, load, bind, move, execute", "[Comp
     // A replay reads the bound operands again, and accumulates R once more.
     C2.zero();
     runner.execute();
-    reference_einsum("ij <- ik ; kj", 2.0, &R_ref, 0.5, A2, B2);
     require_close(C2, C_ref);
-    require_close(R2, R_ref);
+    require_close(R2, reference_einsum("ij <- ik ; kj", 2.0, R_ref, 0.5, A2, B2));
 }
 
 // A file holds the algebraic form, and the resource and tuning phases run again after a load on
@@ -649,10 +630,8 @@ TEST_CASE("Graph state - save after optimize refuses a graph the tuning passes c
     // The refused graph is untouched by the attempts and still runs.
     require_well_formed(graph);
     graph.execute();
-    auto T_ref = create_zero_tensor<double>("T_ref", 6, 5);
-    auto C_ref = create_zero_tensor<double>("C_ref", 6, 3);
-    reference_einsum("ij <- ik ; kj", &T_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &C_ref, T_ref, D);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T_ref, D);
     require_close(C, C_ref);
 }
 
@@ -695,9 +674,7 @@ TEST_CASE("Graph state - a graph with deferred scratch saved after the structura
     require_well_formed(*loaded);
     loaded->execute();
 
-    auto T_ref = create_zero_tensor<double>("T_ref", 6, 5);
-    auto C_ref = create_zero_tensor<double>("C_ref", 6, 3);
-    reference_einsum("ij <- ik ; kj", &T_ref, A2, B2);
-    reference_einsum("ij <- ik ; kj", &C_ref, T_ref, D2);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", A2, B2);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T_ref, D2);
     require_close(C2, C_ref);
 }
