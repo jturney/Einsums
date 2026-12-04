@@ -14,7 +14,9 @@
 using einsums::Tensor;
 using einsums::TensorView;
 using einsums::testing::bytes_of;
+using einsums::testing::close_to;
 using einsums::testing::compare_tensors;
+using einsums::testing::reference_einsum;
 using einsums::testing::require_tensors_close;
 
 namespace {
@@ -123,4 +125,87 @@ TEST_CASE("bytes_of - tells -0.0 from 0.0", "[testing][compare]") {
 
     CHECK(compare_tensors(a, b, {.rtol = 0, .atol = 0}).close());
     CHECK(bytes_of(a) != bytes_of(b));
+}
+
+namespace {
+
+// x . y = 1 + 3e-8 - 1, with every y one. Summed left to right in float, 1 + 3e-8 rounds to 1 (3e-8 is
+// under half a float ulp of 1) and the sum comes to exactly 0: correct float arithmetic, and a 100%
+// relative error against the true 3e-8.
+struct CancellingDot {
+    Tensor<float, 1> x{"x", 3};
+    Tensor<float, 1> y{"y", 3};
+    CancellingDot() {
+        x(0) = 1.0f;
+        x(1) = 3e-8f;
+        x(2) = -1.0f;
+        y(0) = y(1) = y(2) = 1.0f;
+    }
+    [[nodiscard]] Tensor<float, 1> sum_left_to_right(int count) const {
+        Tensor<float, 1> out("out", 1);
+        float            s = 0.0f;
+        for (int k = 0; k < count; ++k) {
+            s += x(k) * y(k);
+        }
+        out(0) = s;
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("compare_tensors against a reference - a sum that cancels is held to its terms, not its result", "[testing][compare]") {
+    CancellingDot const dot;
+    auto const          ref = reference_einsum(" <- i ; i", dot.x, dot.y);
+    auto const          got = dot.sum_left_to_right(3);
+    REQUIRE(got(0) == 0.0f);
+
+    // A relative tolerance of any size short of 100% rejects the correct float answer.
+    Tensor<double, 1> want("want", 1);
+    want(0) = ref.impl().data()[0];
+    CHECK_FALSE(compare_tensors(got, want, {.rtol = 0.5, .atol = 0}).close());
+
+    // The bound comes from the terms, which are of order one.
+    CHECK(compare_tensors(got, ref).close());
+    CHECK_THAT(got, close_to(ref));
+}
+
+TEST_CASE("compare_tensors against a reference - a dropped term is far outside the bound", "[testing][compare]") {
+    CancellingDot const dot;
+    auto const          ref     = reference_einsum(" <- i ; i", dot.x, dot.y);
+    auto const          dropped = dot.sum_left_to_right(2); // leaves out the -1
+
+    auto const comparison = compare_tensors(dropped, ref);
+    CHECK_FALSE(comparison.close());
+    CHECK(comparison.failures == 1);
+    CHECK_THAT(comparison.describe(), Catch::Matchers::ContainsSubstring("terms of total magnitude"));
+    CHECK_THAT(dropped, !close_to(ref));
+}
+
+TEST_CASE("compare_tensors against a reference - the bound is the tested type's", "[testing][compare]") {
+    // One reference, two results holding the same float-rounded value. Rounding to float is within
+    // a float computation's bound and far outside a double computation's.
+    Tensor<double, 1> a("a", 1), b("b", 1);
+    a(0)           = 1.0 / 3.0;
+    b(0)           = 1.0;
+    auto const ref = reference_einsum("i <- i ; i", a, b);
+
+    Tensor<float, 1>  as_float("f", 1);
+    Tensor<double, 1> as_double("d", 1);
+    as_float(0)  = static_cast<float>(1.0 / 3.0);
+    as_double(0) = static_cast<double>(as_float(0));
+
+    CHECK(compare_tensors(as_float, ref).close());
+    CHECK_FALSE(compare_tensors(as_double, ref).close());
+}
+
+TEST_CASE("compare_tensors against a reference - extents must agree, and a scalar matches one element", "[testing][compare]") {
+    auto const ref = reference_einsum("ij <- ik ; kj", filled(2, 3, 1.0), filled(3, 4, 1.0));
+    CHECK_FALSE(compare_tensors(filled(4, 2, 0.0), ref).shape_mismatch.empty());
+
+    CancellingDot const dot;
+    auto const          scalar = reference_einsum(" <- i ; i", dot.x, dot.y);
+    Tensor<float, 1>    one("one", 1);
+    one(0) = 0.0f;
+    CHECK(compare_tensors(one, scalar).close());
 }

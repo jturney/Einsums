@@ -2982,14 +2982,13 @@ TEST_CASE("ExecutorBuilder - planned Materialize and Free rebuild into the graph
     auto                  out1 = create_zero_tensor<double>("out1", n, n);
     auto                  out2 = create_zero_tensor<double>("out2", n, n);
 
-    Tensor<double, 2> X_ref("Xref", n, n);
-    Tensor<double, 2> out1_ref("out1ref", n, n);
-    Tensor<double, 2> Y_ref("Yref", n, n);
-    Tensor<double, 2> out2_ref("out2ref", n, n);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &X_ref, 1.0, A, B);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &out1_ref, 1.0, X_ref, B);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &Y_ref, 1.0, out1_ref, B);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &out2_ref, 1.0, Y_ref, B);
+    // out2 is A B^4, and an element of it can cancel to a small fraction of its terms; one came to
+    // -1.8e-7 against a typical 20 under OpenBLAS and missed a tolerance relative to itself. The
+    // oracle carries each element's rounding bound through the chain instead.
+    auto const X_ref    = testing::reference_einsum("ij <- ik ; kj", A, B);
+    auto const out1_ref = testing::reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const Y_ref    = testing::reference_einsum("ij <- ik ; kj", out1_ref, B);
+    auto const out2_ref = testing::reference_einsum("ij <- ik ; kj", Y_ref, B);
 
     cg::Graph graph("arena_rebuild");
     auto     &X = graph.create_tensor<double, 2>("X", n, n);
@@ -3033,11 +3032,7 @@ TEST_CASE("ExecutorBuilder - planned Materialize and Free rebuild into the graph
         out1.zero();
         out2.zero();
         graph.execute();
-        for (std::size_t i = 0; i < n; ++i) {
-            for (std::size_t j = 0; j < n; ++j) {
-                CHECK_THAT(out2(i, j), Catch::Matchers::WithinRel(out2_ref(i, j), 1e-10));
-            }
-        }
+        CHECK_THAT(out2, testing::close_to(out2_ref));
     }
 
     // Both tensors are attached inside the one arena, as far apart as their offsets.

@@ -14,15 +14,19 @@
 
 #include <Einsums/Concepts/Complex.hpp>
 #include <Einsums/TensorImpl/TensorImpl.hpp>
+#include <Einsums/Testing/ReferenceEinsum.hpp>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 #include <fmt/std.h>
 
+#include <algorithm>
 #include <complex>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Einsums/Testing.hpp>
@@ -166,6 +170,109 @@ template <typename GotType, typename WantType>
     }
 void require_tensors_close(GotType const &got, WantType const &want, Tolerance tol) {
     require_tensors_close(got.impl(), want.impl(), tol);
+}
+
+/**
+ * @brief The most a correct computation of an element may differ from its reference.
+ *
+ * ``c (K + 2) u M``, from the reference's term count K and term magnitude M, with u the unit
+ * roundoff of the type under test: the rounding of a K-term sum in that type, of the oracle's own
+ * sum, and of storing the result. c is 2 for real types and 4 for complex ones, whose multiply-add
+ * rounds more. The smallest normal number per term keeps an element whose terms underflow from
+ * demanding exactness.
+ */
+template <typename TG>
+double reference_bound(std::size_t terms, double magnitude) {
+    using R             = RemoveComplexT<TG>;
+    double const u      = static_cast<double>(std::numeric_limits<R>::epsilon()) / 2.0;
+    double const c      = IsComplexV<TG> ? 4.0 : 2.0;
+    double const rounds = static_cast<double>(terms) + 2.0;
+    return c * rounds * u * magnitude + rounds * static_cast<double>(std::numeric_limits<R>::min());
+}
+
+/**
+ * @brief Compare @p got against an oracle's result, each element to the bound its own terms allow.
+ *
+ * The bound is @ref reference_bound for @p got's element type, so one reference serves every dtype
+ * and an element whose terms cancel is held to what its terms allow rather than to its own size.
+ * A reference with no output index (rank 0) matches a @p got of one element of any rank.
+ */
+template <typename TG, typename W>
+TensorComparison compare_tensors(einsums::detail::TensorImpl<TG> const &got, ReferenceResult<W> const &want) {
+    TensorComparison result;
+    auto const      &want_dims  = want.dims();
+    bool const       same_shape = want.rank() == 0 ? got.size() == 1 : std::ranges::equal(got.dims(), want_dims);
+    if (!same_shape) {
+        result.shape_mismatch = fmt::format("got extents ({}) but want ({})", fmt::join(got.dims(), ", "), fmt::join(want_dims, ", "));
+        return result;
+    }
+
+    auto const    values     = want.impl();
+    auto const    magnitudes = want.magnitude();
+    W const      *value      = values.data();
+    double const *magnitude  = magnitudes.data();
+    detail::for_each_element(got, [&](std::size_t flat, std::vector<std::size_t> const &index, TG const &g) {
+        // Both are column-major, so the reference's storage is in for_each_element's order.
+        auto const   w     = detail::widen(value[flat]);
+        double const diff  = std::abs(detail::widen(g) - w);
+        double const bound = reference_bound<TG>(want.terms(), magnitude[flat]);
+        ++result.checked;
+        if (!(diff <= bound)) { // written this way round so a NaN on either side fails
+            if (result.failures++ == 0) {
+                result.first_failure =
+                    fmt::format("is at index ({}): got {} want {}, |diff| {:.3e} > bound {:.3e} ({} terms of total magnitude {:.3e})",
+                                fmt::join(index, ", "), detail::widen(g), w, diff, bound, want.terms(), magnitude[flat]);
+            }
+        }
+    });
+    return result;
+}
+
+/// @ref compare_tensors against a reference for any tensor type that exposes its TensorImpl through ``impl()``.
+template <typename GotType, typename W>
+    requires requires(GotType const &g) { g.impl(); }
+TensorComparison compare_tensors(GotType const &got, ReferenceResult<W> const &want) {
+    return compare_tensors(got.impl(), want);
+}
+
+/// Require @p got to match the oracle's result within the bound its terms allow. See @ref compare_tensors.
+template <typename GotType, typename W>
+    requires requires(GotType const &g) { g.impl(); }
+void require_tensors_close(GotType const &got, ReferenceResult<W> const &want) {
+    auto const comparison = compare_tensors(got.impl(), want);
+    INFO(comparison.describe());
+    REQUIRE(comparison.close());
+}
+
+/**
+ * @brief Catch2 matcher form of @ref compare_tensors against a reference.
+ *
+ * ``CHECK_THAT(C, close_to(reference_einsum("ij <- ik ; kj", A, B)))``. The description names the
+ * first element out of bound, so the failure message says where and by how much.
+ */
+template <typename W>
+class CloseToReferenceMatcher : public Catch::Matchers::MatcherGenericBase {
+  public:
+    explicit CloseToReferenceMatcher(ReferenceResult<W> want) : _want(std::move(want)) {}
+
+    template <typename GotType>
+        requires requires(GotType const &g) { g.impl(); }
+    bool match(GotType const &got) const {
+        _last = compare_tensors(got.impl(), _want);
+        return _last.close();
+    }
+
+  private:
+    std::string describe() const override { return "is within the reference's rounding bound: " + _last.describe(); }
+
+    ReferenceResult<W>       _want;
+    mutable TensorComparison _last;
+};
+
+/// See @ref CloseToReferenceMatcher.
+template <typename W>
+CloseToReferenceMatcher<W> close_to(ReferenceResult<W> want) {
+    return CloseToReferenceMatcher<W>(std::move(want));
 }
 
 /**

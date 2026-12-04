@@ -17,6 +17,8 @@
 #include <complex>
 #include <limits>
 #include <string_view>
+#include <type_traits>
+#include <vector>
 
 #include <Einsums/Testing.hpp>
 
@@ -429,4 +431,109 @@ TEST_CASE("reference einsum - complex<float> times double", "[Testing][Reference
     reference_einsum(" <- i ; i", &c, a, b);
     CHECK(c(0).real() == Catch::Approx(1.0 / 3.0 + 6.0).epsilon(1e-15));
     CHECK(c(0).imag() == Catch::Approx(2.0 / 3.0 - 2.0).epsilon(1e-15));
+}
+
+namespace {
+
+// |X|, element by element, for checking a reference's magnitudes against the out-parameter oracle.
+template <typename T>
+einsums::Tensor<double, 2> absolute(einsums::Tensor<T, 2> const &x) {
+    einsums::Tensor<double, 2> out("abs", x.dim(0), x.dim(1));
+    for (size_t i = 0; i < x.dim(0); ++i) {
+        for (size_t j = 0; j < x.dim(1); ++j) {
+            out(i, j) = static_cast<double>(std::abs(x(i, j)));
+        }
+    }
+    return out;
+}
+
+template <typename W>
+void check_matches(einsums::testing::ReferenceResult<W> const &ref, einsums::Tensor<double, 2> const &value,
+                   einsums::Tensor<double, 2> const &magnitude) {
+    REQUIRE(ref.dims() == std::vector<size_t>{value.dim(0), value.dim(1)});
+    auto const v = ref.impl();
+    auto const m = ref.magnitude();
+    for (size_t i = 0; i < value.dim(0); ++i) {
+        for (size_t j = 0; j < value.dim(1); ++j) {
+            CHECK(v.data()[i + j * value.dim(0)] == Catch::Approx(value(i, j)).epsilon(1e-14));
+            CHECK(m.data()[i + j * value.dim(0)] == Catch::Approx(magnitude(i, j)).epsilon(1e-14));
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("reference einsum - the returning form carries values, magnitudes and term counts", "[Testing][ReferenceEinsum]") {
+    constexpr size_t n = 5;
+    auto const       A = einsums::create_random_tensor<double>("A", n, n);
+    auto const       B = einsums::create_random_tensor<double>("B", n, n);
+
+    SECTION("one contraction") {
+        auto const ref   = reference_einsum("ij <- ik ; kj", A, B);
+        auto       value = einsums::create_zero_tensor<double>("v", n, n);
+        auto       mag   = einsums::create_zero_tensor<double>("m", n, n);
+        reference_einsum("ij <- ik ; kj", &value, A, B);
+        reference_einsum("ij <- ik ; kj", &mag, absolute(A), absolute(B));
+        check_matches(ref, value, mag);
+        CHECK(ref.terms() == n + 1); // n products, one rounding to store
+    }
+
+    SECTION("a chain carries magnitudes and adds term counts") {
+        auto const first = reference_einsum("ij <- ik ; kj", A, B);
+        auto const ref   = reference_einsum("ij <- ik ; kj", first, B);
+        auto       ab    = einsums::create_zero_tensor<double>("ab", n, n);
+        auto       value = einsums::create_zero_tensor<double>("v", n, n);
+        auto       mab   = einsums::create_zero_tensor<double>("mab", n, n);
+        auto       mag   = einsums::create_zero_tensor<double>("m", n, n);
+        reference_einsum("ij <- ik ; kj", &ab, A, B);
+        reference_einsum("ij <- ik ; kj", &value, ab, B);
+        reference_einsum("ij <- ik ; kj", &mab, absolute(A), absolute(B));
+        reference_einsum("ij <- ik ; kj", &mag, mab, absolute(B));
+        check_matches(ref, value, mag);
+        CHECK(ref.terms() == (n + 1) + n + 1);
+    }
+
+    SECTION("prefactors and C0") {
+        auto const C0    = einsums::create_random_tensor<double>("C0", n, n);
+        auto const ref   = reference_einsum("ij <- ik ; kj", -2.0, C0, 3.0, A, B);
+        auto       value = C0;
+        auto       mag   = absolute(C0);
+        reference_einsum("ij <- ik ; kj", -2.0, &value, 3.0, A, B);
+        reference_einsum("ij <- ik ; kj", 2.0, &mag, 3.0, absolute(A), absolute(B));
+        check_matches(ref, value, mag);
+        CHECK(ref.terms() == n + 1);
+    }
+
+    SECTION("the value is formed in double for float operands") {
+        auto const Af  = einsums::create_random_tensor<float>("Af", n, n);
+        auto const Bf  = einsums::create_random_tensor<float>("Bf", n, n);
+        auto const ref = reference_einsum("ij <- ik ; kj", Af, Bf);
+        static_assert(std::is_same_v<typename std::remove_cvref_t<decltype(ref)>::ValueType, double>);
+    }
+}
+
+TEST_CASE("reference permute - the returning form", "[Testing][ReferenceEinsum]") {
+    auto const A   = einsums::create_random_tensor<double>("A", 3, 4);
+    auto const ref = reference_permute("ji <- ij", A);
+    REQUIRE(ref.dims() == std::vector<size_t>{4, 3});
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < 4; ++j) {
+            CHECK(ref.impl().data()[j + i * 4] == A(i, j));
+            CHECK(ref.magnitude().data()[j + i * 4] == std::abs(A(i, j)));
+        }
+    }
+    CHECK(ref.terms() == 2); // one product with the unit, one rounding to store
+
+    auto const C0     = einsums::create_random_tensor<double>("C0", 4, 3);
+    auto const scaled = reference_permute("ji <- ij", 0.5, C0, 2.0, A);
+    auto       value  = C0;
+    reference_permute("ji <- ij", 0.5, &value, 2.0, A);
+    for (size_t i = 0; i < 4; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+            CHECK(scaled.impl().data()[i + j * 4] == Catch::Approx(value(i, j)).epsilon(1e-15));
+        }
+    }
+
+    CHECK_THROWS_AS(reference_permute("jj <- ij", A), std::invalid_argument);
+    CHECK_THROWS_AS(reference_permute("jk <- ij", A), std::invalid_argument);
 }
