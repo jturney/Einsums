@@ -8,6 +8,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <limits>
 
@@ -229,8 +230,7 @@ TEMPLATE_LIST_TEST_CASE("Graph declare_tensor - usable in capture and execute", 
     auto B  = create_random_tensor<T>("B", 3, 5);
 
     // Reference
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("declared_graph");
     // Use declare_tensor for the intermediate, deferred allocation
@@ -247,9 +247,7 @@ TEMPLATE_LIST_TEST_CASE("Graph declare_tensor - usable in capture and execute", 
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(C(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -275,9 +273,7 @@ TEMPLATE_LIST_TEST_CASE("Pipeline declare_tensor - usable in stages", "[ComputeG
     auto B  = create_random_tensor<T>("B", 3, 5);
 
     // Reference
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    linear_algebra::scale(testing::prefactor<T>(2.0, -0.75), &C_ref);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", testing::prefactor<T>(2.0, -0.75), A, B);
 
     cg::Pipeline pipeline("declared_pipeline");
     auto        &C = pipeline.declare_tensor<T, 2>(std::string("C"), 4, 5);
@@ -302,9 +298,7 @@ TEMPLATE_LIST_TEST_CASE("Pipeline declare_tensor - usable in stages", "[ComputeG
 
     pipeline.execute();
 
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(C(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -338,8 +332,7 @@ TEMPLATE_LIST_TEST_CASE("Graph declare + Materialization only + execute", "[Comp
     auto A  = create_random_tensor<T>("A", 4, 3);
     auto B  = create_random_tensor<T>("B", 3, 5);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("deferred_mat_only");
     auto     &C = graph.declare_tensor<T, 2>(std::string("C"), 4, 5);
@@ -365,9 +358,7 @@ TEMPLATE_LIST_TEST_CASE("Graph declare + Materialization only + execute", "[Comp
     graph.execute();
 
     CHECK(C.is_materialized());
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(C(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("Graph declare + create_default + execute - full deferred path", "[ComputeGraph][DeclaredTensor]",
@@ -376,8 +367,7 @@ TEMPLATE_LIST_TEST_CASE("Graph declare + create_default + execute - full deferre
     auto A  = create_random_tensor<T>("A", 4, 3);
     auto B  = create_random_tensor<T>("B", 3, 5);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("deferred_full");
     auto     &C = graph.declare_tensor<T, 2>(std::string("C"), 4, 5);
@@ -392,9 +382,7 @@ TEMPLATE_LIST_TEST_CASE("Graph declare + create_default + execute - full deferre
     graph.execute();
 
     CHECK(C.is_materialized());
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(C(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("Pipeline declare + create_default + execute - full deferred path", "[ComputeGraph][DeclaredTensor]",
@@ -403,9 +391,7 @@ TEMPLATE_LIST_TEST_CASE("Pipeline declare + create_default + execute - full defe
     auto A  = create_random_tensor<T>("A", 4, 3);
     auto B  = create_random_tensor<T>("B", 3, 5);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    linear_algebra::scale(testing::prefactor<T>(2.0, -0.75), &C_ref);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", testing::prefactor<T>(2.0, -0.75), A, B);
 
     cg::Pipeline pipeline("deferred_pipeline");
     auto        &C = pipeline.declare_zero_tensor<T, 2>(std::string("C"), 4, 5);
@@ -426,9 +412,7 @@ TEMPLATE_LIST_TEST_CASE("Pipeline declare + create_default + execute - full defe
     pipeline.execute();
 
     CHECK(C.is_materialized());
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(C(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("Workspace - materialize_all", "[ComputeGraph][Workspace]", testing::AllScalarTypes) {
@@ -482,8 +466,7 @@ TEMPLATE_LIST_TEST_CASE("Workspace + Pipeline - materialize_all before execute",
     auto B  = create_random_tensor<T>("B", 4, 3);
 
     // Reference
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 4);
-    reference_einsum("ij <- ik ; jk", T{0}, &C_ref, ab_prefactor<T>(), B, B);
+    auto const C_ref = reference_einsum("ij <- ik ; jk", ab_prefactor<T>(), B, B);
 
     cg::Workspace ws("ws");
     auto         &A = ws.declare_zero_tensor<T, 2>("A", 4, 4);
@@ -503,9 +486,7 @@ TEMPLATE_LIST_TEST_CASE("Workspace + Pipeline - materialize_all before execute",
     pipeline.execute();
 
     CHECK(A.is_materialized());
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 4; jj++)
-            REQUIRE_THAT(A(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(A, C_ref);
 }
 
 TEST_CASE("Workspace + Pipeline - tensor survives across pipelines", "[ComputeGraph][DeclaredTensor]") {
@@ -544,9 +525,8 @@ TEST_CASE("Workspace + Pipeline - tensor survives across pipelines", "[ComputeGr
 TEMPLATE_LIST_TEST_CASE("Pipeline::run() applies defaults + materializes + executes", "[ComputeGraph][Facade]", testing::AllScalarTypes) {
     using T = TestType;
     // Reference computation via the classic four-step ritual.
-    auto B     = create_random_tensor<T>("B_ref", 4, 4);
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 4);
-    reference_einsum("ij <- ik ; jk", T{0}, &C_ref, ab_prefactor<T>(), B, B);
+    auto       B     = create_random_tensor<T>("B_ref", 4, 4);
+    auto const C_ref = reference_einsum("ij <- ik ; jk", ab_prefactor<T>(), B, B);
 
     cg::Workspace ws("ws");
     auto         &A = ws.declare_zero_tensor<T, 2>("A", 4, 4);
@@ -559,9 +539,7 @@ TEMPLATE_LIST_TEST_CASE("Pipeline::run() applies defaults + materializes + execu
     pipeline.run();
 
     CHECK(A.is_materialized());
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 4; jj++)
-            REQUIRE_THAT(A(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(A, C_ref);
 }
 
 TEST_CASE("Pipeline::run() throws without workspace", "[ComputeGraph][Facade]") {
@@ -571,10 +549,9 @@ TEST_CASE("Pipeline::run() throws without workspace", "[ComputeGraph][Facade]") 
 }
 
 TEMPLATE_LIST_TEST_CASE("cg::make_pipeline builds then returns by value", "[ComputeGraph][Facade]", testing::AllScalarTypes) {
-    using T    = TestType;
-    auto B     = create_random_tensor<T>("B_ref", 4, 4);
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 4);
-    reference_einsum("ij <- ik ; jk", T{0}, &C_ref, ab_prefactor<T>(), B, B);
+    using T          = TestType;
+    auto       B     = create_random_tensor<T>("B_ref", 4, 4);
+    auto const C_ref = reference_einsum("ij <- ik ; jk", ab_prefactor<T>(), B, B);
 
     cg::Workspace ws("ws");
     auto         &A = ws.declare_zero_tensor<T, 2>("A", 4, 4);
@@ -586,16 +563,13 @@ TEMPLATE_LIST_TEST_CASE("cg::make_pipeline builds then returns by value", "[Comp
     CHECK(pipeline.stage_name(0) == "compute");
 
     pipeline.run();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 4; jj++)
-            REQUIRE_THAT(A(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(A, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("cg::run does build + run in one expression", "[ComputeGraph][Facade]", testing::AllScalarTypes) {
-    using T    = TestType;
-    auto B     = create_random_tensor<T>("B_ref", 4, 4);
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 4);
-    reference_einsum("ij <- ik ; jk", T{0}, &C_ref, ab_prefactor<T>(), B, B);
+    using T          = TestType;
+    auto       B     = create_random_tensor<T>("B_ref", 4, 4);
+    auto const C_ref = reference_einsum("ij <- ik ; jk", ab_prefactor<T>(), B, B);
 
     cg::Workspace ws("ws");
     auto         &A = ws.declare_zero_tensor<T, 2>("A", 4, 4);
@@ -605,9 +579,7 @@ TEMPLATE_LIST_TEST_CASE("cg::run does build + run in one expression", "[ComputeG
             [&](cg::Pipeline &p) { p.add_stage("compute", [&] { cg::einsum("ik;jk->ij", T{0}, &A, ab_prefactor<T>(), B, B); }); });
 
     CHECK(A.is_materialized());
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 4; jj++)
-            REQUIRE_THAT(A(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
+    einsums::testing::require_tensors_close(A, C_ref);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -679,14 +651,8 @@ TEMPLATE_LIST_TEST_CASE("Materialization hoists workspace tensors used inside a 
     CHECK(A.is_materialized());
 
     // Reference: A = B B^T
-    Tensor<T, 2> C_ref{"Cref", 4, 4};
-    C_ref.zero();
-    reference_einsum("ij <- ik ; jk", T{0}, &C_ref, ab_prefactor<T>(), B, B);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE_THAT(A(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
-        }
-    }
+    auto const C_ref = reference_einsum("ij <- ik ; jk", ab_prefactor<T>(), B, B);
+    einsums::testing::require_tensors_close(A, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("Workspace declare_zero_tensor propagates pending_init through capture (Step 2.5)",
@@ -741,14 +707,8 @@ TEMPLATE_LIST_TEST_CASE("Workspace declare_zero_tensor propagates pending_init t
     g.execute();
     CHECK(A.is_materialized());
 
-    Tensor<T, 2> C_ref{"Cref", 3, 3};
-    C_ref.zero();
-    reference_einsum("ij <- ik ; jk", T{0}, &C_ref, ab_prefactor<T>(), B, B);
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE_THAT(A(ii, jj), CheckWithinRel(C_ref(ii, jj), value_tol<T>()));
-        }
-    }
+    auto const C_ref = reference_einsum("ij <- ik ; jk", ab_prefactor<T>(), B, B);
+    einsums::testing::require_tensors_close(A, C_ref);
 }
 
 TEST_CASE("Materialization hoists deeply-nested workspace tensors past every loop", "[ComputeGraph][Materialization][Loop]") {

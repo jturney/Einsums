@@ -26,6 +26,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -264,16 +265,10 @@ TEST_CASE("MultiTermFactorization - a renamed letter a partial product keeps is 
     }
 
     REQUIRE_NOTHROW(graph.execute());
-    Tensor<double, 4> W_ref = create_zero_tensor<double>("Wref", nvir, nvir, nvir, nvir);
-    reference_einsum("a,e,b,f <- Q,a,e ; Q,b,f", 0.0, &W_ref, 1.0, B, B);
-    Tensor<double, 4> r_ref = create_zero_tensor<double>("rref", nocc, nocc, nvir, nvir);
-    reference_einsum("i,j,a,b <- a,e,b,f ; i,j,e,f", 0.0, &r_ref, 1.0, W_ref, t);
-    double error = 0.0, norm = 0.0;
-    for (size_t e = 0; e < r_ref.size(); ++e) {
-        error += (r.data()[e] - r_ref.data()[e]) * (r.data()[e] - r_ref.data()[e]);
-        norm += r_ref.data()[e] * r_ref.data()[e];
-    }
-    CHECK(std::sqrt(error) <= re_associating_bound() * std::sqrt(norm));
+    // The bound holds for any bracketing: every partial sum the factored form makes is a sum of the
+    // same products the reference counts, so its magnitude is no larger.
+    auto const W_ref = reference_einsum("a,e,b,f <- Q,a,e ; Q,b,f", B, B);
+    CHECK_THAT(r, einsums::testing::close_to(reference_einsum("i,j,a,b <- a,e,b,f ; i,j,e,f", W_ref, t)));
 }
 
 TEST_CASE("MultiTermFactorization - the search is off unless it is asked for", "[ComputeGraph][MultiTermFactorization]") {
@@ -785,11 +780,8 @@ namespace {
 /// ``P(i/j) X``: the value less its transpose, which is what an einsum wrapped in ``P(i/j)`` over
 /// a square rank-2 target computes. Built from the brute-force references, so a case checks the
 /// operator against arithmetic that shares no code with the engine.
-RuntimeTensor<double> antisymmetrized(RuntimeTensor<double> const &value) {
-    RuntimeTensor<double> out = create_zero_tensor<double>("P(X)", value.dim(0), value.dim(1));
-    reference_permute("ij <- ij", 0.0, &out, 1.0, value);
-    reference_permute("ij <- ji", 1.0, &out, -1.0, value);
-    return out;
+einsums::testing::ReferenceResult<double> antisymmetrized(einsums::testing::ReferenceResult<double> const &value) {
+    return reference_permute("ij <- ji", 1.0, value, -1.0, value);
 }
 
 /// How many nodes of @p graph apply a permutation operator.
@@ -800,10 +792,6 @@ std::size_t operator_nodes(cg::Graph const &graph) {
     }
     return count;
 }
-
-/// The gap the brute-force reference and a re-associated BLAS result may differ by: several
-/// summation orders apart, on products of a dozen terms.
-constexpr double kReferenceGap = 1e-12;
 
 } // namespace
 
@@ -835,9 +823,7 @@ TEST_CASE("MultiTermFactorization - an unrelated permutation operator leaves the
         graph.execute();
 
         if (with_operator) {
-            RuntimeTensor<double> product = create_zero_tensor<double>("EF", 5, 5);
-            reference_einsum("ij <- ik ; kj", 0.0, &product, 1.0, E, F);
-            CHECK(norm_relative_gap(R3, antisymmetrized(product)) <= kReferenceGap);
+            CHECK_THAT(R3, einsums::testing::close_to(antisymmetrized(reference_einsum("ij <- ik ; kj", E, F))));
             CHECK(operator_nodes(graph) == 1);
         }
         return pass->num_shared();
@@ -881,11 +867,8 @@ TEST_CASE("MultiTermFactorization - a product under an operator is re-bracketed 
     CHECK(operator_nodes(graph) == 1);
     graph.execute();
 
-    RuntimeTensor<double> AB  = create_zero_tensor<double>("AB", kN, kN);
-    RuntimeTensor<double> ABC = create_zero_tensor<double>("ABC", kN, kN);
-    reference_einsum("il <- ik ; kl", 0.0, &AB, 1.0, A, B);
-    reference_einsum("ij <- il ; lj", 0.0, &ABC, 1.0, AB, C);
-    CHECK(norm_relative_gap(R, antisymmetrized(ABC)) <= kReferenceGap);
+    auto const AB = reference_einsum("il <- ik ; kl", A, B);
+    CHECK_THAT(R, einsums::testing::close_to(antisymmetrized(reference_einsum("ij <- il ; lj", AB, C))));
 }
 
 // Defends: a definition under an operator stays a definition. Folded into its consumer, the
@@ -918,11 +901,8 @@ TEST_CASE("MultiTermFactorization - a definition under an operator is not folded
     CHECK(operator_nodes(graph) == 1);
     graph.execute();
 
-    RuntimeTensor<double> AB = create_zero_tensor<double>("AB", kN, kN);
-    reference_einsum("il <- ik ; kl", 0.0, &AB, 1.0, A, B);
-    RuntimeTensor<double> expected = create_zero_tensor<double>("expected", kN, kN);
-    reference_einsum("ij <- il ; lj", 0.0, &expected, 1.0, antisymmetrized(AB), C);
-    CHECK(norm_relative_gap(R, expected) <= kReferenceGap);
+    auto const AB = reference_einsum("il <- ik ; kl", A, B);
+    CHECK_THAT(R, einsums::testing::close_to(reference_einsum("ij <- il ; lj", antisymmetrized(AB), C)));
 }
 
 // Defends: a statement under an operator never serves as a shared intermediate. R1 computes the
@@ -955,11 +935,8 @@ TEST_CASE("MultiTermFactorization - a product under an operator is not shared as
     INFO(pm.explain());
     graph.execute();
 
-    RuntimeTensor<double> AB = create_zero_tensor<double>("AB", kN, kN);
-    reference_einsum("ij <- ik ; kj", 0.0, &AB, 1.0, A, B);
-    RuntimeTensor<double> expected2 = create_zero_tensor<double>("expected2", kN, kK2);
-    reference_einsum("im <- il ; lm", 0.0, &expected2, 1.0, AB, C);
-    CHECK(norm_relative_gap(R1, antisymmetrized(AB)) <= kReferenceGap);
-    CHECK(norm_relative_gap(R2, expected2) <= kReferenceGap);
+    auto const AB = reference_einsum("ij <- ik ; kj", A, B);
+    CHECK_THAT(R1, einsums::testing::close_to(antisymmetrized(AB)));
+    CHECK_THAT(R2, einsums::testing::close_to(reference_einsum("im <- il ; lm", AB, C)));
     CHECK(operator_nodes(graph) == 1);
 }
