@@ -15,6 +15,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <complex>
 #include <memory>
@@ -191,14 +192,10 @@ namespace {
 
 /// @p r2 against s*(X + alpha*P(X)) with X = A (outer) B, from the brute-force reference.
 void check_against_reference(Tensor<double, 4> const &r2, Tensor<double, 2> const &A, Tensor<double, 2> const &B, double s, double alpha) {
-    auto X = create_zero_tensor<double>("X", A.dim(0), B.dim(0), A.dim(1), B.dim(1));
-    einsums::testing::reference_einsum("i,j,a,b <- i,a ; j,b", 0.0, &X, 1.0, A, B);
-    auto want = create_zero_tensor<double>("want", A.dim(0), B.dim(0), A.dim(1), B.dim(1));
-    einsums::testing::reference_permute("i,j,a,b <- i,j,a,b", 0.0, &want, s, X);
-    einsums::testing::reference_permute("j,i,b,a <- i,j,a,b", 1.0, &want, s * alpha, X);
-    for (size_t i = 0; i < want.size(); ++i) {
-        CHECK(r2.data()[i] == Catch::Approx(want.data()[i]).margin(1e-12));
-    }
+    auto const X    = einsums::testing::reference_einsum("i,j,a,b <- i,a ; j,b", A, B);
+    auto const sX   = einsums::testing::reference_permute("i,j,a,b <- i,j,a,b", 0.0, X, s, X);
+    auto const want = einsums::testing::reference_permute("j,i,b,a <- i,j,a,b", 1.0, sX, s * alpha, X);
+    CHECK_THAT(r2, einsums::testing::close_to(want));
 }
 
 } // namespace

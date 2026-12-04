@@ -13,6 +13,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <fmt/format.h>
 
@@ -398,10 +399,9 @@ TEST_CASE("FreeInsertion - Free is ordered after every reader under DataflowExec
     auto             A = create_random_tensor<double>("A", n, n);
     auto             C = create_zero_tensor<double>("C", n, n);
 
-    Tensor<double, 2> t1_ref("t1_ref", n, n), t2_ref("t2_ref", n, n), C_ref("C_ref", n, n);
-    reference_einsum("ij <- ik ; kj", 0.0, &t1_ref, 1.0, A, A);
-    reference_einsum("ij <- ik ; kj", 0.0, &t2_ref, 1.0, t1_ref, A);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, t2_ref, t1_ref);
+    auto const t1_ref = reference_einsum("ij <- ik ; kj", A, A);
+    auto const t2_ref = reference_einsum("ij <- ik ; kj", t1_ref, A);
+    auto const C_ref  = reference_einsum("ij <- ik ; kj", t2_ref, t1_ref);
 
     cg::Graph g("free_dataflow");
     auto     &t1 = g.scratch<double, 2>("t1", n, n);
@@ -420,26 +420,13 @@ TEST_CASE("FreeInsertion - Free is ordered after every reader under DataflowExec
     g.apply(pm);
     REQUIRE(count_nodes(g, cg::OpKind::Free) == 2);
 
-    // Measured against the size of C, not element by element. C is A^5, whose
-    // entries reach ~100 while cancellation leaves some near 0.01, and BLAS sums
-    // in a different order from the brute-force reference: a relative bound of
-    // 1e-12 on such an element demanded agreement to the last bits, and failed on
-    // the TSan and no-profiler legs at a difference of 2e-14. A buffer released
-    // under a reader corrupts whole elements, far outside this bound.
-    double scale = 0.0;
-    for (size_t ii = 0; ii < n; ii++) {
-        for (size_t jj = 0; jj < n; jj++) {
-            scale = std::max(scale, std::abs(C_ref(ii, jj)));
-        }
-    }
+    // C is A^5, where cancellation leaves some entries near 0.01 beside others near 100; the
+    // reference's bound follows each element's terms, so it allows for that. A buffer released
+    // under a reader corrupts whole elements, far outside the bound.
     for (int rep = 0; rep < 10; rep++) {
         cg::DataflowExecutor df;
         g.execute(df);
-        for (size_t ii = 0; ii < n; ii++) {
-            for (size_t jj = 0; jj < n; jj++) {
-                REQUIRE_THAT(C(ii, jj), Catch::Matchers::WithinAbs(C_ref(ii, jj), 1e-12 * scale));
-            }
-        }
+        einsums::testing::require_tensors_close(C, C_ref);
     }
 }
 

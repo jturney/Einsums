@@ -11,6 +11,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -39,12 +40,8 @@ std::size_t position_of(cg::Graph const &graph, cg::OpKind kind) {
     return 0;
 }
 
-void check_equal(Tensor<double, 2> const &got, Tensor<double, 2> const &want) {
-    for (std::size_t i = 0; i < n; ++i) {
-        for (std::size_t j = 0; j < n; ++j) {
-            CHECK_THAT(got(i, j), Catch::Matchers::WithinRel(want(i, j), 1e-12));
-        }
-    }
+void check_equal(Tensor<double, 2> const &got, testing::ReferenceResult<double> const &want) {
+    CHECK_THAT(got, testing::close_to(want));
 }
 
 /// C = A B and D = A2 B, so the second einsum names A2 for the first to be repointed at.
@@ -64,10 +61,8 @@ struct TwoProducts {
 
     [[nodiscard]] cg::TensorId a2_id() const { return graph.nodes()[1].inputs[0]; }
 
-    [[nodiscard]] Tensor<double, 2> expected(Tensor<double, 2> const &left) const {
-        Tensor<double, 2> want("want", n, n);
-        testing::reference_einsum("ij <- ik ; kj", 0.0, &want, 1.0, left, B);
-        return want;
+    [[nodiscard]] testing::ReferenceResult<double> expected(Tensor<double, 2> const &left) const {
+        return testing::reference_einsum("ij <- ik ; kj", left, B);
     }
 };
 
@@ -576,11 +571,8 @@ TEST_CASE("Graph - hoist moves a body node out, rebuilt against the parent", "[C
     graph.apply<cg::passes::Materialization>();
     graph.execute();
 
-    Tensor<double, 2> AB("AB", n, n);
-    Tensor<double, 2> want("want", n, n);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &AB, 1.0, A, B);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &want, 2.0, AB, A); // two iterations
-    check_equal(acc, want);
+    auto const AB = testing::reference_einsum("ij <- ik ; kj", A, B);
+    check_equal(acc, testing::reference_einsum("ij <- ik ; kj", 2.0, AB, A)); // two iterations
 }
 
 TEST_CASE("Graph - a hoisted node its pass wrote keeps its executor and re-seats the body first", "[ComputeGraph][NodeEdit][Hoist]") {

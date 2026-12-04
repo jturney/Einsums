@@ -11,6 +11,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -83,13 +84,7 @@ TEST_CASE("ConstantFolding - an intermediate written through a view is not const
             B_copy(ii, jj) = B(ii, jj);
         }
     }
-    auto C_ref = create_zero_tensor<double>("C_ref", 3, 3);
-    reference_einsum("ij <- ik ; kj", &C_ref, X, B_copy);
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE_THAT(C(ii, jj), Catch::Matchers::WithinAbs(C_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", X, B_copy));
 }
 
 TEST_CASE("ConstantFolding - empty graph", "[ComputeGraph][Passes]") {
@@ -120,11 +115,8 @@ TEST_CASE("ConstantFolding - safe with Pipeline loop body", "[ComputeGraph][Pass
     auto B = create_random_tensor<double>("B", 4, 4);
     auto C = create_zero_tensor<double>("C", 4, 4);
 
-    auto C_ref = create_zero_tensor<double>("Cref", 4, 4);
-    for (int iter = 0; iter < 3; iter++) {
-        reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
-        linear_algebra::scale(0.9, &C_ref);
-    }
+    // Each iteration overwrites C, so three of them leave what one does.
+    auto const C_ref = reference_einsum("ij <- ik ; kj", 0.9, A, B);
 
     cg::Pipeline pipeline("cf_pipeline");
     {
@@ -138,11 +130,7 @@ TEST_CASE("ConstantFolding - safe with Pipeline loop body", "[ComputeGraph][Pass
     pipeline.apply(pm);
     pipeline.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-10));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 TEST_CASE("ConstantFolding - rank-3 user-owned tensors are not folded", "[ComputeGraph][Passes][HigherRank]") {
@@ -201,9 +189,11 @@ TEST_CASE("ConstantFolding - safe no-op on a loop body with deferred tensors", "
     ws.materialize_all();
     g.execute();
 
-    auto AA = create_zero_tensor<double>("AA", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    for (size_t idx = 0; idx < acc.size(); ++idx) {
-        CHECK(std::abs(acc.data()[idx] - static_cast<double>(N) * AA.data()[idx]) < 1e-10);
+    // acc gains A*A once per iteration, so the reference accumulates it the same number of times.
+    auto const AA   = reference_einsum("ij <- ik ; kj", A, A);
+    auto       want = einsums::testing::reference_of(create_zero_tensor<double>("zero", 4, 4));
+    for (size_t iter = 0; iter < N; ++iter) {
+        want = einsums::testing::reference_permute("ij <- ij", 1.0, want, 1.0, AA);
     }
+    CHECK_THAT(acc, einsums::testing::close_to(want));
 }

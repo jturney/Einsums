@@ -2870,21 +2870,17 @@ TEST_CASE("ExecutorBuilder - rebuilt lifecycle executors run a hoisted scratch's
     }
     REQUIRE(rebuilt == 3); // Materialize, Initialize, Free
 
-    // Over one replay acc gains A A A + 2 A A A.
-    Tensor<double, 2> AA("AA", n, n);
-    Tensor<double, 2> AAA("AAA", n, n);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &AA, 1.0, A, A);
-    testing::reference_einsum("ij <- ik ; kj", 0.0, &AAA, 1.0, AA, A);
+    // Over one replay acc gains A A A + 2 A A A, accumulated as the body does.
+    auto const W1   = testing::reference_einsum("ij <- ik ; kj", A, A);
+    auto const acc1 = testing::reference_einsum("ij <- ik ; kj", W1, A);
+    auto const W2   = testing::reference_einsum("ij <- ik ; kj", 1.0, W1, 1.0, A, A);
+    auto const want = testing::reference_einsum("ij <- ik ; kj", 1.0, acc1, 1.0, W2, A);
 
     for (int replay = 1; replay <= 2; ++replay) {
         INFO("replay " << replay);
         acc.zero();
         graph.execute();
-        for (std::size_t i = 0; i < n; ++i) {
-            for (std::size_t j = 0; j < n; ++j) {
-                CHECK_THAT(acc(i, j), Catch::Matchers::WithinAbs(3.0 * AAA(i, j), 1e-12));
-            }
-        }
+        CHECK_THAT(acc, testing::close_to(want));
     }
 }
 

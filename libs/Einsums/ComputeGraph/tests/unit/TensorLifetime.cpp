@@ -8,6 +8,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -33,14 +34,7 @@ TEST_CASE("Graph::create_tensor - basic ownership", "[ComputeGraph][Lifetime]") 
     graph.execute();
 
     // Verify result
-    auto C_ref = create_zero_tensor<double>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", A, B));
 }
 
 TEST_CASE("Graph::create_tensor - survives capture block scope", "[ComputeGraph][Lifetime]") {
@@ -65,15 +59,7 @@ TEST_CASE("Graph::create_tensor - survives capture block scope", "[ComputeGraph]
     graph.execute();
 
     // Reference
-    auto tmp_ref = create_zero_tensor<double>("tmpref", 5, 5);
-    reference_einsum("ij <- ik ; kj", &tmp_ref, A, B);
-    linear_algebra::scale(2.0, &tmp_ref);
-
-    for (size_t ii = 0; ii < 5; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(result(ii, jj) - tmp_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(result, reference_einsum("ij <- ik ; kj", 2.0, A, B));
 }
 
 TEST_CASE("Graph::create_tensor - multiple tensors", "[ComputeGraph][Lifetime]") {
@@ -120,15 +106,7 @@ TEST_CASE("Pipeline::create_tensor - owned by pipeline", "[ComputeGraph][Lifetim
     pipeline.execute();
 
     // C = 2 * A * B
-    auto C_ref = create_zero_tensor<double>("Cref", 3, 3);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    linear_algebra::scale(2.0, &C_ref);
-
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", 2.0, A, B));
 }
 
 TEST_CASE("Graph validation - a destroyed operand's storage outlives it", "[ComputeGraph][Lifetime][Validation]") {

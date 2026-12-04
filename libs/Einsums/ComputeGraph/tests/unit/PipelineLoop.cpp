@@ -8,6 +8,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -143,15 +144,14 @@ TEST_CASE("Pipeline - setup + loop + postprocess", "[ComputeGraph][Pipeline]") {
 
     REQUIRE(loop_count == 5);
 
-    // acc should equal C (5 * C * 0.2 = C)
-    auto C_ref = create_zero_tensor<double>("Cref", 3, 3);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE(std::abs(acc(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
+    // acc is C added five times, then scaled by 0.2; the reference does the same.
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto       want  = einsums::testing::reference_of(create_zero_tensor<double>("zero", 3, 3));
+    for (int iter = 0; iter < 5; ++iter) {
+        want = einsums::testing::reference_permute("ij <- ij", 1.0, want, 1.0, C_ref);
     }
+    want = einsums::testing::reference_permute("ij <- ij", 0.0, want, 0.2, want);
+    einsums::testing::require_tensors_close(acc, want);
 }
 
 // A loop stage's body was the stage graph itself, so a pipeline-declared tensor first used in a
@@ -179,17 +179,16 @@ TEST_CASE("Pipeline - a declared zero tensor first used in a loop stage accumula
     auto pm = cg::PassManager::create_default();
     pipeline.apply(pm);
 
-    auto product = create_zero_tensor<double>("product", n, n);
-    reference_einsum("i,j <- i,k ; k,j", &product, A, B);
+    // The body runs three times, each adding A B onto acc.
+    auto want = einsums::testing::reference_of(create_zero_tensor<double>("zero", n, n));
+    for (int iter = 0; iter < 3; ++iter) {
+        want = reference_einsum("i,j <- i,k ; k,j", 1.0, want, 1.0, A, B);
+    }
     // Twice, so the accumulator is shown to start from zero once per execute rather than once ever.
     for (int run = 0; run < 2; ++run) {
         INFO("execute " << run);
         pipeline.execute();
-        for (size_t i = 0; i < n; ++i) {
-            for (size_t j = 0; j < n; ++j) {
-                CHECK_THAT(out(i, j), Catch::Matchers::WithinAbs(3.0 * product(i, j), 1e-12));
-            }
-        }
+        CHECK_THAT(out, einsums::testing::close_to(want));
     }
 }
 
@@ -220,17 +219,12 @@ TEST_CASE("Pipeline - a declared zero tensor written only by a setup body keeps 
     auto pm = cg::PassManager::create_default();
     pipeline.apply(pm);
 
-    auto product = create_zero_tensor<double>("product", n, n);
-    reference_einsum("i,j <- i,k ; k,j", &product, A, B);
+    auto const product = reference_einsum("i,j <- i,k ; k,j", A, B);
     // Twice: the setup runs on the first execute only, so the second shows nothing zeroes its result.
     for (int run = 0; run < 2; ++run) {
         INFO("execute " << run);
         pipeline.execute();
-        for (size_t i = 0; i < n; ++i) {
-            for (size_t j = 0; j < n; ++j) {
-                CHECK_THAT(out(i, j), Catch::Matchers::WithinAbs(product(i, j), 1e-12));
-            }
-        }
+        CHECK_THAT(out, einsums::testing::close_to(product));
     }
 }
 
