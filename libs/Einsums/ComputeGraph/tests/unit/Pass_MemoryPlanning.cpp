@@ -217,14 +217,10 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - arena shares storage between disjoint-
     auto             out2 = create_zero_tensor<T>("out2", N, N);
 
     // Reference.
-    auto X_ref = create_zero_tensor<T>("Xref", N, N);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, B);
-    auto OUT1_ref = create_zero_tensor<T>("OUT1ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1_ref, X_ref, B);
-    auto Y_ref = create_zero_tensor<T>("Yref", N, N);
-    reference_einsum("ij <- ik ; kj", &Y_ref, OUT1_ref, B);
-    auto OUT2_ref = create_zero_tensor<T>("OUT2ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT2_ref, Y_ref, B);
+    auto const X_ref    = reference_einsum("ij <- ik ; kj", A, B);
+    auto const OUT1_ref = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const Y_ref    = reference_einsum("ij <- ik ; kj", OUT1_ref, B);
+    auto const OUT2_ref = reference_einsum("ij <- ik ; kj", Y_ref, B);
 
     cg::Graph graph("mp_arena");
     auto     &X = graph.create_tensor<T, 2>("X", N, N);
@@ -261,12 +257,12 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - arena shares storage between disjoint-
     CHECK(mp.planned_arena_bytes() <= 2 * kOneBuf);
 
     graph.execute();
-    REQUIRE(scaled_error(out2, OUT2_ref) < scaled_tol<T>());
+    einsums::testing::require_tensors_close(out2, OUT2_ref);
 
     out1.zero();
     out2.zero();
     graph.execute(); // replay through the arena
-    REQUIRE(scaled_error(out2, OUT2_ref) < scaled_tol<T>());
+    einsums::testing::require_tensors_close(out2, OUT2_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("MemoryPlanning - arena slot reuse is ordered under DataflowExecutor", "[ComputeGraph][Passes][Arena][Dataflow]",
@@ -291,22 +287,14 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - arena slot reuse is ordered under Data
     auto             out2  = create_zero_tensor<T>("out2", N, N);
 
     // Eager references.
-    auto X_ref = create_zero_tensor<T>("Xref", N, N);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, B);
-    auto OUT1_ref = create_zero_tensor<T>("OUT1ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1_ref, X_ref, B);
-    auto OUT1B_ref = create_zero_tensor<T>("OUT1Bref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1B_ref, X_ref, A);
-    auto OUT1C_ref = create_zero_tensor<T>("OUT1Cref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1C_ref, X_ref, B);
-    auto OUT1D_ref = create_zero_tensor<T>("OUT1Dref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1D_ref, X_ref, A);
-    auto OUT1E_ref = create_zero_tensor<T>("OUT1Eref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1E_ref, X_ref, B);
-    auto Y_ref = create_zero_tensor<T>("Yref", N, N);
-    reference_einsum("ij <- ik ; kj", &Y_ref, OUT1_ref, A);
-    auto OUT2_ref = create_zero_tensor<T>("OUT2ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT2_ref, Y_ref, A);
+    auto const X_ref     = reference_einsum("ij <- ik ; kj", A, B);
+    auto const OUT1_ref  = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const OUT1B_ref = reference_einsum("ij <- ik ; kj", X_ref, A);
+    auto const OUT1C_ref = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const OUT1D_ref = reference_einsum("ij <- ik ; kj", X_ref, A);
+    auto const OUT1E_ref = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const Y_ref     = reference_einsum("ij <- ik ; kj", OUT1_ref, A);
+    auto const OUT2_ref  = reference_einsum("ij <- ik ; kj", Y_ref, A);
 
     cg::Graph graph("mp_arena_dataflow");
     auto     &X = graph.create_tensor<T, 2>("X", N, N);
@@ -352,12 +340,12 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - arena slot reuse is ordered under Data
         out2.zero();
         cg::DataflowExecutor df;
         graph.execute(df);
-        REQUIRE(scaled_error(out1, OUT1_ref) < scaled_tol<T>());
-        REQUIRE(scaled_error(out1b, OUT1B_ref) < scaled_tol<T>());
-        REQUIRE(scaled_error(out1c, OUT1C_ref) < scaled_tol<T>());
-        REQUIRE(scaled_error(out1d, OUT1D_ref) < scaled_tol<T>());
-        REQUIRE(scaled_error(out1e, OUT1E_ref) < scaled_tol<T>());
-        REQUIRE(scaled_error(out2, OUT2_ref) < scaled_tol<T>());
+        einsums::testing::require_tensors_close(out1, OUT1_ref);
+        einsums::testing::require_tensors_close(out1b, OUT1B_ref);
+        einsums::testing::require_tensors_close(out1c, OUT1C_ref);
+        einsums::testing::require_tensors_close(out1d, OUT1D_ref);
+        einsums::testing::require_tensors_close(out1e, OUT1E_ref);
+        einsums::testing::require_tensors_close(out2, OUT2_ref);
     }
 }
 
@@ -389,15 +377,12 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - arena keeps overlapping lifetimes apar
     CHECK(mp.planned_arena_bytes() == 2 * kAligned);
 
     // Numerics with both intermediates arena-resident at distinct offsets.
-    auto X_ref = create_zero_tensor<T>("Xref", N, N);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, B);
-    auto Y_ref = create_zero_tensor<T>("Yref", N, N);
-    reference_einsum("ij <- ik ; kj", &Y_ref, X_ref, B);
-    auto out_ref = create_zero_tensor<T>("OUTref", N, N);
-    reference_einsum("ij <- ik ; kj", &out_ref, Y_ref, X_ref);
+    auto const X_ref   = reference_einsum("ij <- ik ; kj", A, B);
+    auto const Y_ref   = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", Y_ref, X_ref);
 
     graph.execute();
-    REQUIRE(scaled_error(out, out_ref) < scaled_tol<T>());
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 // One arena holds intermediates of every element type in the graph, so its slots
@@ -606,22 +591,10 @@ TEST_CASE("MemoryPlanning - an arena that holds the plan over the budget is decl
     graph.execute();
     graph.execute();
     CHECK(graph.last_run().peak_bytes + graph.last_run().resident_bytes <= budget_bytes);
-    auto Y_ref   = create_zero_tensor<double>("Y_ref", m, m);
-    auto acc_ref = create_zero_tensor<double>("acc_ref", m / 2, m);
-    reference_einsum("ij <- ik ; kj", &Y_ref, W, W);
-    for (std::size_t i = 0; i < m / 2; ++i) {
-        for (std::size_t j = 0; j < m; ++j) {
-            double sum = 0.0;
-            for (std::size_t k = 0; k < m; ++k) {
-                sum += Y_ref(i, k) * W(k, j);
-            }
-            acc_ref(i, j) = sum;
-        }
-    }
-    // Entries are O(10) sums of 128 terms, and one can cancel to near zero, where a bound relative
-    // to the entry alone fails on the terms' rounding (a CI draw gave -1.0e-4 off by 1.5e-14), so
-    // the bound has a floor at the terms' scale.
-    testing::require_tensors_close(acc, acc_ref, {.rtol = 1e-10, .atol = 1e-10});
+    // The first m / 2 rows of (W W) W. Entries are O(10) sums of 128 terms and one can cancel to near
+    // zero (a CI draw gave -1.0e-4); the reference's bound comes from the terms.
+    auto const acc_ref = reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", W, W), W).block({0, 0}, {m / 2, m});
+    testing::require_tensors_close(acc, acc_ref);
 }
 
 TEST_CASE("MemoryPlanning - arena packs intermediates of different element sizes", "[ComputeGraph][Passes][Arena]") {
@@ -632,14 +605,10 @@ TEST_CASE("MemoryPlanning - arena packs intermediates of different element sizes
     auto             out_f = create_zero_tensor<float>("out_f", N, N);
     auto             out_z = create_zero_tensor<Z_t>("out_z", N, N);
 
-    auto X_ref = create_zero_tensor<float>("Xref", N, N);
-    reference_einsum("ij <- ik ; kj", &X_ref, Af, Af);
-    auto OUTF_ref = create_zero_tensor<float>("OUTFref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUTF_ref, X_ref, Af);
-    auto Z_ref = create_zero_tensor<Z_t>("Zref", N, N);
-    reference_einsum("ij <- ik ; kj", &Z_ref, Az, Az);
-    auto OUTZ_ref = create_zero_tensor<Z_t>("OUTZref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUTZ_ref, Z_ref, Az);
+    auto const X_ref    = reference_einsum("ij <- ik ; kj", Af, Af);
+    auto const OUTF_ref = reference_einsum("ij <- ik ; kj", X_ref, Af);
+    auto const Z_ref    = reference_einsum("ij <- ik ; kj", Az, Az);
+    auto const OUTZ_ref = reference_einsum("ij <- ik ; kj", Z_ref, Az);
 
     cg::Graph graph("mp_arena_mixed");
     auto     &X = graph.create_tensor<float, 2>("X", N, N);
@@ -663,8 +632,8 @@ TEST_CASE("MemoryPlanning - arena packs intermediates of different element sizes
         out_f.zero();
         out_z.zero();
         graph.execute();
-        REQUIRE(scaled_error(out_f, OUTF_ref) < scaled_tol<float>());
-        REQUIRE(scaled_error(out_z, OUTZ_ref) < scaled_tol<Z_t>());
+        einsums::testing::require_tensors_close(out_f, OUTF_ref);
+        einsums::testing::require_tensors_close(out_z, OUTZ_ref);
     }
 }
 
@@ -853,16 +822,11 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - a setup at graph level leaves the aren
     auto             out2 = create_zero_tensor<T>("out2", N, N);
 
     // Reference: S = A*B once, then the chain each replay reads it.
-    auto S_ref = create_zero_tensor<T>("Sref", N, N);
-    reference_einsum("ij <- ik ; kj", &S_ref, A, B);
-    auto X_ref = create_zero_tensor<T>("Xref", N, N);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, S_ref);
-    auto OUT1_ref = create_zero_tensor<T>("OUT1ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1_ref, X_ref, B);
-    auto Y_ref = create_zero_tensor<T>("Yref", N, N);
-    reference_einsum("ij <- ik ; kj", &Y_ref, OUT1_ref, S_ref);
-    auto OUT2_ref = create_zero_tensor<T>("OUT2ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT2_ref, Y_ref, B);
+    auto const S_ref    = reference_einsum("ij <- ik ; kj", A, B);
+    auto const X_ref    = reference_einsum("ij <- ik ; kj", A, S_ref);
+    auto const OUT1_ref = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const Y_ref    = reference_einsum("ij <- ik ; kj", OUT1_ref, S_ref);
+    auto const OUT2_ref = reference_einsum("ij <- ik ; kj", Y_ref, B);
 
     cg::Graph graph("mp_arena_setup");
     auto     &S = graph.create_tensor<T, 2>("S", N, N);
@@ -894,7 +858,7 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - a setup at graph level leaves the aren
     CHECK(mp.planned_tensor_bytes() == 2 * kBuf);
 
     graph.execute();
-    auto check = [&]() { REQUIRE(scaled_error(out2, OUT2_ref) < scaled_tol<T>()); };
+    auto check = [&]() { einsums::testing::require_tensors_close(out2, OUT2_ref); };
     check();
 
     // The replay is where an S placed in the arena would show: the setup body
@@ -924,18 +888,12 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - an intermediate a setup body reads is 
     auto             out1 = create_zero_tensor<T>("out1", N, N);
     auto             out2 = create_zero_tensor<T>("out2", N, N);
 
-    auto R_ref = create_zero_tensor<T>("Rref", N, N);
-    reference_einsum("ij <- ik ; kj", &R_ref, A, B);
-    auto S_ref = create_zero_tensor<T>("Sref", N, N);
-    reference_einsum("ij <- ik ; kj", &S_ref, R_ref, B);
-    auto X_ref = create_zero_tensor<T>("Xref", N, N);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, S_ref);
-    auto OUT1_ref = create_zero_tensor<T>("OUT1ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1_ref, X_ref, B);
-    auto Y_ref = create_zero_tensor<T>("Yref", N, N);
-    reference_einsum("ij <- ik ; kj", &Y_ref, OUT1_ref, S_ref);
-    auto OUT2_ref = create_zero_tensor<T>("OUT2ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT2_ref, Y_ref, B);
+    auto const R_ref    = reference_einsum("ij <- ik ; kj", A, B);
+    auto const S_ref    = reference_einsum("ij <- ik ; kj", R_ref, B);
+    auto const X_ref    = reference_einsum("ij <- ik ; kj", A, S_ref);
+    auto const OUT1_ref = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const Y_ref    = reference_einsum("ij <- ik ; kj", OUT1_ref, S_ref);
+    auto const OUT2_ref = reference_einsum("ij <- ik ; kj", Y_ref, B);
 
     cg::Graph graph("mp_arena_setup_reads");
     auto     &R = graph.create_tensor<T, 2>("R", N, N);
@@ -978,7 +936,7 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - an intermediate a setup body reads is 
     CHECK(setup_skip->second == 1); // R, and only R
 
     graph.execute();
-    auto check = [&]() { REQUIRE(scaled_error(out2, OUT2_ref) < scaled_tol<T>()); };
+    auto check = [&]() { einsums::testing::require_tensors_close(out2, OUT2_ref); };
     check();
 
     // A rebind puts the setup body back to work, and it reads R again.
@@ -1004,17 +962,11 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - a loop at graph level leaves the flat-
     auto             acc  = create_zero_tensor<T>("acc", N, N);
 
     // Eager references.
-    auto X_ref = create_zero_tensor<T>("Xref", N, N);
-    reference_einsum("ij <- ik ; kj", &X_ref, A, B);
-    auto OUT1_ref = create_zero_tensor<T>("OUT1ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT1_ref, X_ref, B);
-    auto Y_ref = create_zero_tensor<T>("Yref", N, N);
-    reference_einsum("ij <- ik ; kj", &Y_ref, OUT1_ref, B);
-    auto OUT2_ref = create_zero_tensor<T>("OUT2ref", N, N);
-    reference_einsum("ij <- ik ; kj", &OUT2_ref, Y_ref, B);
-    auto ACC_ref = create_zero_tensor<T>("ACCref", N, N); // acc += A*B, twice
-    reference_einsum("ij <- ik ; kj", T{1}, &ACC_ref, T{1}, A, B);
-    reference_einsum("ij <- ik ; kj", T{1}, &ACC_ref, T{1}, A, B);
+    auto const X_ref    = reference_einsum("ij <- ik ; kj", A, B);
+    auto const OUT1_ref = reference_einsum("ij <- ik ; kj", X_ref, B);
+    auto const Y_ref    = reference_einsum("ij <- ik ; kj", OUT1_ref, B);
+    auto const OUT2_ref = reference_einsum("ij <- ik ; kj", Y_ref, B);
+    auto const ACC_ref  = reference_einsum("ij <- ik ; kj", T{1}, reference_einsum("ij <- ik ; kj", A, B), T{1}, A, B); // two iterations
 
     cg::Graph graph("mp_prefix_loop");
     auto     &X = graph.create_tensor<T, 2>("X", N, N);
@@ -1042,8 +994,8 @@ TEMPLATE_LIST_TEST_CASE("MemoryPlanning - a loop at graph level leaves the flat-
     CHECK(mp.num_planned() == 2);
 
     auto check_against_refs = [&]() {
-        REQUIRE(scaled_error(out2, OUT2_ref) < scaled_tol<T>());
-        REQUIRE(scaled_error(acc, ACC_ref) < scaled_tol<T>());
+        einsums::testing::require_tensors_close(out2, OUT2_ref);
+        einsums::testing::require_tensors_close(acc, ACC_ref);
     };
 
     graph.execute();
