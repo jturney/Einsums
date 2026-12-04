@@ -25,6 +25,7 @@
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/TensorBase/SymmetryDescriptor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -191,9 +192,8 @@ struct Expected {
 
 /// The batched program's energy by plain loops over the reference contraction.
 Expected<double> batched_reference(BatchedProblem &problem) {
-    RuntimeTensor<double> integral("Kref", std::vector<std::size_t>{nvir, nvir, nocc, nocc});
-    integral.zero();
-    testing::reference_einsum("a,b,i,j <- a,c,i,j ; c,b,i,j", &integral, problem.left, problem.right);
+    auto const integral =
+        testing::reference_einsum("a,b,i,j <- a,c,i,j ; c,b,i,j", problem.left, problem.right).to_tensor<RuntimeTensor<double>>("K");
     Expected<double> out;
     for (std::size_t a = 0; a < nvir; ++a) {
         for (std::size_t b = 0; b < nvir; ++b) {
@@ -335,15 +335,9 @@ TEST_CASE("AxisTiling slices an axis a contraction sums, when its destination co
     graph.apply(manager);
     graph.execute();
 
-    RuntimeTensor<double> half("Href", std::vector<std::size_t>{naux, ni});
-    half.zero();
-    testing::reference_einsum("Q,i <- Q,m ; m,i", &half, a, c);
-    auto expected = out0;
-    testing::reference_einsum("k <- Q,i ; Q,i,k", 0.5, &expected, 2.0, half, g);
-    for (std::size_t n = 0; n < nk; ++n) {
-        INFO("element " << n);
-        CHECK_THAT(out.data()[n], Catch::Matchers::WithinAbs(expected.data()[n], 1e-12));
-    }
+    auto const half     = testing::reference_einsum("Q,i <- Q,m ; m,i", a, c);
+    auto const expected = testing::reference_einsum("k <- Q,i ; Q,i,k", 0.5, out0, 2.0, half, g);
+    CHECK_THAT(out, einsums::testing::close_to(expected));
 }
 
 TEST_CASE("AxisTiling does not report a backed tensor a loop body writes as a held result", "[ComputeGraph][Pass][AxisTiling]") {
@@ -891,9 +885,8 @@ void capture_mp2(cg::Graph &graph, Mp2<T> &p) {
 /// The MP2 energy by plain loops over the reference contraction.
 template <typename T>
 Expected<T> mp2_reference(Mp2<T> &p) {
-    RuntimeTensor<T> integral("Kref", std::vector<std::size_t>{p.o, p.v, p.o, p.v});
-    integral.zero();
-    testing::reference_einsum("i,a,j,b <- Q,i,a ; Q,j,b", &integral, p.fitted, p.fitted);
+    auto const integral =
+        testing::reference_einsum("i,a,j,b <- Q,i,a ; Q,j,b", p.fitted, p.fitted).template to_tensor<RuntimeTensor<T>>("K");
     Expected<T> out;
     for (std::size_t i = 0; i < p.o; ++i) {
         for (std::size_t a = 0; a < p.v; ++a) {
@@ -1045,13 +1038,8 @@ TEMPLATE_TEST_CASE("AxisTiling blocks the particle ladder so the shared integral
     auto                  tau  = filled_as<T>("Tau", {o, o, v, v}, 13U);
     auto                  r2   = filled_as<T>("r2", {o, o, v, v}, 17U);
 
-    RuntimeTensor<T> expected = r2;
-    {
-        RuntimeTensor<T> half("Href", std::vector<std::size_t>{naux, v, v, o, o});
-        half.zero();
-        testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", &half, bvv, tau);
-        testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", T{1}, &expected, T{1}, half, bvv);
-    }
+    auto const half     = testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", bvv, tau);
+    auto const expected = testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", T{1}, r2, T{1}, half, bvv);
 
     cg::Graph graph("ladder");
     {
@@ -1084,14 +1072,7 @@ TEMPLATE_TEST_CASE("AxisTiling blocks the particle ladder so the shared integral
     INFO("last route " << route);
     CHECK(route.rfind("generic", 0) != 0);
 
-    double scale = 0.0;
-    for (std::size_t n = 0; n < expected.size(); ++n) {
-        scale = std::max(scale, static_cast<double>(std::abs(expected.data()[n])));
-    }
-    for (std::size_t n = 0; n < expected.size(); ++n) {
-        INFO("element " << n);
-        CHECK(std::abs(r2.data()[n] - expected.data()[n]) <= sum_tolerance<T>() * static_cast<double>(naux * v) * scale);
-    }
+    CHECK_THAT(r2, einsums::testing::close_to(expected));
 }
 
 TEST_CASE("AxisTiling keeps an operand it slices on every axis by cutting one of them into blocks", "[ComputeGraph][Pass][AxisTiling]") {
@@ -1168,36 +1149,15 @@ TEMPLATE_TEST_CASE("AxisTiling tiles the ladder chain of a residual whose other 
     r2.zero();
 
     // The reference, statement by statement.
-    RuntimeTensor<T> expected("r2ref", std::vector<std::size_t>{o, o, v, v});
-    expected.zero();
-    {
-        RuntimeTensor<T> tau("Tauref", std::vector<std::size_t>{o, o, v, v});
-        RuntimeTensor<T> fae("Fref", std::vector<std::size_t>{v, v});
-        RuntimeTensor<T> half("Href", std::vector<std::size_t>{naux, v, v, o, o});
-        RuntimeTensor<T> x("Xref", std::vector<std::size_t>{o, o, v, v});
-        tau.zero();
-        fae.zero();
-        half.zero();
-        x.zero();
-        testing::reference_einsum("i,j,a,b <- i,a ; j,b", &tau, t1, t1);
-        for (std::size_t n = 0; n < tau.size(); ++n) {
-            tau.data()[n] += t2.data()[n];
-        }
-        testing::reference_einsum("a,e <- m,n,a,f ; m,n,e,f", &fae, tau, g);
-        testing::reference_einsum("i,j,a,b <- i,j,a,e ; b,e", &expected, t2, fae);
-        testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", &half, bvv, tau);
-        testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", T{1}, &expected, T{1}, half, bvv);
-        testing::reference_einsum("i,j,a,b <- i,j,a,e ; e,b", &x, tau, fae);
-        for (std::size_t i = 0; i < o; ++i) {
-            for (std::size_t j = 0; j < o; ++j) {
-                for (std::size_t a = 0; a < v; ++a) {
-                    for (std::size_t b = 0; b < v; ++b) {
-                        expected(i, j, a, b) += x(i, j, a, b) + x(j, i, b, a);
-                    }
-                }
-            }
-        }
-    }
+    auto const tau =
+        testing::reference_permute("i,j,a,b <- i,j,a,b", T{1}, testing::reference_einsum("i,j,a,b <- i,a ; j,b", t1, t1), T{1}, t2);
+    auto const fae      = testing::reference_einsum("a,e <- m,n,a,f ; m,n,e,f", tau, g);
+    auto const half     = testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", bvv, tau);
+    auto const x        = testing::reference_einsum("i,j,a,b <- i,j,a,e ; e,b", tau, fae);
+    auto const terms    = testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", T{1},
+                                                    testing::reference_einsum("i,j,a,b <- i,j,a,e ; b,e", t2, fae), T{1}, half, bvv);
+    auto const with_x   = testing::reference_permute("i,j,a,b <- i,j,a,b", T{1}, terms, T{1}, x);
+    auto const expected = testing::reference_permute("i,j,a,b <- j,i,b,a", T{1}, with_x, T{1}, x);
 
     cg::Graph graph("residual");
     {
@@ -1249,14 +1209,7 @@ TEMPLATE_TEST_CASE("AxisTiling tiles the ladder chain of a residual whose other 
     graph.apply(manager);
     graph.execute();
 
-    double scale = 0.0;
-    for (std::size_t n = 0; n < expected.size(); ++n) {
-        scale = std::max(scale, static_cast<double>(std::abs(expected.data()[n])));
-    }
-    for (std::size_t n = 0; n < expected.size(); ++n) {
-        INFO("element " << n);
-        CHECK(std::abs(r2.data()[n] - expected.data()[n]) <= sum_tolerance<T>() * static_cast<double>(naux * v * v) * scale);
-    }
+    CHECK_THAT(r2, einsums::testing::close_to(expected));
 }
 
 TEST_CASE("AxisTiling gives every intermediate over the cap a region of its own", "[ComputeGraph][Pass][AxisTiling]") {
@@ -1340,9 +1293,7 @@ TEST_CASE("AxisTiling reads an input whole when its producer cannot join the loo
         for (std::size_t n = 0; n < squared.size(); ++n) {
             squared.data()[n] = problem.fitted.data()[n] * problem.fitted.data()[n];
         }
-        RuntimeTensor<double> integral("Kref", std::vector<std::size_t>{nocc, nvir, nocc, nvir});
-        integral.zero();
-        testing::reference_einsum("i,a,j,b <- Q,i,a ; Q,j,b", &integral, squared, squared);
+        auto const integral = testing::reference_einsum("i,a,j,b <- Q,i,a ; Q,j,b", squared, squared).to_tensor<RuntimeTensor<double>>("K");
         for (std::size_t n = 0; n < integral.size(); ++n) {
             reference += integral.data()[n] * problem.denominator.data()[n];
         }
@@ -1383,14 +1334,7 @@ TEST_CASE("AxisTiling builds its loop over the graph's operands, not the caller'
     RuntimeTensor<double>                e("E", std::vector<std::size_t>{ni, nm});
     e.zero();
 
-    RuntimeTensor<double> expected("E_ref", std::vector<std::size_t>{ni, nm});
-    expected.zero();
-    {
-        RuntimeTensor<double> product("T_ref", std::vector<std::size_t>{ni, nj, nk});
-        product.zero();
-        testing::reference_einsum("i,j,k <- i,k ; j,k", &product, *a, *b);
-        testing::reference_einsum("i,m <- i,j,k ; j,k,m", &expected, product, *d);
-    }
+    auto const expected = testing::reference_einsum("i,m <- i,j,k ; j,k,m", testing::reference_einsum("i,j,k <- i,k ; j,k", *a, *b), *d);
 
     cg::Graph graph("dropped operands");
     {
@@ -1412,10 +1356,7 @@ TEST_CASE("AxisTiling builds its loop over the graph's operands, not the caller'
     auto manager = cg::PassManager::create_default();
     graph.apply(manager);
     graph.execute();
-    for (std::size_t n = 0; n < expected.size(); ++n) {
-        INFO("element " << n);
-        CHECK_THAT(e.data()[n], Catch::Matchers::WithinAbs(expected.data()[n], 1e-12));
-    }
+    CHECK_THAT(e, einsums::testing::close_to(expected));
 }
 
 // ── Loop bodies ─────────────────────────────────────────────────────────────
@@ -1515,14 +1456,8 @@ TEST_CASE("AxisTiling keeps whole a body's intermediate that the parent reads af
     p.energy.data()[0] = 0.0;
     graph.execute();
 
-    RuntimeTensor<double> integral("Kref", std::vector<std::size_t>{p.o, p.v, p.o, p.v});
-    integral.zero();
-    testing::reference_einsum("i,a,j,b <- Q,i,a ; Q,j,b", &integral, p.fitted, p.fitted);
-    double want = 0.0;
-    for (std::size_t n = 0; n < integral.size(); ++n) {
-        want += integral.data()[n] * p.denominator.data()[n];
-    }
-    CHECK_THAT(after.data()[0], Catch::Matchers::WithinRel(want, 1e-12));
+    auto const integral = testing::reference_einsum("i,a,j,b <- Q,i,a ; Q,j,b", p.fitted, p.fitted);
+    CHECK_THAT(after.data()[0], einsums::testing::close_to(testing::reference_einsum(" <- i,a,j,b ; i,a,j,b", integral, p.denominator)));
     auto const expected = mp2_reference(p);
     CHECK(std::abs(p.energy.data()[0] - expected.value) <= sum_tolerance<double>() * expected.magnitude);
 }
@@ -1661,15 +1596,9 @@ TEST_CASE("AxisTiling cuts a seed that outweighs the rest into its smallest slic
     graph.apply(manager);
     graph.execute();
 
-    RuntimeTensor<double> whole("H_ref", std::vector<std::size_t>{Q, A_, B_});
-    RuntimeTensor<double> want("r_ref", std::vector<std::size_t>{A_, B_});
-    testing::reference_einsum("Q,a,b <- Q,a ; Q,b", &whole, a, b);
-    testing::reference_einsum("a,b <- Q,a,b ; Q", &want, whole, w);
-    for (std::size_t i = 0; i < A_; ++i) {
-        for (std::size_t j = 0; j < B_; ++j) {
-            CHECK_THAT(r(i, j), Catch::Matchers::WithinRel(want(i, j), 1e-12));
-        }
-    }
+    auto const whole = testing::reference_einsum("Q,a,b <- Q,a ; Q,b", a, b);
+    auto const want  = testing::reference_einsum("a,b <- Q,a,b ; Q", whole, w);
+    CHECK_THAT(r, einsums::testing::close_to(want));
 }
 
 TEST_CASE("AxisTiling has no budget to derive a cap from when the memory ceiling is off", "[ComputeGraph][Pass][AxisTiling]") {
@@ -2042,14 +1971,10 @@ struct LadderProblem {
         }
     }
 
-    /// r2 = c_pf r2 + the ladder, by plain loops.
-    RuntimeTensor<T> expected(T c_pf) const {
-        RuntimeTensor<T> out = r2;
-        RuntimeTensor<T> half("Href", std::vector<std::size_t>{naux, v, v, o, o});
-        half.zero();
-        testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", &half, bvv, tau);
-        testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", c_pf, &out, T{1}, half, bvv);
-        return out;
+    /// r2 = c_pf r2 + the ladder, by the brute-force oracle.
+    [[nodiscard]] auto expected(T c_pf) const {
+        auto const half = testing::reference_einsum("Q,a,f,i,j <- Q,a,e ; i,j,e,f", bvv, tau);
+        return testing::reference_einsum("i,j,a,b <- Q,a,f,i,j ; Q,b,f", c_pf, r2, T{1}, half, bvv);
     }
 
     void capture(cg::Graph &graph, T c_pf) {
@@ -2080,16 +2005,9 @@ std::shared_ptr<cg::passes::AxisTiling> decide_pinned(cg::Graph &graph, std::int
     return tiling;
 }
 
-template <typename T>
-void require_close(RuntimeTensor<T> const &got, RuntimeTensor<T> const &want, double terms) {
-    double scale = 0.0;
-    for (std::size_t n = 0; n < want.size(); ++n) {
-        scale = std::max(scale, static_cast<double>(std::abs(want.data()[n])));
-    }
-    for (std::size_t n = 0; n < want.size(); ++n) {
-        INFO("element " << n);
-        REQUIRE(std::abs(got.data()[n] - want.data()[n]) <= sum_tolerance<T>() * terms * scale);
-    }
+template <typename T, typename W>
+void require_close(RuntimeTensor<T> const &got, testing::ReferenceResult<W> const &want) {
+    einsums::testing::require_tensors_close(got, want);
 }
 
 } // namespace
@@ -2123,7 +2041,7 @@ TEMPLATE_TEST_CASE("AxisTiling runs the ladder over a triangle of tiles when tau
     CHECK(tiling->loops() == loops);
 
     materialize_and_execute(graph);
-    require_close(problem.r2, want, static_cast<double>(problem.naux * problem.v));
+    require_close(problem.r2, want);
 }
 
 TEST_CASE("AxisTiling mirrors an antisymmetric ladder with the opposite sign", "[ComputeGraph][Pass][AxisTiling][Triangle]") {
@@ -2139,7 +2057,7 @@ TEST_CASE("AxisTiling mirrors an antisymmetric ladder with the opposite sign", "
     CHECK(tiling->triangle_sign() == -1);
 
     materialize_and_execute(graph);
-    require_close(problem.r2, want, static_cast<double>(problem.naux * problem.v));
+    require_close(problem.r2, want);
 }
 
 TEST_CASE("AxisTiling runs every tile when nothing declares tau's symmetry", "[ComputeGraph][Pass][AxisTiling][Triangle]") {
@@ -2155,7 +2073,7 @@ TEST_CASE("AxisTiling runs every tile when nothing declares tau's symmetry", "[C
     CHECK(declined_because(*tiling, "not provably unchanged"));
 
     materialize_and_execute(graph);
-    require_close(problem.r2, want, static_cast<double>(problem.naux * problem.v));
+    require_close(problem.r2, want);
 }
 
 TEST_CASE("AxisTiling's triangle refuses to run once tau no longer has its declared symmetry",
@@ -2191,7 +2109,7 @@ TEST_CASE("AxisTiling runs every tile when no triangle block fits beside the mir
     CHECK(declined_because(*tiling, "no block of two or more fits"));
 
     materialize_and_execute(graph);
-    require_close(problem.r2, want, static_cast<double>(problem.naux * problem.v));
+    require_close(problem.r2, want);
 }
 
 TEST_CASE("AxisTiling runs a ladder that fits as a triangle when the triangle pays", "[ComputeGraph][Pass][AxisTiling][Triangle]") {
@@ -2218,7 +2136,7 @@ TEST_CASE("AxisTiling runs a ladder that fits as a triangle when the triangle pa
     CHECK(tiling->triangle_sign() == +1);
 
     materialize_and_execute(graph);
-    require_close(problem.r2, want, static_cast<double>(problem.naux * problem.v));
+    require_close(problem.r2, want);
 }
 
 TEST_CASE("AxisTiling leaves a ladder that fits alone when its triangle does not pay", "[ComputeGraph][Pass][AxisTiling][Triangle]") {
@@ -2235,7 +2153,7 @@ TEST_CASE("AxisTiling leaves a ladder that fits alone when its triangle does not
     CHECK(declined_because(*tiling, "no cheaper than running it whole"));
 
     materialize_and_execute(graph);
-    require_close(problem.r2, want, static_cast<double>(problem.naux * problem.v));
+    require_close(problem.r2, want);
 }
 
 TEST_CASE("AxisTiling picks its triangle block from what the tile's layout costs", "[ComputeGraph][Pass][AxisTiling][Triangle]") {
@@ -2261,12 +2179,8 @@ TEST_CASE("AxisTiling picks its triangle block from what the tile's layout costs
     tau.set_symmetry(SymmetryDescriptor{{SymmetryOp::group_swap({0, 2}, {1, 3})}});
     RuntimeTensor<double> const r2_start = filled_as<double>("r2", {o, o, v, v}, 17U);
 
-    RuntimeTensor<double> want = r2_start;
-    {
-        RuntimeTensor<double> w_ref("Wref", std::vector<std::size_t>{v, v, v, v});
-        testing::reference_einsum("a,b,e,f <- Q,a,e ; Q,b,f", &w_ref, bvv, bvv);
-        testing::reference_einsum("i,j,a,b <- i,j,e,f ; a,b,e,f", 1.0, &want, 1.0, tau, w_ref);
-    }
+    auto const want = testing::reference_einsum("i,j,a,b <- i,j,e,f ; a,b,e,f", 1.0, r2_start, 1.0, tau,
+                                                testing::reference_einsum("a,b,e,f <- Q,a,e ; Q,b,f", bvv, bvv));
 
     // Arithmetic at one rate whatever the shape, nothing for a kernel call or a packed panel, and
     // memory too fast to matter: only the scatter separates the blocks.
@@ -2293,7 +2207,7 @@ TEST_CASE("AxisTiling picks its triangle block from what the tile's layout costs
         REQUIRE(tiling->num_tiled() == 1);
         REQUIRE(tiling->emission() == "triangle");
         materialize_and_execute(graph);
-        require_close(r2, want, static_cast<double>(naux * v));
+        require_close(r2, want);
         return tiling->block_extents().front();
     };
 
@@ -2314,15 +2228,10 @@ TEST_CASE("AxisTiling picks its range blocks by the time the cost model predicts
     // hand-built profiles with memory too fast to matter, the choice must follow the time instead:
     // large blocks when every call is dear, and small ones when large tiles run slowly.
     constexpr std::size_t n = 24, nk = 8, nl = 8;
-    auto const            a = filled("A", {n, nk}, 3U);
-    auto const            b = filled("B", {nk, n}, 5U);
-    auto const            c = filled("C", {n, nl}, 7U);
-    RuntimeTensor<double> want("want", std::vector<std::size_t>{n, nl});
-    {
-        RuntimeTensor<double> h("Href", std::vector<std::size_t>{n, n});
-        testing::reference_einsum("i,j <- i,k ; k,j", &h, a, b);
-        testing::reference_einsum("i,l <- i,j ; j,l", &want, h, c);
-    }
+    auto const            a    = filled("A", {n, nk}, 3U);
+    auto const            b    = filled("B", {nk, n}, 5U);
+    auto const            c    = filled("C", {n, nl}, 7U);
+    auto const            want = testing::reference_einsum("i,l <- i,j ; j,l", testing::reference_einsum("i,j <- i,k ; k,j", a, b), c);
 
     auto const profile = [](std::vector<cg::GemmEfficiencyPoint> rates, double call_us) {
         cg::CostModel model;
@@ -2346,7 +2255,7 @@ TEST_CASE("AxisTiling picks its range blocks by the time the cost model predicts
         cg::apply_single_pass(*tiling, graph);
         REQUIRE(tiling->num_tiled() == 1);
         materialize_and_execute(graph);
-        require_close(out, want, static_cast<double>(n * nk));
+        require_close(out, want);
         std::int64_t area = 1;
         for (std::int64_t const block : tiling->block_extents()) {
             area *= block;
@@ -2379,17 +2288,10 @@ TEST_CASE("AxisTiling streams the seed alone when taking in what its labels reac
     auto const            bvv = filled_as<double>("Bvv", {naux, v, v}, 21U);
     auto const            t0  = filled_as<double>("t0", {o, o, v, v}, 23U);
 
-    // Reference, by plain loops.
-    RuntimeTensor<double> want = t0;
-    {
-        RuntimeTensor<double> w_ref("Wref", std::vector<std::size_t>{v, v, v, v});
-        RuntimeTensor<double> r_ref("Rref", std::vector<std::size_t>{o, o, v, v});
-        w_ref.zero();
-        r_ref.zero();
-        testing::reference_einsum("a,e,b,f <- Q,a,e ; Q,b,f", &w_ref, bvv, bvv);
-        testing::reference_einsum("i,j,a,b <- i,j,e,f ; a,e,b,f", &r_ref, t0, w_ref);
-        testing::reference_permute("j,i,b,a <- i,j,a,b", 1.0, &want, 1.0, r_ref);
-    }
+    // Reference, by the brute-force oracle.
+    auto const w_ref = testing::reference_einsum("a,e,b,f <- Q,a,e ; Q,b,f", bvv, bvv);
+    auto const r_ref = testing::reference_einsum("i,j,a,b <- i,j,e,f ; a,e,b,f", t0, w_ref);
+    auto const want  = testing::reference_permute("j,i,b,a <- i,j,a,b", 1.0, t0, 1.0, r_ref);
 
     RuntimeTensor<double> out("out", std::vector<std::size_t>{o, o, v, v});
     cg::Graph             graph("update_cycle");
@@ -2418,7 +2320,7 @@ TEST_CASE("AxisTiling streams the seed alone when taking in what its labels reac
     CHECK(declined_because(*tiling, "holds the others whole"));
 
     materialize_and_execute(graph);
-    require_close(out, want, static_cast<double>(naux * v * v));
+    require_close(out, want);
 }
 
 TEST_CASE("AxisTiling leaves a ladder that fits alone when nothing proves the exchange", "[ComputeGraph][Pass][AxisTiling][Triangle]") {
@@ -2432,7 +2334,7 @@ TEST_CASE("AxisTiling leaves a ladder that fits alone when nothing proves the ex
     CHECK(declined_because(*tiling, "already fits the cap"));
 
     materialize_and_execute(graph);
-    require_close(problem.r2, want, static_cast<double>(problem.naux * problem.v));
+    require_close(problem.r2, want);
 }
 
 TEST_CASE("AxisTiling builds a body from letters no spec may hold", "[ComputeGraph][Pass][AxisTiling]") {
@@ -2469,11 +2371,7 @@ TEST_CASE("AxisTiling builds a body from letters no spec may hold", "[ComputeGra
     REQUIRE(tiling->num_tiled() == 1);
     materialize_and_execute(graph);
 
-    RuntimeTensor<double> h_want("Href", std::vector<std::size_t>{n, n});
-    h_want.zero();
-    testing::reference_einsum("i,j <- i,k ; k,j", &h_want, a, b);
-    RuntimeTensor<double> want("want", std::vector<std::size_t>{n});
-    want.zero();
-    testing::reference_einsum("i <- i,j ; j", &want, h_want, w);
-    require_close(e, want, static_cast<double>(n * k));
+    auto const h_want = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
+    auto const want   = testing::reference_einsum("i <- i,j ; j", h_want, w);
+    require_close(e, want);
 }
