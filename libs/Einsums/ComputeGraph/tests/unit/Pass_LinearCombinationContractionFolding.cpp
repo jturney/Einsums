@@ -21,6 +21,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <fmt/format.h>
 
@@ -166,12 +167,9 @@ TEST_CASE("LCCF - statically-typed captures fold and stay correct", "[ComputeGra
     auto out = create_zero_tensor<double>("out", 3, 3);
     auto D   = create_zero_tensor<double>("D", 3, 3);
 
-    Tensor<double, 2> out_ref("out_ref", 3, 3), D_ref("D_ref", 3, 3);
-    out_ref.zero();
-    D_ref.zero();
-    reference_einsum("i,j <- k ; k,i,j", 0.0, &out_ref, 2.0, A, B);
-    reference_einsum("i,j <- k ; k,j,i", 1.0, &out_ref, -1.0, A, B);
-    reference_einsum("i,k <- i,j ; j,k", 0.0, &D_ref, 1.0, out_ref, E);
+    auto const first   = reference_einsum("i,j <- k ; k,i,j", 2.0, A, B);
+    auto const out_ref = reference_einsum("i,j <- k ; k,j,i", 1.0, first, -1.0, A, B);
+    auto const D_ref   = reference_einsum("i,k <- i,j ; j,k", out_ref, E);
 
     cg::Graph graph("lccf_typed");
     capture_program(graph, out, D, A, B, E);
@@ -183,12 +181,8 @@ TEST_CASE("LCCF - statically-typed captures fold and stay correct", "[ComputeGra
 
     for (int run = 0; run < 2; ++run) {
         graph.execute();
-        for (size_t ii = 0; ii < 3; ii++) {
-            for (size_t jj = 0; jj < 3; jj++) {
-                REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-11);
-                REQUIRE(std::abs(D(ii, jj) - D_ref(ii, jj)) < 1e-11);
-            }
-        }
+        einsums::testing::require_tensors_close(out, out_ref);
+        einsums::testing::require_tensors_close(D, D_ref);
     }
 }
 
@@ -202,10 +196,8 @@ TEST_CASE("LCCF - a folded operand read through a strided view", "[ComputeGraph]
     auto              Bview = Bbig(Range{1, 5}, Range{0, 3}, Range{2, 5});
     Tensor<double, 3> B_copy(Bview);
 
-    Tensor<double, 2> out_ref("out_ref", 3, 3);
-    out_ref.zero();
-    reference_einsum("i,j <- k ; k,i,j", 0.0, &out_ref, 2.0, A, B_copy);
-    reference_einsum("i,j <- k ; k,j,i", 1.0, &out_ref, -1.0, A, B_copy);
+    auto const first   = reference_einsum("i,j <- k ; k,i,j", 2.0, A, B_copy);
+    auto const out_ref = reference_einsum("i,j <- k ; k,j,i", 1.0, first, -1.0, A, B_copy);
 
     cg::Graph graph("lccf_view");
     {
@@ -219,11 +211,7 @@ TEST_CASE("LCCF - a folded operand read through a strided view", "[ComputeGraph]
     CHECK(pass.num_groups() == 1);
 
     graph.execute();
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-11);
-        }
-    }
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 // LCCF emits the L construction as its OWN node, separate from the contraction.

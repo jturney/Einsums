@@ -14,6 +14,7 @@
 #include <Einsums/Tensor/TiledRuntimeTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <fmt/format.h>
 
@@ -1733,6 +1734,12 @@ Tensor<double, 2> to_dense(TiledRuntimeTensor<double> const &T, size_t R, size_t
     return out;
 }
 
+void require_close(TiledRuntimeTensor<double> const &got, testing::ReferenceResult<double> const &want, size_t R, size_t C) {
+    auto                                      flat = gather(got, R, C);
+    einsums::detail::TensorImpl<double> const view(flat.data(), std::vector<size_t>{R, C}, std::vector<size_t>{C, 1});
+    testing::require_tensors_close(view, want);
+}
+
 void require_close(TiledRuntimeTensor<double> const &got, Tensor<double, 2> const &want, size_t R, size_t C) {
     auto const flat = gather(got, R, C);
     for (size_t r = 0; r < R; ++r) {
@@ -1758,11 +1765,10 @@ TEST_CASE("TiledExpansion - a loop body reading what a declined parent producer 
     fill_det(B, 2.0);
     fill_det(E, 3.0);
 
-    auto T_ref = create_zero_tensor<double>("T_ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &T_ref, to_dense(A, 4, 4), to_dense(B, 4, 4));
-    auto E_ref = to_dense(E, 4, 4);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", to_dense(A, 4, 4), to_dense(B, 4, 4));
+    auto       E_ref = testing::reference_of(to_dense(E, 4, 4));
     for (int it = 0; it < 2; ++it) {
-        reference_permute("ji <- ij", 0.5, &E_ref, 2.0, T_ref);
+        E_ref = reference_permute("ji <- ij", 0.5, E_ref, 2.0, T_ref);
     }
 
     cg::Graph graph("declined_parent_producer");
@@ -1806,10 +1812,13 @@ TEST_CASE("TiledExpansion - a loop body never screens a tensor its parent writes
         zero_tile(X, co);
     }
 
-    auto X_ref = create_zero_tensor<double>("X_ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &X_ref, to_dense(A, 4, 4), to_dense(B, 4, 4));
-    auto D_ref = to_dense(D, 4, 4);
-    reference_einsum("il <- ij ; jl", 1.0, &D_ref, 2.0, X_ref, to_dense(E, 4, 4));
+    // D += X E on each of two iterations.
+    auto const X_ref = reference_einsum("ij <- ik ; kj", to_dense(A, 4, 4), to_dense(B, 4, 4));
+    auto const E_d   = to_dense(E, 4, 4);
+    auto       D_ref = testing::reference_of(to_dense(D, 4, 4));
+    for (int it = 0; it < 2; ++it) {
+        D_ref = reference_einsum("il <- ij ; jl", 1.0, D_ref, 1.0, X_ref, E_d);
+    }
 
     cg::Graph graph("screen_across_graphs");
     {
@@ -1851,13 +1860,10 @@ TEST_CASE("TiledExpansion - a loop body's scratch materialized in the parent sta
     fill_det(Y, 3.0);
 
     // Y += A B on each of two iterations.
-    auto AB = create_zero_tensor<double>("AB", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AB, to_dense(A, 4, 4), to_dense(B, 4, 4));
-    auto Y_ref = to_dense(Y, 4, 4);
-    for (size_t r = 0; r < 4; ++r) {
-        for (size_t c = 0; c < 4; ++c) {
-            Y_ref(r, c) += 2.0 * AB(r, c);
-        }
+    auto const AB    = reference_einsum("ij <- ik ; kj", to_dense(A, 4, 4), to_dense(B, 4, 4));
+    auto       Y_ref = testing::reference_of(to_dense(Y, 4, 4));
+    for (int it = 0; it < 2; ++it) {
+        Y_ref = reference_permute("ij <- ij", 1.0, Y_ref, 1.0, AB);
     }
 
     cg::Graph graph("scratch_materialized_in_parent");

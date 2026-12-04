@@ -12,6 +12,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -148,8 +149,7 @@ TEMPLATE_LIST_TEST_CASE("Operation - transpose in graph", "[ComputeGraph][Operat
     auto A  = create_random_tensor<T>("A", 4, 6);
     auto B  = create_zero_tensor<T>("B", 6, 4);
 
-    auto B_ref = create_zero_tensor<T>("B_ref", 6, 4);
-    reference_permute("ij <- ji", T(0.0), &B_ref, T(1.0), A);
+    auto const B_ref = reference_permute("ij <- ji", A);
 
     cg::Graph graph("transpose");
     {
@@ -158,11 +158,7 @@ TEMPLATE_LIST_TEST_CASE("Operation - transpose in graph", "[ComputeGraph][Operat
     }
     graph.execute();
 
-    for (size_t ii = 0; ii < 6; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(close_to<T>(B(ii, jj), B_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(B, B_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("Operation - gesv in graph", "[ComputeGraph][Operations]", testing::AllScalarTypes) {
@@ -303,20 +299,9 @@ TEMPLATE_LIST_TEST_CASE("Operation - chain of mixed ops in graph", "[ComputeGrap
     auto C  = create_zero_tensor<T>("C", 4, 4);
     auto D  = create_zero_tensor<T>("D", 4, 4);
 
-    auto C_ref = create_zero_tensor<T>("C_ref", 4, 4);
-    auto D_ref = create_zero_tensor<T>("D_ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            C_ref(ii, jj) *= T(0.5);
-        }
-    }
-    reference_permute("ij <- ij", T(0.0), &D_ref, T(1.0), C_ref);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            D_ref(ii, jj) += A(ii, jj);
-        }
-    }
+    // D = 0.5 A B, then D += A.
+    auto const C_ref = reference_einsum("ij <- ik ; kj", T(0.5), A, B);
+    auto const D_ref = reference_permute("ij <- ij", T(1.0), C_ref, T(1.0), A);
 
     cg::Graph graph("mixed_chain");
     {
@@ -330,11 +315,7 @@ TEMPLATE_LIST_TEST_CASE("Operation - chain of mixed ops in graph", "[ComputeGrap
     REQUIRE(graph.num_nodes() == 4);
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(close_to<T>(D(ii, jj), D_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(D, D_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("Operation - ger then gemm in graph", "[ComputeGraph][Operations]", testing::AllScalarTypes) {
@@ -346,14 +327,7 @@ TEMPLATE_LIST_TEST_CASE("Operation - ger then gemm in graph", "[ComputeGraph][Op
     auto C  = create_zero_tensor<T>("C", 4, 4);
 
     // Reference: A = x*y^T, then C = A*B
-    auto A_ref = create_zero_tensor<T>("A_ref", 4, 4);
-    auto C_ref = create_zero_tensor<T>("C_ref", 4, 4);
-    for (size_t ii = 0; ii < A_ref.dim(0); ii++) {
-        for (size_t jj = 0; jj < A_ref.dim(1); jj++) {
-            A_ref(ii, jj) = x(ii) * y(jj);
-        }
-    }
-    reference_einsum("ij <- ik ; kj", &C_ref, A_ref, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", reference_einsum("ij <- i ; j", x, y), B);
 
     cg::Graph graph("ger_gemm");
     {
@@ -364,11 +338,7 @@ TEMPLATE_LIST_TEST_CASE("Operation - ger then gemm in graph", "[ComputeGraph][Op
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(close_to<T>(C(ii, jj), C_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 // ── custom with typed inputs and outputs ───────────────────────────────
@@ -516,13 +486,8 @@ TEST_CASE("Operation - an eager op refuses a graph's intermediate outside its re
     graph.optimize();
     graph.execute();
 
-    RuntimeTensor<double> want("want", std::vector<std::size_t>{n, n});
-    reference_einsum("i,j <- i,k ; k,j", 0.0, &want, 1.0, a, a);
-    double want_dot = 0.0;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-        want_dot += want.data()[i] * a.data()[i];
-    }
-    CHECK(inside == Catch::Approx(want_dot));
+    auto const want = reference_einsum("i,j <- i,k ; k,j", a, a);
+    CHECK_THAT(inside, einsums::testing::close_to(reference_einsum(" <- i,j ; i,j", want, a)));
 
     auto const names_the_graph = Catch::Matchers::ContainsSubstring("intermediate of graph 'lease'");
     CHECK_THROWS_WITH(cg::einsum("i,j <- i,k ; k,j", &dst, scratch, a), names_the_graph);
