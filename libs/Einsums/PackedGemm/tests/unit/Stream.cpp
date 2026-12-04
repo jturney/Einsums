@@ -16,6 +16,7 @@
 #include <Einsums/TensorAlgebra.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,7 @@ using namespace einsums;
 using namespace einsums::index;
 using namespace einsums::tensor_algebra;
 using einsums::testing::reference_einsum;
+using einsums::testing::require_tensors_close;
 namespace pg = einsums::packed_gemm;
 
 namespace {
@@ -310,21 +312,15 @@ TEMPLATE_TEST_CASE("Stream route - the exchange contraction streams and matches 
     auto         TEI = create_random_tensor<TestType>("TEI", n, n, n, n);
     auto         D   = create_random_tensor<TestType>("D", n, n);
 
-    Tensor<TestType, 2> K("K", n, n), K_ref("K_ref", n, n);
+    Tensor<TestType, 2> K("K", n, n);
     K.zero();
-    K_ref.zero();
-    reference_einsum("ij <- ikjl ; kl", TestType{0}, &K_ref, TestType{-1}, TEI, D);
+    auto const K_ref = reference_einsum("ij <- ikjl ; kl", TestType{-1}, TEI, D);
 
     pg::last_contraction_route() = "none";
     einsum(0.0, Indices{i, j}, &K, -1.0, Indices{i, k, j, l}, TEI, Indices{k, l}, D);
     REQUIRE(std::string(pg::last_contraction_route()) == "stream");
 
-    using R = RemoveComplexT<TestType>;
-    for (size_t a = 0; a < n; a++) {
-        for (size_t b = 0; b < n; b++) {
-            REQUIRE(std::abs(K(a, b) - K_ref(a, b)) <= R(1000) * std::numeric_limits<R>::epsilon() * static_cast<R>(n * n));
-        }
-    }
+    require_tensors_close(K, K_ref);
 }
 
 TEST_CASE("Stream route - shapes it must leave alone", "[PackedGemm][Stream]") {
@@ -332,33 +328,23 @@ TEST_CASE("Stream route - shapes it must leave alone", "[PackedGemm][Stream]") {
         size_t const      n   = 16;
         auto              TEI = create_random_tensor<double>("TEI", n, n, n, n);
         auto              D   = create_random_tensor<double>("D", n, n);
-        Tensor<double, 2> J("J", n, n), J_ref("J_ref", n, n);
-        J_ref.zero();
-        reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
+        Tensor<double, 2> J("J", n, n);
+        auto const        J_ref      = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
         pg::last_contraction_route() = "none";
         einsum(0.0, Indices{i, j}, &J, 2.0, Indices{i, j, k, l}, TEI, Indices{k, l}, D);
         REQUIRE(std::string(pg::last_contraction_route()) != "stream");
-        for (size_t a = 0; a < n; a++) {
-            for (size_t b = 0; b < n; b++) {
-                REQUIRE_THAT(J(a, b), Catch::Matchers::WithinAbs(J_ref(a, b), 1e-10));
-            }
-        }
+        require_tensors_close(J, J_ref);
     }
     SECTION("below the stream minimum") {
         size_t const      n   = 6; // 1296 elements
         auto              TEI = create_random_tensor<double>("TEI", n, n, n, n);
         auto              D   = create_random_tensor<double>("D", n, n);
-        Tensor<double, 2> K("K", n, n), K_ref("K_ref", n, n);
-        K_ref.zero();
-        reference_einsum("ij <- ikjl ; kl", 0.0, &K_ref, -1.0, TEI, D);
+        Tensor<double, 2> K("K", n, n);
+        auto const        K_ref      = reference_einsum("ij <- ikjl ; kl", -1.0, TEI, D);
         pg::last_contraction_route() = "none";
         einsum(0.0, Indices{i, j}, &K, -1.0, Indices{i, k, j, l}, TEI, Indices{k, l}, D);
         REQUIRE(std::string(pg::last_contraction_route()) != "stream");
-        for (size_t a = 0; a < n; a++) {
-            for (size_t b = 0; b < n; b++) {
-                REQUIRE_THAT(K(a, b), Catch::Matchers::WithinAbs(K_ref(a, b), 1e-12));
-            }
-        }
+        require_tensors_close(K, K_ref);
     }
 }
 
@@ -437,9 +423,8 @@ TEST_CASE("Stream route - a large GEMV streams only where the vendor's cannot be
     size_t const      n   = 24; // 331776 elements in the supplying operand, past the stream-GEMV minimum
     auto              TEI = create_random_tensor<double>("TEI", n, n, n, n);
     auto              D   = create_random_tensor<double>("D", n, n);
-    Tensor<double, 2> J("J", n, n), J_ref("J_ref", n, n);
-    J_ref.zero();
-    reference_einsum("ij <- ijkl ; kl", 0.0, &J_ref, 2.0, TEI, D);
+    Tensor<double, 2> J("J", n, n);
+    auto const        J_ref = reference_einsum("ij <- ijkl ; kl", 2.0, TEI, D);
 
     pg::last_contraction_route() = "none";
     einsum(0.0, Indices{i, j}, &J, 2.0, Indices{i, j, k, l}, TEI, Indices{k, l}, D);
@@ -450,9 +435,5 @@ TEST_CASE("Stream route - a large GEMV streams only where the vendor's cannot be
     bool const ungoverned = false;
 #endif
     CHECK((std::string(pg::last_contraction_route()) == "stream") == ungoverned);
-    for (size_t a = 0; a < n; a++) {
-        for (size_t b = 0; b < n; b++) {
-            REQUIRE_THAT(J(a, b), Catch::Matchers::WithinAbs(J_ref(a, b), 1e-9));
-        }
-    }
+    require_tensors_close(J, J_ref);
 }

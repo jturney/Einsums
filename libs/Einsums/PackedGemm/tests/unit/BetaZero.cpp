@@ -17,6 +17,7 @@
 #include <Einsums/TensorAlgebra/Detail/PackedGemmIndices.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -47,18 +48,6 @@ void fill_nan(Tensor<T, Rank> &C) {
     std::fill(C.data(), C.data() + C.size(), nan_value<T>());
 }
 
-/// Every element finite and within @p tol_per_k * k of the reference.
-template <typename T, size_t Rank>
-void check_close(Tensor<T, Rank> const &C, Tensor<T, Rank> const &C_ref, int64_t k) {
-    double const tol = 64.0 * static_cast<double>(k) * std::numeric_limits<RemoveComplexT<T>>::epsilon();
-    for (size_t idx = 0; idx < C.size(); ++idx) {
-        T const got  = C.data()[idx];
-        T const want = C_ref.data()[idx];
-        REQUIRE(std::isfinite(std::abs(got)));
-        REQUIRE(std::abs(got - want) <= tol * (1.0 + std::abs(want)));
-    }
-}
-
 } // namespace
 
 // Single M and single N with a B that no BLAS call can address (no unit stride), so the packed tile
@@ -74,9 +63,7 @@ TEMPLATE_TEST_CASE("beta zero: direct C overwrites on the first K block and adds
     auto const B  = B3(1, All, All); // strides (2, 2 nk): no unit stride, not BLAS-addressable
     auto       C  = create_random_tensor<T>("C", nm, nn);
     fill_nan(C);
-    Tensor<T, 2> C_ref = C;
-
-    testing::reference_einsum("ij <- ik ; kj", T{0}, &C_ref, T{1}, A, B);
+    auto const C_ref = testing::reference_einsum("ij <- ik ; kj", A, B);
 
     packed_gemm::last_contraction_route() = "";
     packed_gemm::last_packed_blocking()   = {};
@@ -86,7 +73,7 @@ TEMPLATE_TEST_CASE("beta zero: direct C overwrites on the first K block and adds
     REQUIRE(std::string(packed_gemm::last_contraction_route()) == "packed");
     INFO("engine " << packed_gemm::last_packed_engine() << ", KC " << packed_gemm::last_packed_blocking().kc);
     REQUIRE(packed_gemm::last_packed_blocking().kc < nk); // more than one K block
-    check_close(C, C_ref, nk);
+    testing::require_tensors_close(C, C_ref);             // a NaN left from C is outside any bound
 }
 
 // The CCSD ring: C's M and N groups interleave, so the result is scattered through a scratch buffer
@@ -99,9 +86,7 @@ TEMPLATE_TEST_CASE("beta zero: scattered C drops what C held", "[PackedGemm][Bet
     auto       C   = create_random_tensor<T>("C", 24, 22, 13, 11);
     T const    two = T{2};
     fill_nan(C);
-    Tensor<T, 4> C_ref = C;
-
-    testing::reference_einsum("abij <- aeim ; ebmj", T{0}, &C_ref, two, A, B);
+    auto const C_ref = testing::reference_einsum("abij <- aeim ; ebmj", two, A, B);
 
     packed_gemm::last_contraction_route() = "";
     bool const handled = tensor_algebra::detail::try_packed_gemm_indices<false, false>(T{0}, Indices{a, b, i, j}, &C, two,
@@ -109,5 +94,5 @@ TEMPLATE_TEST_CASE("beta zero: scattered C drops what C held", "[PackedGemm][Bet
     REQUIRE(handled);
     REQUIRE(std::string(packed_gemm::last_contraction_route()) == "packed");
     INFO("engine " << packed_gemm::last_packed_engine());
-    check_close(C, C_ref, 12 * 9);
+    testing::require_tensors_close(C, C_ref);
 }

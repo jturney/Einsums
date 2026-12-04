@@ -30,6 +30,7 @@
 #include <Einsums/TensorIO/Backing.hpp>
 #include <Einsums/TensorIO/TensorFile.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <array>
@@ -339,11 +340,16 @@ TEST_CASE("Random programs over backed tensors replay correctly and hold no stre
     auto const log = std::make_shared<cg::EventLog>();
     graph.set_observer(log);
 
-    // The oracle, statement by statement.
+    // The oracle, statement by statement. Each statement replaces its output with the reference that
+    // read it, so the rounding bound of every chain through an intermediate is carried along.
+    std::map<std::string, testing::ReferenceResult<double>> oracle;
+    for (auto const &[name, value] : values) {
+        oracle.emplace(name, testing::reference_of(value));
+    }
     for (auto const &s : prog.statements) {
-        auto &out = values.at(prog.operands[s.out].name);
-        testing::reference_einsum(spec_of(s), s.c_pf, &out, s.ab_pf, values.at(prog.operands[s.x].name),
-                                  values.at(prog.operands[s.y].name));
+        auto &out = oracle.at(prog.operands[s.out].name);
+        out       = testing::reference_einsum(spec_of(s), s.c_pf, out, s.ab_pf, oracle.at(prog.operands[s.x].name),
+                                              oracle.at(prog.operands[s.y].name));
     }
 
     for (int replay = 0; replay < 2; ++replay) {
@@ -354,16 +360,8 @@ TEST_CASE("Random programs over backed tensors replay correctly and hold no stre
             if (op.role != Role::Output) {
                 continue;
             }
-            auto const &got  = caller.at(op.name);
-            auto const &want = values.at(op.name);
-            double      peak = 1.0;
-            for (std::size_t n = 0; n < want.size(); ++n) {
-                peak = std::max(peak, std::abs(want.data()[n]));
-            }
-            for (std::size_t n = 0; n < want.size(); ++n) {
-                INFO(op.name << " element " << n);
-                REQUIRE(std::abs(got.data()[n] - want.data()[n]) <= 1e-12 * peak);
-            }
+            INFO(op.name);
+            testing::require_tensors_close(caller.at(op.name), oracle.at(op.name));
         }
     }
 

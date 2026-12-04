@@ -33,6 +33,7 @@
 #endif
 
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -161,16 +162,6 @@ class Complex1mFlag {
 // Thread counts that divide the work evenly, that do not, and one past the machine.
 constexpr int kThreadCounts[] = {1, 2, 3, 4, 7, 24};
 
-template <typename T, size_t Rank>
-void check_against(Tensor<T, Rank> const &C, Tensor<T, Rank> const &C_ref, int64_t k, T ab_pf, T c_pf) {
-    // Every term is a product of two operands from the unit box, so no term exceeds 2 in modulus.
-    double const magnitude = 2.0 * static_cast<double>(k) * std::abs(ab_pf) + std::sqrt(2.0) * std::abs(c_pf);
-    for (size_t e = 0; e < C.size(); e++) {
-        CAPTURE(e);
-        REQUIRE_THAT(C.data()[e], CheckWithinMagnitude(C_ref.data()[e], magnitude));
-    }
-}
-
 /// C(a,b,c) = A(b,d,a) * B(d,c): the intensli shape at test size. M = (a, b) = 3072 is many MC
 /// blocks, N = c = 24 is four NR blocks, and K = d = 128, about 19 MFLOP: past the parallel gate.
 template <typename T>
@@ -179,14 +170,13 @@ void tall_thin(int threads, T c_pf, T ab_pf) {
     auto              A     = create_random_tensor<T>("A", 48, 128, 64);
     auto              B     = create_random_tensor<T>("B", 128, 24);
     auto              C     = create_random_tensor<T>("C", 64, 48, 24);
-    Tensor<T, 3>      C_ref = C;
-    testing::reference_einsum("abc <- bda ; dc", c_pf, &C_ref, ab_pf, A, B);
+    auto const        C_ref = testing::reference_einsum("abc <- bda ; dc", c_pf, C, ab_pf, A, B);
 
     bool const handled = tensor_algebra::detail::try_packed_gemm_indices<false, false>(c_pf, Indices{a, b, c}, &C, ab_pf, Indices{b, d, a},
                                                                                        A, Indices{d, c}, B);
     REQUIRE(handled);
     REQUIRE(std::string(packed_gemm::last_contraction_route()) == "packed");
-    check_against(C, C_ref, 128, ab_pf, c_pf);
+    testing::require_tensors_close(C, C_ref);
 }
 
 /// C(a,b,i,j) = A(a,e,i,m) * B(e,b,m,j): the CCSD ring, a scatter (C's M and N groups interleave).
@@ -196,14 +186,13 @@ void ring(int threads, T c_pf, T ab_pf) {
     auto              A     = create_random_tensor<T>("A", 24, 12, 13, 9);
     auto              B     = create_random_tensor<T>("B", 12, 22, 9, 11);
     auto              C     = create_random_tensor<T>("C", 24, 22, 13, 11);
-    Tensor<T, 4>      C_ref = C;
-    testing::reference_einsum("abij <- aeim ; ebmj", c_pf, &C_ref, ab_pf, A, B);
+    auto const        C_ref = testing::reference_einsum("abij <- aeim ; ebmj", c_pf, C, ab_pf, A, B);
 
     bool const handled = tensor_algebra::detail::try_packed_gemm_indices<false, false>(c_pf, Indices{a, b, i, j}, &C, ab_pf,
                                                                                        Indices{a, e, i, m}, A, Indices{e, b, m, j}, B);
     REQUIRE(handled);
     REQUIRE(std::string(packed_gemm::last_contraction_route()) == "packed");
-    check_against(C, C_ref, 12 * 9, ab_pf, c_pf);
+    testing::require_tensors_close(C, C_ref);
 }
 
 /// C(a,c,b) = A(d,a,b) * B(d,c) deep and tall enough that teams form and re-pack their shared panel
@@ -213,11 +202,10 @@ void ring(int threads, T c_pf, T ab_pf) {
 /// checked against it, since it is the expensive part.
 template <typename T>
 void deep_wide(T c_pf, T ab_pf) {
-    auto         A     = create_random_tensor<T>("A", 600, 48, 56);
-    auto         B     = create_random_tensor<T>("B", 600, 300);
-    auto         C0    = create_random_tensor<T>("C", 48, 300, 56);
-    Tensor<T, 3> C_ref = C0;
-    testing::reference_einsum("acb <- dab ; dc", c_pf, &C_ref, ab_pf, A, B);
+    auto       A     = create_random_tensor<T>("A", 600, 48, 56);
+    auto       B     = create_random_tensor<T>("B", 600, 300);
+    auto       C0    = create_random_tensor<T>("C", 48, 300, 56);
+    auto const C_ref = testing::reference_einsum("acb <- dab ; dc", c_pf, C0, ab_pf, A, B);
 
     for (int const threads : {1, 3, 4, 6, 7, 12, 24}) {
         CAPTURE(threads);
@@ -233,7 +221,7 @@ void deep_wide(T c_pf, T ab_pf) {
         int const  per_l3 = packed_gemm::cpu_config().cores_per_l3;
         bool const tile   = std::string(packed_gemm::last_packed_engine()) == "tile";
         CHECK(packed_gemm::last_team_size() == ((tile && threads > 1 && per_l3 > 1 && threads % per_l3 == 0) ? per_l3 : 1));
-        check_against(C, C_ref, 600, ab_pf, c_pf);
+        testing::require_tensors_close(C, C_ref);
     }
 }
 
@@ -246,16 +234,15 @@ void short_wide(int threads) {
     auto              A     = create_random_tensor<T>("A", 12, 64, 8);
     auto              B     = create_random_tensor<T>("B", 64, 4000);
     auto              C     = create_random_tensor<T>("C", 8, 12, 4000);
-    Tensor<T, 3>      C_ref = C;
     T const           c_pf  = testing::prefactor<T>(0.3, -0.7);
     T const           ab_pf = testing::prefactor<T>(1.1, 0.4);
-    testing::reference_einsum("abc <- bda ; dc", c_pf, &C_ref, ab_pf, A, B);
+    auto const        C_ref = testing::reference_einsum("abc <- bda ; dc", c_pf, C, ab_pf, A, B);
 
     bool const handled = tensor_algebra::detail::try_packed_gemm_indices<false, false>(c_pf, Indices{a, b, c}, &C, ab_pf, Indices{b, d, a},
                                                                                        A, Indices{d, c}, B);
     REQUIRE(handled);
     CHECK(packed_gemm::last_team_size() == 1);
-    check_against(C, C_ref, 64, ab_pf, c_pf);
+    testing::require_tensors_close(C, C_ref);
 }
 
 /// C(i,j,b) = A(d,e,i,j) * B(d,b,e), the DF particle ladder's second contraction at test size: an
@@ -267,17 +254,17 @@ void short_wide(int threads) {
 /// dense block.
 template <typename T>
 struct Ladder {
-    Tensor<T, 4> A = create_random_tensor<T>("A", 600, 20, 3, 7);
-    Tensor<T, 3> B = create_random_tensor<T>("B", 600, 93, 20);
-    Tensor<T, 3> C0;
-    Tensor<T, 3> C_ref;
-    bool         scattered;
-    T            c_pf, ab_pf;
+    Tensor<T, 4>                                        A = create_random_tensor<T>("A", 600, 20, 3, 7);
+    Tensor<T, 3>                                        B = create_random_tensor<T>("B", 600, 93, 20);
+    Tensor<T, 3>                                        C0;
+    testing::ReferenceResult<testing::detail::WideT<T>> C_ref;
+    bool                                                scattered;
+    T                                                   c_pf, ab_pf;
 
     Ladder(bool scattered_, T c_pf_, T ab_pf_)
-        : C0{scattered_ ? create_random_tensor<T>("C", 7, 93, 3) : create_random_tensor<T>("C", 3, 7, 93)}, C_ref{C0},
-          scattered{scattered_}, c_pf{c_pf_}, ab_pf{ab_pf_} {
-        testing::reference_einsum(scattered ? "jbi <- deij ; dbe" : "ijb <- deij ; dbe", c_pf, &C_ref, ab_pf, A, B);
+        : C0{scattered_ ? create_random_tensor<T>("C", 7, 93, 3) : create_random_tensor<T>("C", 3, 7, 93)}, scattered{scattered_},
+          c_pf{c_pf_}, ab_pf{ab_pf_} {
+        C_ref = testing::reference_einsum(scattered ? "jbi <- deij ; dbe" : "ijb <- deij ; dbe", c_pf, C0, ab_pf, A, B);
     }
 
     /// The contraction at @p threads threads, checked against the reference.
@@ -289,7 +276,7 @@ struct Ladder {
                                               : tensor_algebra::detail::try_packed_gemm_indices<false, false>(
                                                     c_pf, Indices{i, j, b}, &C, ab_pf, Indices{d, e, i, j}, A, Indices{d, b, e}, B);
         REQUIRE(handled);
-        check_against(C, C_ref, 600 * 20, ab_pf, c_pf);
+        testing::require_tensors_close(C, C_ref);
         return C;
     }
 };

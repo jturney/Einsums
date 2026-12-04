@@ -18,6 +18,7 @@
 #include <Einsums/TensorAlgebra/Detail/PackedGemmIndices.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -33,17 +34,6 @@ using namespace einsums::index;
 namespace {
 
 namespace pg = einsums::packed_gemm;
-
-template <typename T, size_t Rank>
-void check_close(Tensor<T, Rank> const &C, Tensor<T, Rank> const &C_ref, int64_t k) {
-    double const tol = 64.0 * static_cast<double>(k) * std::numeric_limits<RemoveComplexT<T>>::epsilon();
-    for (size_t idx = 0; idx < C.size(); ++idx) {
-        T const got  = C.data()[idx];
-        T const want = C_ref.data()[idx];
-        REQUIRE(std::isfinite(std::abs(got)));
-        REQUIRE(std::abs(got - want) <= tol * (1.0 + std::abs(want)));
-    }
-}
 
 } // namespace
 
@@ -149,13 +139,11 @@ TEMPLATE_TEST_CASE("coalesce: a split N group in B still writes C directly", "[P
     using T           = TestType;
     bool const j_unit = GENERATE(false, true);
     INFO("j unit stride in B: " << j_unit);
-    auto const   A    = create_random_tensor<T>("A", nQ, na, ne);
-    auto         Tau  = amplitudes<T>(j_unit);
-    auto const   B    = jef_block(Tau, j_unit);
-    auto         C    = create_random_tensor<T>("C", nQ, na, nf, 3);
-    Tensor<T, 4> Cref = C;
-
-    testing::reference_einsum("Qafj <- Qae ; jef", T{0}, &Cref, T{1}, A, B);
+    auto const A    = create_random_tensor<T>("A", nQ, na, ne);
+    auto       Tau  = amplitudes<T>(j_unit);
+    auto const B    = jef_block(Tau, j_unit);
+    auto       C    = create_random_tensor<T>("C", nQ, na, nf, 3);
+    auto const Cref = testing::reference_einsum("Qafj <- Qae ; jef", A, B);
 
     pg::last_contraction_route() = "";
     pg::last_packed_blocking()   = {.c_scattered = true};
@@ -164,20 +152,18 @@ TEMPLATE_TEST_CASE("coalesce: a split N group in B still writes C directly", "[P
     REQUIRE(handled);
     REQUIRE(std::string(pg::last_contraction_route()) == "packed");
     REQUIRE_FALSE(pg::last_packed_blocking().c_scattered);
-    check_close(C, Cref, ne);
+    testing::require_tensors_close(C, Cref);
 }
 
 TEMPLATE_TEST_CASE("coalesce: a split M group in A still writes C directly", "[PackedGemm][Coalesce]", float, double) {
     using T           = TestType;
     bool const j_unit = GENERATE(false, true);
     INFO("j unit stride in A: " << j_unit);
-    auto         Tau  = amplitudes<T>(j_unit);
-    auto const   A    = jef_block(Tau, j_unit);
-    auto const   B    = create_random_tensor<T>("B", nQ, na, ne);
-    auto         C    = create_random_tensor<T>("C", nf, 3, nQ, na);
-    Tensor<T, 4> Cref = C;
-
-    testing::reference_einsum("fjQa <- jef ; Qae", T{0}, &Cref, T{1}, A, B);
+    auto       Tau  = amplitudes<T>(j_unit);
+    auto const A    = jef_block(Tau, j_unit);
+    auto const B    = create_random_tensor<T>("B", nQ, na, ne);
+    auto       C    = create_random_tensor<T>("C", nf, 3, nQ, na);
+    auto const Cref = testing::reference_einsum("fjQa <- jef ; Qae", A, B);
 
     pg::last_contraction_route() = "";
     pg::last_packed_blocking()   = {.c_scattered = true};
@@ -186,5 +172,5 @@ TEMPLATE_TEST_CASE("coalesce: a split M group in A still writes C directly", "[P
     REQUIRE(handled);
     REQUIRE(std::string(pg::last_contraction_route()) == "packed");
     REQUIRE_FALSE(pg::last_packed_blocking().c_scattered);
-    check_close(C, Cref, ne);
+    testing::require_tensors_close(C, Cref);
 }

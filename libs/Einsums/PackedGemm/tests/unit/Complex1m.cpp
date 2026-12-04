@@ -24,6 +24,7 @@
 #include <Einsums/TensorAlgebra/Detail/PackedGemmIndices.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Stripes/RuntimeFeatures.hpp>
 #include <cmath>
@@ -76,23 +77,6 @@ std::string expected_engine(bool flag) {
     }
 }
 
-/// Compares @p C against the reference and names the engine that produced it.
-///
-/// Every element is a sum of @p k products of operands drawn from the unit box (complex ones have
-/// modulus below sqrt(2)), so no term exceeds 2 in modulus and the result's rounding is bounded by
-/// the element type's tolerance times the sum of the terms' moduli. A wrong sign or a dropped
-/// conjugate in the 1m packing is off by the size of the terms themselves, far outside it.
-template <typename T, size_t Rank>
-void check_against(Tensor<T, Rank> const &C, Tensor<T, Rank> const &C_ref, int64_t k, T ab_pf, T c_pf) {
-    double const magnitude = 2.0 * static_cast<double>(k) * std::abs(ab_pf) + std::sqrt(2.0) * std::abs(c_pf);
-    auto const  *got       = C.data();
-    auto const  *want      = C_ref.data();
-    for (size_t e = 0; e < C.size(); e++) {
-        CAPTURE(e);
-        REQUIRE_THAT(got[e], CheckWithinMagnitude(want[e], magnitude));
-    }
-}
-
 /// Runs one prefactor pair through the ring-like scatter C(a,b,i,j) = A(a,e,i,m) * B(e,b,m,j).
 ///
 /// C's two index groups interleave, M = (a, i) and N = (b, j), so the contraction takes the scatter
@@ -105,8 +89,7 @@ void ring(int64_t na, int64_t ne, int64_t ni, int64_t nm, int64_t nb, int64_t nj
     auto B = create_random_tensor<T>("B", ne, nb, nm, nj);
     auto C = create_random_tensor<T>("C", na, nb, ni, nj);
 
-    Tensor<T, 4> C_ref = C;
-    testing::reference_einsum("abij <- aeim ; ebmj", c_pf, &C_ref, ab_pf, A, B, ConjA, ConjB);
+    auto const C_ref = testing::reference_einsum("abij <- aeim ; ebmj", c_pf, C, ab_pf, A, B, ConjA, ConjB);
 
     bool const handled = tensor_algebra::detail::try_packed_gemm_indices<ConjA, ConjB>(c_pf, Indices{a, b, i, j}, &C, ab_pf,
                                                                                        Indices{a, e, i, m}, A, Indices{e, b, m, j}, B);
@@ -114,7 +97,7 @@ void ring(int64_t na, int64_t ne, int64_t ni, int64_t nm, int64_t nb, int64_t nj
     REQUIRE(std::string(packed_gemm::last_contraction_route()) == "packed");
     CHECK(std::string(packed_gemm::last_packed_engine()) == expected_engine<T>(flag));
 
-    check_against(C, C_ref, ne * nm, ab_pf, c_pf);
+    testing::require_tensors_close(C, C_ref);
 }
 
 /// A GEMM's worth of work on the scatter path: C(a,b,c,d) = A(a,c,k) * B(k,b,d), with M = (a, c)
@@ -127,8 +110,7 @@ void gemm_like(int64_t na, int64_t nc, int64_t nk, int64_t nb, int64_t nd, T c_p
     auto B = create_random_tensor<T>("B", nk, nb, nd);
     auto C = create_random_tensor<T>("C", na, nb, nc, nd);
 
-    Tensor<T, 4> C_ref = C;
-    testing::reference_einsum("abcd <- ack ; kbd", c_pf, &C_ref, ab_pf, A, B, ConjA, ConjB);
+    auto const C_ref = testing::reference_einsum("abcd <- ack ; kbd", c_pf, C, ab_pf, A, B, ConjA, ConjB);
 
     bool const handled = tensor_algebra::detail::try_packed_gemm_indices<ConjA, ConjB>(c_pf, Indices{a, b, c, d}, &C, ab_pf,
                                                                                        Indices{a, c, k}, A, Indices{k, b, d}, B);
@@ -136,7 +118,7 @@ void gemm_like(int64_t na, int64_t nc, int64_t nk, int64_t nb, int64_t nd, T c_p
     REQUIRE(std::string(packed_gemm::last_contraction_route()) == "packed");
     CHECK(std::string(packed_gemm::last_packed_engine()) == expected_engine<T>(flag));
 
-    check_against(C, C_ref, nk, ab_pf, c_pf);
+    testing::require_tensors_close(C, C_ref);
 }
 
 } // namespace
