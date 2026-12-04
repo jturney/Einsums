@@ -50,6 +50,11 @@ void require_close(Tensor<T, 2> const &got, Tensor<T, 2> const &want) {
     einsums::testing::require_tensors_close(got, want, {.rtol = value_tol<T>(), .atol = value_tol<T>()});
 }
 
+template <typename T, typename W>
+void require_close(Tensor<T, 2> const &got, testing::ReferenceResult<W> const &want) {
+    einsums::testing::require_tensors_close(got, want);
+}
+
 } // namespace
 
 TEMPLATE_LIST_TEST_CASE("SequentialExecutor - matches default execute()", "[ComputeGraph][Executor]", testing::AllScalarTypes) {
@@ -83,12 +88,11 @@ TEMPLATE_LIST_TEST_CASE("OpenMPExecutor - produces correct results", "[ComputeGr
     using T = TestType;
     auto A  = create_random_tensor<T>("A", 6, 4);
     auto B  = create_random_tensor<T>("B", 4, 5);
-    auto C  = create_zero_tensor<T>("C", 6, 5);
     auto D  = create_zero_tensor<T>("D", 6, 5);
 
     // Reference: eager
-    T const alpha = testing::prefactor<T>(2.0, 0.3);
-    reference_einsum("ij <- ik ; kj", T{0}, &C, alpha, A, B);
+    T const    alpha = testing::prefactor<T>(2.0, 0.3);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", alpha, A, B);
 
     // OpenMP executor
     cg::Graph omp_graph("openmp");
@@ -100,7 +104,7 @@ TEMPLATE_LIST_TEST_CASE("OpenMPExecutor - produces correct results", "[ComputeGr
     cg::OpenMPExecutor omp;
     omp_graph.execute(omp);
 
-    require_close(D, C);
+    require_close(D, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("OpenMPExecutor - independent nodes", "[ComputeGraph][Executor]", testing::AllScalarTypes) {
@@ -111,11 +115,8 @@ TEMPLATE_LIST_TEST_CASE("OpenMPExecutor - independent nodes", "[ComputeGraph][Ex
     auto C = create_zero_tensor<T>("C", 5, 5);
     auto D = create_zero_tensor<T>("D", 5, 5);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 5, 5);
-    auto D_ref = create_zero_tensor<T>("Dref", 5, 5);
-
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &D_ref, B, A);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", B, A);
 
     cg::Graph graph("independent");
     {
@@ -139,11 +140,8 @@ TEMPLATE_LIST_TEST_CASE("OpenMPExecutor - dependent chain", "[ComputeGraph][Exec
     auto C = create_zero_tensor<T>("C", 4, 4);
     auto D = create_zero_tensor<T>("D", 4, 4);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 4);
-    auto D_ref = create_zero_tensor<T>("Dref", 4, 4);
-
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &D_ref, C_ref, A);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", C_ref, A);
 
     cg::Graph graph("chain");
     {
@@ -193,9 +191,7 @@ TEMPLATE_LIST_TEST_CASE("OpenMPExecutor - pipeline with executor", "[ComputeGrap
     REQUIRE(count == 3);
 
     // Three accumulations of alpha * A B.
-    auto C_ref = create_zero_tensor<T>("Cref", 3, 3);
-    reference_einsum("ij <- ik ; kj", T{0}, &C_ref, T{3} * alpha, A, B);
-    require_close(acc, C_ref);
+    require_close(acc, testing::reference_accumulated(reference_einsum("ij <- ik ; kj", alpha, A, B), 3));
 }
 
 namespace {
@@ -345,10 +341,9 @@ TEST_CASE("Executor reach - a loop body under a Dataflow parent gives the refere
         cg::einsum("ik;jk->ij", 1.0, &D, 1.0, A, B);
     }
 
-    auto C_ref = create_zero_tensor<double>("C_ref", n, n);
-    auto D_ref = create_zero_tensor<double>("D_ref", n, n);
-    reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 4.0, A, B);
-    reference_einsum("ij <- ik ; jk", 0.0, &D_ref, 4.0, A, B);
+    // Four iterations, each adding a product onto C and D.
+    auto const C_ref = testing::reference_accumulated(reference_einsum("ij <- ik ; kj", A, B), 4);
+    auto const D_ref = testing::reference_accumulated(reference_einsum("ij <- ik ; jk", A, B), 4);
 
     cg::DataflowExecutor dataflow;
     for (int run = 0; run < 20; ++run) {
@@ -1630,9 +1625,7 @@ std::optional<std::string> gpu_dispatch_of_replay(std::string const &name, Repla
         replay(graph);
     }
 
-    auto C_ref = create_zero_tensor<float>("C_ref", 128, 128);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    einsums::testing::require_tensors_close(C, C_ref, {.rtol = 1e-4, .atol = 1e-4});
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", A, B));
 
     bool       zone_found = false;
     auto const dispatch   = zone_annotation(fmt::format("graph:{}/{}", name, label), "gpu_dispatch", zone_found);

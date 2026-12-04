@@ -11,6 +11,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <string>
@@ -217,15 +218,7 @@ TEST_CASE("DeadNodeElimination - keeps a body intermediate consumed by the paren
 
     g.execute();
 
-    auto AA = create_zero_tensor<double>("AA", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    auto ref = create_zero_tensor<double>("ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &ref, AA, A);
-    for (size_t i = 0; i < 4; i++) {
-        for (size_t j = 0; j < 4; j++) {
-            CHECK(std::abs(out(i, j) - ref(i, j)) < 1e-10);
-        }
-    }
+    CHECK_THAT(out, einsums::testing::close_to(reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, A), A)));
 }
 
 TEST_CASE("DeadNodeElimination - keeps a body intermediate consumed by a sibling loop body", "[ComputeGraph][Passes][Loop]") {
@@ -254,15 +247,7 @@ TEST_CASE("DeadNodeElimination - keeps a body intermediate consumed by a sibling
 
     g.execute();
 
-    auto AA = create_zero_tensor<double>("AA", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    auto ref = create_zero_tensor<double>("ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &ref, AA, A);
-    for (size_t i = 0; i < 4; i++) {
-        for (size_t j = 0; j < 4; j++) {
-            CHECK(std::abs(acc(i, j) - ref(i, j)) < 1e-10);
-        }
-    }
+    CHECK_THAT(acc, einsums::testing::close_to(reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, A), A)));
 }
 
 TEST_CASE("DeadNodeElimination - keeps a then-branch intermediate consumed by the parent", "[ComputeGraph][Passes][Conditional]") {
@@ -290,15 +275,7 @@ TEST_CASE("DeadNodeElimination - keeps a then-branch intermediate consumed by th
 
     g.execute();
 
-    auto AA = create_zero_tensor<double>("AA", 4, 4);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    auto ref = create_zero_tensor<double>("ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &ref, AA, A);
-    for (size_t i = 0; i < 4; i++) {
-        for (size_t j = 0; j < 4; j++) {
-            CHECK(std::abs(out(i, j) - ref(i, j)) < 1e-10);
-        }
-    }
+    CHECK_THAT(out, einsums::testing::close_to(reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, A), A)));
 }
 
 TEST_CASE("DeadNodeElimination - names the tensors it pruned", "[ComputeGraph][Passes]") {
@@ -396,16 +373,9 @@ TEST_CASE("DeadNodeElimination - keeps the Materialize a surviving batched GEMM 
 
     REQUIRE_NOTHROW(graph.execute());
 
-    auto B_half = create_zero_tensor<double>("B_half", 3, 3);
-    auto AB     = create_zero_tensor<double>("AB", 2, 3);
-    einsums::testing::reference_permute("ij <- ij", 0.0, &B_half, 0.5, B_old);
-    reference_einsum("ij <- ik ; kj", 0.0, &AB, 1.0, A, B_half);
-    auto R_ref = R_old;
-    einsums::testing::reference_permute("ij <- ij", 1.0, &R_ref, 1.0, AB);
-    for (size_t i = 0; i < R.size(); i++) {
-        INFO("element " << i);
-        CHECK(std::abs(R.data()[i] - R_ref.data()[i]) < 1e-12);
-    }
+    auto const B_half = einsums::testing::reference_permute("ij <- ij", 0.0, B_old, 0.5, B_old);
+    auto const AB     = reference_einsum("ij <- ik ; kj", A, B_half);
+    CHECK_THAT(R, einsums::testing::close_to(einsums::testing::reference_permute("ij <- ij", 1.0, R_old, 1.0, AB)));
 }
 
 // A custom node whose declared outputs were all unread intermediates was
