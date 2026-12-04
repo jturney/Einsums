@@ -16,6 +16,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -40,10 +41,8 @@ TEST_CASE("Dependency - scale is both input and output", "[ComputeGraph][Depende
     auto A_orig = Tensor<double, 2>(A);
 
     // Reference: scale A by 2, then copy A -> B via permute
-    auto A_ref = Tensor<double, 2>(A);
-    linear_algebra::scale(2.0, &A_ref);
-    auto B_ref = create_zero_tensor<double>("B_ref", 4, 4);
-    reference_permute("ij <- ij", 0.0, &B_ref, 1.0, A_ref);
+    auto const A_ref = reference_permute("ij <- ij", 0.0, A, 2.0, A);
+    auto const B_ref = reference_permute("ij <- ij", A_ref);
 
     // Graph: same operations
     A = Tensor<double, 2>(A_orig); // Reset A
@@ -56,11 +55,7 @@ TEST_CASE("Dependency - scale is both input and output", "[ComputeGraph][Depende
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE_THAT(B(ii, jj), Catch::Matchers::WithinRel(B_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(B, B_ref);
 }
 
 TEST_CASE("Dependency - permute then scale (write-after-read)", "[ComputeGraph][Dependency]") {
@@ -72,10 +67,8 @@ TEST_CASE("Dependency - permute then scale (write-after-read)", "[ComputeGraph][
     auto A_orig = Tensor<double, 2>(A);
 
     // Reference: permute A->B, then scale A
-    auto B_ref = create_zero_tensor<double>("B_ref", 4, 4);
-    reference_permute("ji <- ij", 0.0, &B_ref, 1.0, A);
-    linear_algebra::scale(0.5, &A);
-    auto A_after_ref = Tensor<double, 2>(A);
+    auto const B_ref       = reference_permute("ji <- ij", A);
+    auto const A_after_ref = reference_permute("ij <- ij", 0.0, A, 0.5, A);
 
     // Reset
     A = Tensor<double, 2>(A_orig);
@@ -91,17 +84,9 @@ TEST_CASE("Dependency - permute then scale (write-after-read)", "[ComputeGraph][
     graph.execute();
 
     // B should have the ORIGINAL A transposed (not scaled)
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE_THAT(B(ii, jj), Catch::Matchers::WithinRel(B_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(B, B_ref);
     // A should be scaled
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE_THAT(A(ii, jj), Catch::Matchers::WithinRel(A_after_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(A, A_after_ref);
 }
 
 TEST_CASE("Dependency - element_transform is both input and output", "[ComputeGraph][Dependency]") {
@@ -145,14 +130,10 @@ TEST_CASE("Dependency - diamond DAG", "[ComputeGraph][Dependency]") {
     auto D = create_zero_tensor<double>("D", 3, 3);
 
     // Reference
-    auto B_ref = create_zero_tensor<double>("B_ref", 3, 3);
-    auto C_ref = create_zero_tensor<double>("C_ref", 3, 3);
-    auto D_ref = create_zero_tensor<double>("D_ref", 3, 3);
-    reference_permute("ij <- ij", 0.0, &B_ref, 2.0, A);
-    reference_permute("ji <- ij", 0.0, &C_ref, 1.0, A);
+    auto const B_ref = reference_permute("ij <- ij", 0.0, A, 2.0, A);
+    auto const C_ref = reference_permute("ji <- ij", A);
     // D = B + C
-    linear_algebra::axpy(1.0, B_ref, &D_ref);
-    linear_algebra::axpy(1.0, C_ref, &D_ref);
+    auto const D_ref = reference_permute("ij <- ij", 1.0, B_ref, 1.0, C_ref);
 
     cg::Graph graph("diamond");
     {
@@ -166,11 +147,7 @@ TEST_CASE("Dependency - diamond DAG", "[ComputeGraph][Dependency]") {
     REQUIRE(graph.num_nodes() == 4);
     graph.execute();
 
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE_THAT(D(ii, jj), Catch::Matchers::WithinRel(D_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(D, D_ref);
 }
 
 TEST_CASE("Dependency - multiple writes to same tensor", "[ComputeGraph][Dependency]") {
@@ -181,9 +158,7 @@ TEST_CASE("Dependency - multiple writes to same tensor", "[ComputeGraph][Depende
     auto A_orig = Tensor<double, 2>(A);
 
     // Reference: scale A, then A = B^T (overwrite)
-    auto A_ref = Tensor<double, 2>(A);
-    linear_algebra::scale(3.0, &A_ref);
-    reference_permute("ij <- ji", 0.0, &A_ref, 1.0, B);
+    auto const A_ref = reference_permute("ij <- ji", B); // the scale is overwritten
 
     // Reset
     A = Tensor<double, 2>(A_orig);
@@ -198,11 +173,7 @@ TEST_CASE("Dependency - multiple writes to same tensor", "[ComputeGraph][Depende
     graph.execute();
 
     // A should be B^T (second write wins)
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE_THAT(A(ii, jj), Catch::Matchers::WithinRel(A_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(A, A_ref);
 }
 
 TEST_CASE("Dependency - symmetrize pattern in graph", "[ComputeGraph][Dependency]") {
@@ -215,11 +186,8 @@ TEST_CASE("Dependency - symmetrize pattern in graph", "[ComputeGraph][Dependency
     auto A_orig = Tensor<double, 2>(A);
 
     // Reference: symmetrize A = 0.5*(A + A^T)
-    auto A_ref = Tensor<double, 2>(A);
-    auto At    = Tensor<double, 2>("At", 4, 4);
-    reference_permute("ji <- ij", 0.0, &At, 1.0, A_ref);
-    linear_algebra::scale(0.5, &A_ref);
-    linear_algebra::axpy(0.5, At, &A_ref);
+    auto const At    = reference_permute("ji <- ij", A);
+    auto const A_ref = reference_permute("ij <- ij", 0.5, einsums::testing::reference_of(A), 0.5, At);
 
     // Reset
     A = Tensor<double, 2>(A_orig);
@@ -235,11 +203,7 @@ TEST_CASE("Dependency - symmetrize pattern in graph", "[ComputeGraph][Dependency
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE_THAT(A(ii, jj), Catch::Matchers::WithinRel(A_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(A, A_ref);
 
     // Symmetrized matrix should be symmetric
     for (size_t ii = 0; ii < 4; ii++) {

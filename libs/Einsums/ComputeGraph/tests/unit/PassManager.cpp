@@ -11,6 +11,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 
@@ -57,8 +58,7 @@ TEST_CASE("create_default - safe on simple graph", "[ComputeGraph][PassManager]"
     auto B = create_random_tensor<double>("B", 3, 5);
     auto C = create_zero_tensor<double>("C", 4, 5);
 
-    auto C_ref = create_zero_tensor<double>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("default_simple");
     {
@@ -70,11 +70,7 @@ TEST_CASE("create_default - safe on simple graph", "[ComputeGraph][PassManager]"
     graph.apply(pm);
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-10));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 TEST_CASE("create_default - safe on Pipeline with loop", "[ComputeGraph][PassManager]") {
@@ -82,11 +78,8 @@ TEST_CASE("create_default - safe on Pipeline with loop", "[ComputeGraph][PassMan
     auto B = create_random_tensor<double>("B", 5, 5);
     auto C = create_zero_tensor<double>("C", 5, 5);
 
-    auto C_ref = create_zero_tensor<double>("Cref", 5, 5);
-    for (int it = 0; it < 5; it++) {
-        reference_einsum("ij <- ik ; kj", 0.0, &C_ref, 1.0, A, B);
-        linear_algebra::scale(0.9, &C_ref);
-    }
+    // Each iteration overwrites C, so five of them leave what one does.
+    auto const C_ref = reference_einsum("ij <- ik ; kj", 0.9, A, B);
 
     cg::Pipeline pipeline("default_loop");
     {
@@ -100,11 +93,7 @@ TEST_CASE("create_default - safe on Pipeline with loop", "[ComputeGraph][PassMan
     pipeline.apply(pm);
     pipeline.execute();
 
-    for (size_t ii = 0; ii < 5; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-10));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 TEST_CASE("create_default - safe on mixed operations", "[ComputeGraph][PassManager]") {
@@ -113,11 +102,8 @@ TEST_CASE("create_default - safe on mixed operations", "[ComputeGraph][PassManag
     auto C = create_zero_tensor<double>("C", 4, 4);
     auto D = create_zero_tensor<double>("D", 4, 4);
 
-    auto C_ref = create_zero_tensor<double>("Cref", 4, 4);
-    auto D_ref = create_zero_tensor<double>("Dref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    linear_algebra::scale(2.0, &C_ref);
-    reference_permute("ji <- ij", 0.0, &D_ref, 1.0, C_ref);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", 2.0, A, B);
+    auto const D_ref = reference_permute("ji <- ij", C_ref);
 
     cg::Graph graph("default_mixed");
     {
@@ -131,12 +117,8 @@ TEST_CASE("create_default - safe on mixed operations", "[ComputeGraph][PassManag
     graph.apply(pm);
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            CHECK(C(ii, jj) == Catch::Approx(C_ref(ii, jj)).margin(1e-10));
-            CHECK(D(ii, jj) == Catch::Approx(D_ref(ii, jj)).margin(1e-10));
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
+    CHECK_THAT(D, einsums::testing::close_to(D_ref));
 }
 
 TEST_CASE("create_default - safe on rank-3 batched einsum (row-major)", "[ComputeGraph][PassManager][HigherRank]") {
@@ -147,10 +129,7 @@ TEST_CASE("create_default - safe on rank-3 batched einsum (row-major)", "[Comput
     auto B = create_random_tensor<double>(true, "B", 4, 5, 6);
     auto C = create_zero_tensor<double>(true, "C", 4, 3, 6);
 
-    auto C_ref = create_zero_tensor<double>(true, "Cref", 4, 3, 6);
-    {
-        reference_einsum("bij <- bik ; bkj", &C_ref, A, B);
-    }
+    auto const C_ref = reference_einsum("bij <- bik ; bkj", A, B);
 
     cg::Graph graph("default_rank3_row");
     {
@@ -164,13 +143,7 @@ TEST_CASE("create_default - safe on rank-3 batched einsum (row-major)", "[Comput
     graph.apply(pm);
     graph.execute();
 
-    for (size_t bb = 0; bb < 4; bb++) {
-        for (size_t ii = 0; ii < 3; ii++) {
-            for (size_t jj = 0; jj < 6; jj++) {
-                CHECK(C(bb, ii, jj) == Catch::Approx(C_ref(bb, ii, jj)).margin(1e-10));
-            }
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 TEST_CASE("create_default - safe on rank-3 batched einsum", "[ComputeGraph][PassManager][HigherRank]") {
@@ -181,10 +154,7 @@ TEST_CASE("create_default - safe on rank-3 batched einsum", "[ComputeGraph][Pass
     auto B = create_random_tensor<double>("B", 5, 6, 4);
     auto C = create_zero_tensor<double>("C", 3, 6, 4);
 
-    auto C_ref = create_zero_tensor<double>("Cref", 3, 6, 4);
-    {
-        reference_einsum("ijb <- ikb ; kjb", &C_ref, A, B);
-    }
+    auto const C_ref = reference_einsum("ijb <- ikb ; kjb", A, B);
 
     cg::Graph graph("default_rank3");
     {
@@ -198,13 +168,7 @@ TEST_CASE("create_default - safe on rank-3 batched einsum", "[ComputeGraph][Pass
     graph.apply(pm);
     graph.execute();
 
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 6; jj++) {
-            for (size_t bb = 0; bb < 4; bb++) {
-                CHECK(C(ii, jj, bb) == Catch::Approx(C_ref(ii, jj, bb)).margin(1e-10));
-            }
-        }
-    }
+    CHECK_THAT(C, einsums::testing::close_to(C_ref));
 }
 
 namespace {

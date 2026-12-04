@@ -9,6 +9,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -46,14 +47,7 @@ TEST_CASE("create_tensor - creates graph-owned tensor with Alloc node", "[Comput
     graph.execute();
 
     // Verify the result
-    auto C_ref = create_zero_tensor<double>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, reference_einsum("ij <- ik ; kj", A, B));
 }
 
 TEST_CASE("free_tensor - inserts Free node", "[ComputeGraph][Memory]") {
@@ -175,16 +169,7 @@ TEST_CASE("alloc + use + free - full lifecycle", "[ComputeGraph][Memory]") {
     graph.execute();
 
     // Verify: E = A * B * D
-    auto T_ref = create_zero_tensor<double>("Tref", 4, 5);
-    auto E_ref = create_zero_tensor<double>("Eref", 4, 2);
-    reference_einsum("ij <- ik ; kj", &T_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &E_ref, T_ref, D);
-
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 2; jj++) {
-            REQUIRE(std::abs(E(ii, jj) - E_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(E, reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", A, B), D));
 }
 
 TEST_CASE("MemoryPlanning sees Alloc/Free nodes", "[ComputeGraph][Memory]") {
@@ -243,14 +228,10 @@ TEST_CASE("create_tensor in graph summary", "[ComputeGraph][Memory]") {
 namespace {
 
 /// ((A*B)*B)*B, the value both graphs below compute through a body.
-Tensor<double, 2> chained_reference(Tensor<double, 2> const &a, Tensor<double, 2> const &b, size_t n) {
-    auto r = create_zero_tensor<double>("r", n, n);
-    reference_einsum("ij <- ik ; kj", &r, a, b);
-    auto s = create_zero_tensor<double>("s", n, n);
-    reference_einsum("ij <- ik ; kj", &s, r, b);
-    auto o = create_zero_tensor<double>("o", n, n);
-    reference_einsum("ij <- ik ; kj", &o, s, b);
-    return o;
+einsums::testing::ReferenceResult<double> chained_reference(Tensor<double, 2> const &a, Tensor<double, 2> const &b) {
+    auto const r = reference_einsum("ij <- ik ; kj", a, b);
+    auto const s = reference_einsum("ij <- ik ; kj", r, b);
+    return reference_einsum("ij <- ik ; kj", s, b);
 }
 
 } // namespace
@@ -283,14 +264,7 @@ TEST_CASE("Free + rematerialize - a setup body reads the operand's new storage",
     auto [freed, fi] = graph.apply<cg::passes::FreeInsertion>(size_t{1024});
     REQUIRE(freed);
 
-    auto check = [&]() {
-        auto const ref = chained_reference(A, B, N);
-        for (size_t ii = 0; ii < N; ii += 7) {
-            for (size_t jj = 0; jj < N; jj += 5) {
-                REQUIRE_THAT(out(ii, jj), Catch::Matchers::WithinAbs(ref(ii, jj), 1e-10));
-            }
-        }
-    };
+    auto check = [&]() { einsums::testing::require_tensors_close(out, chained_reference(A, B)); };
 
     graph.execute();
     check();
@@ -335,14 +309,7 @@ TEST_CASE("Free + rematerialize - a loop body reads the operand's new storage", 
     auto [freed, fi] = graph.apply<cg::passes::FreeInsertion>(size_t{1024});
     REQUIRE(freed);
 
-    auto check = [&]() {
-        auto const ref = chained_reference(A, B, N);
-        for (size_t ii = 0; ii < N; ii += 7) {
-            for (size_t jj = 0; jj < N; jj += 5) {
-                REQUIRE_THAT(out(ii, jj), Catch::Matchers::WithinAbs(ref(ii, jj), 1e-10));
-            }
-        }
-    };
+    auto check = [&]() { einsums::testing::require_tensors_close(out, chained_reference(A, B)); };
 
     graph.execute();
     check();
