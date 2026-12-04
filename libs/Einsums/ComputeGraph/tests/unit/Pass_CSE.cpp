@@ -12,6 +12,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 
@@ -84,14 +85,9 @@ TEMPLATE_LIST_TEST_CASE("CSE - eliminates duplicate einsum", "[ComputeGraph][CSE
 
     graph.execute();
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEST_CASE("CSE - keeps einsums whose outputs differ in element type", "[ComputeGraph][CSE][MixedPrecision]") {
@@ -206,16 +202,14 @@ TEMPLATE_LIST_TEST_CASE("CSE - surviving consumer of an eliminated duplicate rea
     graph.execute();
 
     // Reference: out = (A·B)·F
-    auto AB = create_zero_tensor<T>("AB", 4, 5);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    auto out_ref = create_zero_tensor<T>("OUTref", 4, 2);
-    reference_einsum("ij <- ik ; kj", &out_ref, AB, F);
+    auto const AB      = reference_einsum("ij <- ik ; kj", A, B);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", AB, F);
 
+    einsums::testing::require_tensors_close(out, out_ref);
     double max_abs = 0.0;
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 2; jj++) {
             max_abs = std::max<double>(max_abs, std::abs(out(ii, jj)));
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < tol<T>());
         }
     }
     // Guard against the failure mode being masked by an all-zero reference.
@@ -256,16 +250,14 @@ TEMPLATE_LIST_TEST_CASE("CSE - a consumer with its own executor keeps it and rea
 
     graph.execute();
 
-    auto AB = create_zero_tensor<T>("AB", 4, 5);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    auto out_ref = create_zero_tensor<T>("OUTref", 4, 2);
-    reference_einsum("ij <- ik ; kj", &out_ref, AB, F);
+    auto const AB      = reference_einsum("ij <- ik ; kj", A, B);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", AB, F);
 
+    einsums::testing::require_tensors_close(out, out_ref);
     double max_abs = 0.0;
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 2; jj++) {
             max_abs = std::max<double>(max_abs, std::abs(out(ii, jj)));
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < tol<T>());
         }
     }
     REQUIRE(max_abs > 1e-10);
@@ -304,22 +296,20 @@ TEMPLATE_LIST_TEST_CASE("CSE - redirect survives a rebind of the survivor", "[Co
 
     graph.execute();
 
-    auto AB = create_zero_tensor<T>("AB", 4, 5);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    auto out_ref = create_zero_tensor<T>("OUTref", 4, 2);
-    reference_einsum("ij <- ik ; kj", &out_ref, AB, F);
+    auto const AB      = reference_einsum("ij <- ik ; kj", A, B);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", AB, F);
 
+    einsums::testing::require_tensors_close(out, out_ref);
     double max_abs = 0.0;
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 2; jj++) {
             max_abs = std::max<double>(max_abs, std::abs(out(ii, jj)));
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < tol<T>());
         }
     }
     REQUIRE(max_abs > 1e-10);
     // The producer must have written the new buffer, and the old one must
     // still be zero (proves the whole graph moved, not just the consumer).
-    REQUIRE(std::abs(C2(0, 0) - AB(0, 0)) < tol<T>());
+    einsums::testing::require_tensors_close(C2, AB);
     REQUIRE(C(0, 0) == T{0});
 }
 
@@ -422,13 +412,12 @@ TEMPLATE_LIST_TEST_CASE("CSE - keeps a duplicate whose output a loop body reads"
 
     graph.execute();
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
+    einsums::testing::require_tensors_close(out, C_ref);
     double out_norm = 0.0;
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(out(ii, jj) - C_ref(ii, jj)) < tol<T>());
             out_norm += std::abs(out(ii, jj));
         }
     }
@@ -450,8 +439,7 @@ TEMPLATE_LIST_TEST_CASE("CSE - merges a duplicate inside a loop body", "[Compute
     auto B   = create_random_tensor<T>("B", 3, 5);
     auto out = create_zero_tensor<T>("out", 4, 5);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("cse_in_body");
     auto     &P    = graph.create_zero_tensor<T, 2>("P", 4, 5);
@@ -470,11 +458,11 @@ TEMPLATE_LIST_TEST_CASE("CSE - merges a duplicate inside a loop body", "[Compute
     CHECK(body.num_nodes() == body_before - 1);
 
     graph.execute();
+    einsums::testing::require_tensors_close(out, reference_einsum("ij <- ij ; ij", C_ref, C_ref));
     double max_abs = 0.0;
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 5; jj++) {
             max_abs = std::max<double>(max_abs, std::abs(out(ii, jj)));
-            REQUIRE(std::abs(out(ii, jj) - C_ref(ii, jj) * C_ref(ii, jj)) < tol<T>());
         }
     }
     REQUIRE(max_abs > 1e-10);
@@ -491,8 +479,7 @@ TEMPLATE_LIST_TEST_CASE("CSE - keeps a body duplicate whose output the parent re
     auto B    = create_random_tensor<T>("B", 3, 5);
     auto seen = create_zero_tensor<T>("seen", 4, 5);
 
-    auto C_ref = create_zero_tensor<T>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("cse_body_escapes");
     auto     &P    = graph.create_zero_tensor<T, 2>("P", 4, 5);
@@ -512,11 +499,7 @@ TEMPLATE_LIST_TEST_CASE("CSE - keeps a body duplicate whose output the parent re
     CHECK_FALSE(modified);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(seen(ii, jj) - C_ref(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(seen, C_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("CSE - body axpby copies that later diverge are not merged", "[ComputeGraph][CSE][ControlFlow]",
@@ -659,18 +642,14 @@ TEMPLATE_LIST_TEST_CASE("CSE - merges a proportional duplicate and folds the fac
 
     graph.execute();
 
-    auto AB = create_zero_tensor<T>("AB", 4, 5);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    auto ref = create_zero_tensor<T>("ref", 4, 2);
-    reference_einsum("ij <- ik ; kj", &ref, AB, F);
+    auto const AB  = reference_einsum("ij <- ik ; kj", A, B);
+    auto const ref = reference_einsum("ij <- ik ; kj", AB, F);
 
+    einsums::testing::require_tensors_close(out1, ref);
+    einsums::testing::require_tensors_close(out2, reference_einsum("ij <- ik ; kj", T(0.5), AB, F));
     double max_abs = 0.0;
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 2; jj++) {
-            max_abs = std::max<double>(max_abs, std::abs(ref(ii, jj)));
-            REQUIRE(std::abs(out1(ii, jj) - ref(ii, jj)) < tol<T>());
-            REQUIRE(std::abs(out2(ii, jj) - T(0.5) * ref(ii, jj)) < tol<T>());
-        }
+    for (size_t n = 0; n < 4 * 2; n++) {
+        max_abs = std::max<double>(max_abs, std::abs(ref.impl().data()[n]));
     }
     REQUIRE(max_abs > 1e-10);
 }
@@ -688,11 +667,6 @@ TEMPLATE_LIST_TEST_CASE("CSE - complex prefactors merge by an exact real ratio o
     auto F  = create_random_tensor<T>("F", 5, 2);
 
     T const z = testing::prefactor<T>(0.75, 1.25);
-
-    auto AB = create_zero_tensor<T>("AB", 4, 5);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    auto ref = create_zero_tensor<T>("ref", 4, 2);
-    reference_einsum("ij <- ik ; kj", &ref, AB, F);
 
     auto check = [&](T const q_factor, bool const merges) {
         auto out1 = create_zero_tensor<T>("out1", 4, 2);
@@ -713,12 +687,9 @@ TEMPLATE_LIST_TEST_CASE("CSE - complex prefactors merge by an exact real ratio o
         CHECK(modified == merges);
 
         graph.execute();
-        for (size_t ii = 0; ii < 4; ii++) {
-            for (size_t jj = 0; jj < 2; jj++) {
-                REQUIRE(std::abs(out1(ii, jj) - z * ref(ii, jj)) < tol<T>());
-                REQUIRE(std::abs(out2(ii, jj) - q_factor * ref(ii, jj)) < tol<T>());
-            }
-        }
+        einsums::testing::require_tensors_close(out1, reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", z, A, B), F));
+        einsums::testing::require_tensors_close(out2,
+                                                reference_einsum("ij <- ik ; kj", reference_einsum("ij <- ik ; kj", q_factor, A, B), F));
     };
 
     SECTION("an exact duplicate merges") {
@@ -784,13 +755,7 @@ TEMPLATE_LIST_TEST_CASE("CSE - declines a proportional duplicate whose reader ca
 
     graph.execute();
 
-    auto AB = create_zero_tensor<T>("AB", 4, 5);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(QT(jj, ii) - T(0.5) * AB(ii, jj)) < tol<T>());
-        }
-    }
+    einsums::testing::require_tensors_close(QT, reference_permute("ji <- ij", reference_einsum("ij <- ik ; kj", T(0.5), A, B)));
 }
 
 TEMPLATE_LIST_TEST_CASE("CSE - merges proportional axpby copies", "[ComputeGraph][CSE][Prefactor][Axpby]", testing::AllScalarTypes) {
@@ -821,16 +786,13 @@ TEMPLATE_LIST_TEST_CASE("CSE - merges proportional axpby copies", "[ComputeGraph
 
     graph.execute();
 
-    auto ref = create_zero_tensor<T>("ref", 4, 2);
-    reference_einsum("ij <- ik ; kj", &ref, X, G);
+    auto const ref = reference_einsum("ij <- ik ; kj", X, G);
 
+    einsums::testing::require_tensors_close(out1, reference_einsum("ij <- ik ; kj", T(2.0), X, G));
+    einsums::testing::require_tensors_close(out2, ref);
     double max_abs = 0.0;
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 2; jj++) {
-            max_abs = std::max<double>(max_abs, std::abs(ref(ii, jj)));
-            REQUIRE(std::abs(out1(ii, jj) - T(2.0) * ref(ii, jj)) < tol<T>());
-            REQUIRE(std::abs(out2(ii, jj) - ref(ii, jj)) < tol<T>());
-        }
+    for (size_t n = 0; n < 4 * 2; n++) {
+        max_abs = std::max<double>(max_abs, std::abs(ref.impl().data()[n]));
     }
     REQUIRE(max_abs > 1e-10);
 }
@@ -988,13 +950,10 @@ TEMPLATE_LIST_TEST_CASE("CSE - an axpy consumer of an eliminated duplicate reads
 
     // Reference: acc = alpha * (A·B). Zeros here would mean the axpy was left
     // pointed at D's never-written buffer.
-    auto AB = create_zero_tensor<T>("AB", 4, 5);
-    reference_einsum("ij <- ik ; kj", 0.0, &AB, 1.0, A, B);
-
+    einsums::testing::require_tensors_close(acc, reference_einsum("ij <- ik ; kj", alpha, A, B));
     double magnitude = 0.0;
     for (size_t ii = 0; ii < 4; ii++) {
         for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(acc(ii, jj) - alpha * AB(ii, jj)) < tol<T>());
             magnitude += std::abs(acc(ii, jj));
         }
     }
@@ -1039,12 +998,7 @@ TEMPLATE_LIST_TEST_CASE("CSE - merges duplicates that read a view whose bounds a
             S(i, j) = Tt(1, i, j);
         }
     }
-    auto Rr = create_zero_tensor<T>("Rr", 4, 4);
-    reference_einsum("ij <- ik ; kj", 0.0, &Rr, 1.0, S, B);
-    for (size_t i = 0; i < 4; i++) {
-        for (size_t j = 0; j < 4; j++) {
-            CHECK(std::abs(R1(i, j) - Rr(i, j)) < tol<T>());
-            CHECK(std::abs(R2(i, j) - Rr(i, j)) < tol<T>());
-        }
-    }
+    auto const Rr = reference_einsum("ij <- ik ; kj", S, B);
+    CHECK_THAT(R1, einsums::testing::close_to(Rr));
+    CHECK_THAT(R2, einsums::testing::close_to(Rr));
 }
