@@ -16,6 +16,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -145,17 +146,10 @@ TEST_CASE("Graph - node ids stay unique through the default pipeline", "[Compute
     REQUIRE(graph.num_nodes() > 3); // the pipeline inserted lifecycle nodes
 
     graph.execute();
-    auto W_ref = create_zero_tensor<double>("Wref", 6, 6);
-    auto T_ref = create_zero_tensor<double>("Tref", 6, 6);
-    auto D_ref = create_zero_tensor<double>("Dref", 6, 6);
-    reference_einsum("ij <- ik ; kj", &W_ref, A, B);
-    reference_einsum("ij <- ik ; kj", &T_ref, W_ref, W_ref);
-    reference_einsum("ij <- ik ; kj", &D_ref, T_ref, W_ref);
-    for (size_t ii = 0; ii < 6; ii++) {
-        for (size_t jj = 0; jj < 6; jj++) {
-            REQUIRE(std::abs(D(ii, jj) - D_ref(ii, jj)) < 1e-9 * (1.0 + std::abs(D_ref(ii, jj))));
-        }
-    }
+    auto const W_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T_ref = reference_einsum("ij <- ik ; kj", W_ref, W_ref);
+    auto const D_ref = reference_einsum("ij <- ik ; kj", T_ref, W_ref);
+    einsums::testing::require_tensors_close(D, D_ref);
 }
 
 namespace {
@@ -438,8 +432,7 @@ TEST_CASE("Graph - a node lists its destination as an input exactly when it read
     }
 
     SECTION("a pass that rewrites a prefactor through an edit lists C") {
-        auto want = C;
-        reference_einsum("ij <- ik ; kj", 1.0, &want, 1.0, A, B);
+        auto const want = reference_einsum("ij <- ik ; kj", 1.0, C, 1.0, A, B);
 
         cg::Graph graph("rewritten");
         {
@@ -451,11 +444,7 @@ TEST_CASE("Graph - a node lists its destination as an input exactly when it read
         CHECK(inputs_of(graph, cg::OpKind::Einsum).size() == 3);
 
         graph.execute();
-        for (size_t i = 0; i < 3; i++) {
-            for (size_t j = 0; j < 3; j++) {
-                CHECK(std::abs(C(i, j) - want(i, j)) < 1e-12 * (1.0 + std::abs(want(i, j))));
-            }
-        }
+        CHECK_THAT(C, einsums::testing::close_to(want));
     }
 
     SECTION("verify names a node that breaks the rule") {
@@ -668,15 +657,9 @@ TEST_CASE("Graph - buffer_of follows views and redirects, and the buffer analyse
     CHECK(graph.schedule_level_sizes() == std::vector<size_t>{1, 1});
 
     graph.execute();
-    auto AA = create_zero_tensor<double>("AA", 3, 3);
-    auto CC = create_zero_tensor<double>("CC", 3, 3);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    reference_einsum("ij <- ik ; kj", &CC, AA, B);
-    for (size_t i = 0; i < 3; i++) {
-        for (size_t j = 0; j < 3; j++) {
-            CHECK_THAT(C(i, j), Catch::Matchers::WithinRel(CC(i, j), 1e-12));
-        }
-    }
+    auto const AA = reference_einsum("ij <- ik ; kj", A, A);
+    auto const CC = reference_einsum("ij <- ik ; kj", AA, B);
+    CHECK_THAT(C, einsums::testing::close_to(CC));
 }
 
 TEST_CASE("Graph - move constructor", "[ComputeGraph][Move]") {
@@ -684,8 +667,7 @@ TEST_CASE("Graph - move constructor", "[ComputeGraph][Move]") {
     auto B = create_random_tensor<double>("B", 4, 4);
     auto C = create_zero_tensor<double>("C", 4, 4);
 
-    auto C_ref = create_zero_tensor<double>("C_ref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph1("original");
     {
@@ -701,11 +683,7 @@ TEST_CASE("Graph - move constructor", "[ComputeGraph][Move]") {
 
     graph2.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE_THAT(C(ii, jj), Catch::Matchers::WithinRel(C_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEST_CASE("Graph - move assignment", "[ComputeGraph][Move]") {
@@ -713,8 +691,7 @@ TEST_CASE("Graph - move assignment", "[ComputeGraph][Move]") {
     auto B = create_random_tensor<double>("B", 3, 3);
     auto C = create_zero_tensor<double>("C", 3, 3);
 
-    auto C_ref = create_zero_tensor<double>("C_ref", 3, 3);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph1("src");
     {
@@ -730,11 +707,7 @@ TEST_CASE("Graph - move assignment", "[ComputeGraph][Move]") {
 
     graph2.execute();
 
-    for (size_t ii = 0; ii < 3; ii++) {
-        for (size_t jj = 0; jj < 3; jj++) {
-            REQUIRE_THAT(C(ii, jj), Catch::Matchers::WithinRel(C_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEST_CASE("Graph - move assignment runs the replaced graph's cleanups once", "[ComputeGraph][Move]") {
@@ -810,8 +783,7 @@ TEST_CASE("Graph - PassManager default end-to-end", "[ComputeGraph][PassManager]
     auto B = create_random_tensor<double>("B", 5, 5);
     auto C = create_zero_tensor<double>("C", 5, 5);
 
-    auto C_ref = create_zero_tensor<double>("C_ref", 5, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("passmanager");
     {
@@ -825,11 +797,7 @@ TEST_CASE("Graph - PassManager default end-to-end", "[ComputeGraph][PassManager]
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 5; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE_THAT(C(ii, jj), Catch::Matchers::WithinRel(C_ref(ii, jj), 1e-12));
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEST_CASE("Graph - timing report populated after execute", "[ComputeGraph][Timing]") {
@@ -962,15 +930,9 @@ TEST_CASE("Graph - execute with annotations", "[ComputeGraph][Profiler]") {
 
     REQUIRE_NOTHROW(graph.execute());
 
-    auto C_ref = create_zero_tensor<double>("Cref", 4, 5);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    linear_algebra::scale(2.0, &C_ref);
+    auto const C_ref = reference_einsum("ij <- ik ; kj", 2.0, A, B);
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE(std::abs(C(ii, jj) - C_ref(ii, jj)) < 1e-12);
-        }
-    }
+    einsums::testing::require_tensors_close(C, C_ref);
 }
 
 TEST_CASE("scratch - deferred, intermediate, and fully pass-managed", "[ComputeGraph][Scratch]") {
@@ -1001,23 +963,13 @@ TEST_CASE("scratch - deferred, intermediate, and fully pass-managed", "[ComputeG
     // Freed after its last consumer (released back to deferred state or
     // parked by the arena) - either way not holding its own live buffer.
     // The result must be right regardless:
-    auto tmp_ref = create_zero_tensor<double>("tmpref", N, N);
-    reference_einsum("ij <- ik ; kj", &tmp_ref, A, B);
-    auto out_ref = create_zero_tensor<double>("OUTref", N, N);
-    reference_einsum("ij <- ik ; kj", &out_ref, tmp_ref, B);
-    for (size_t ii = 0; ii < N; ii += 37) {
-        for (size_t jj = 0; jj < N; jj += 41) {
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-8);
-        }
-    }
+    auto const tmp_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", tmp_ref, B);
+    einsums::testing::require_tensors_close(out, out_ref);
 
     out.zero();
     graph.execute(); // replay through the managed lifecycle
-    for (size_t ii = 0; ii < N; ii += 37) {
-        for (size_t jj = 0; jj < N; jj += 41) {
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-8);
-        }
-    }
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 TEST_CASE("scratch_zero - zeroed at materialization", "[ComputeGraph][Scratch]") {
@@ -1074,15 +1026,9 @@ TEST_CASE("optimize + explain - one-call pipeline with a readable report", "[Com
 
     graph.execute();
 
-    auto tmp_ref = create_zero_tensor<double>("tmpref", N, N);
-    reference_einsum("ij <- ik ; kj", &tmp_ref, A, B);
-    auto out_ref = create_zero_tensor<double>("OUTref", N, N);
-    reference_einsum("ij <- ik ; kj", &out_ref, tmp_ref, tmp_ref);
-    for (size_t ii = 0; ii < N; ii += 41) {
-        for (size_t jj = 0; jj < N; jj += 37) {
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-8);
-        }
-    }
+    auto const tmp_ref = reference_einsum("ij <- ik ; kj", A, B);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", tmp_ref, tmp_ref);
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 TEST_CASE("optimize levels - O0 is a no-op, O1 cleans up only", "[ComputeGraph][Optimize]") {
@@ -1109,15 +1055,9 @@ TEST_CASE("optimize levels - O0 is a no-op, O1 cleans up only", "[ComputeGraph][
     CHECK(graph.explain().find("optimize(O1)") != std::string::npos);
 
     graph.execute();
-    auto tmp_ref = create_zero_tensor<double>("tmpref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &tmp_ref, A, A);
-    auto out_ref = create_zero_tensor<double>("OUTref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &out_ref, tmp_ref, tmp_ref);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-12);
-        }
-    }
+    auto const tmp_ref = reference_einsum("ij <- ik ; kj", A, A);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", tmp_ref, tmp_ref);
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 TEST_CASE("deferred tensor without Materialization - actionable execute error", "[ComputeGraph][Validation]") {
@@ -1149,15 +1089,9 @@ TEST_CASE("deferred tensor without Materialization - actionable execute error", 
     graph.optimize(cg::OptLevel::O1);
     REQUIRE_NOTHROW(graph.execute());
 
-    auto tmp_ref = create_zero_tensor<double>("tmpref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &tmp_ref, A, A);
-    auto out_ref = create_zero_tensor<double>("OUTref", 4, 4);
-    reference_einsum("ij <- ik ; kj", &out_ref, tmp_ref, A);
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 4; jj++) {
-            REQUIRE(std::abs(out(ii, jj) - out_ref(ii, jj)) < 1e-12);
-        }
-    }
+    auto const tmp_ref = reference_einsum("ij <- ik ; kj", A, A);
+    auto const out_ref = reference_einsum("ij <- ik ; kj", tmp_ref, A);
+    einsums::testing::require_tensors_close(out, out_ref);
 }
 
 TEST_CASE("deferred tensor materialized by hand - no false positive", "[ComputeGraph][Validation]") {
