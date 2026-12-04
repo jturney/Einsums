@@ -12,6 +12,7 @@
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/Diagonal.hpp>
+#include <Einsums/Utilities/Random.hpp>
 
 #include <numbers>
 #include <string>
@@ -57,8 +58,9 @@ auto create_random_definite(std::string const &name, int rows, int cols, RemoveC
 
     Evecs = std::get<0>(pair);
 
-    // NOLINTNEXTLINE(bugprone-random-generator-seed)
-    std::default_random_engine engine;
+    // The eigenvalues draw from the same engine as the eigenvectors, which the test harness reseeds per
+    // test case. A default-constructed engine here gave every call the same eigenvalues.
+    auto &engine = einsums::random_engine;
 
     // Create random eigenvalues. Need to calculate the standard deviation from the mean.
     auto normal =
