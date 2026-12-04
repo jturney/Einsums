@@ -652,6 +652,29 @@ ReferenceResult<detail::WideT<typename XType::ValueType>> reference_of(XType con
 }
 
 /**
+ * @brief @p x added onto zero @p times times, as a loop body that accumulates it does.
+ *
+ * Each addition rounds, so the term count grows with every one on top of @p x's own, counted as a
+ * chain of @ref reference_permute additions counts it: scaling @p x by @p times instead would
+ * credit a loop of additions with one rounding.
+ */
+template <typename W>
+ReferenceResult<W> reference_accumulated(ReferenceResult<W> const &x, std::size_t times) {
+    ReferenceResult<W> sum(x.dims());
+    auto const        *value     = x.impl().data();
+    auto const        *magnitude = x.magnitude().data();
+    std::size_t const  size      = x.impl().size();
+    for (std::size_t n = 0; n < times; ++n) {
+        for (std::size_t flat = 0; flat < size; ++flat) {
+            sum.value_data()[flat] += value[flat];
+            sum.magnitude_data()[flat] += magnitude[flat];
+        }
+    }
+    sum.set_terms(times * (x.terms() + 2)); // x's own, the permute's one product, the addition
+    return sum;
+}
+
+/**
  * @brief contract(A, B), returned with its rounding bound. See @ref ReferenceResult.
  *
  * C's extents follow from A's and B's. A and B may be tensors or earlier ReferenceResults.

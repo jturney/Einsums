@@ -573,3 +573,20 @@ TEST_CASE("reference einsum - reference_of is a tensor's own values, exact", "[T
     auto const y = einsums::create_random_tensor<double>("y", 3, 2);
     CHECK(reference_einsum("ij <- ik ; kj", ref, y).terms() == 3 + 1);
 }
+
+TEST_CASE("reference einsum - reference_accumulated counts each addition", "[testing][reference]") {
+    auto const A   = einsums::create_random_tensor<double>("A", 3, 4);
+    auto const B   = einsums::create_random_tensor<double>("B", 4, 2);
+    auto const AB  = reference_einsum("ij <- ik ; kj", A, B);
+    auto const sum = einsums::testing::reference_accumulated(AB, 3);
+    // The same as three chained additions onto zero.
+    auto chained = einsums::testing::reference_of(einsums::create_zero_tensor<double>("zero", 3, 2));
+    for (int n = 0; n < 3; ++n) {
+        chained = einsums::testing::reference_permute("ij <- ij", 1.0, chained, 1.0, AB);
+    }
+    CHECK(sum.terms() == chained.terms());
+    for (size_t flat = 0; flat < 6; ++flat) {
+        CHECK(sum.impl().data()[flat] == Catch::Approx(chained.impl().data()[flat]));
+        CHECK(sum.magnitude().data()[flat] == Catch::Approx(chained.magnitude().data()[flat]));
+    }
+}
