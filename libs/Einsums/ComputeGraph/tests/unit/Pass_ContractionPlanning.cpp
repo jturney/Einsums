@@ -20,12 +20,14 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 
 #include <Einsums/Testing.hpp>
 
 using einsums::testing::reference_einsum;
+using einsums::testing::reference_permute;
 
 using namespace einsums;
 namespace cg = einsums::compute_graph;
@@ -75,14 +77,11 @@ TEST_CASE("ContractionPlanning - transposed interior leaf is restructured via a 
     auto T4  = create_zero_tensor<double>("T4", 100, 100);
 
     // Reference: the brute-force einsum honors the transposed spec.
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 100);
-    auto T3r = create_zero_tensor<double>("T3r", 100, 1);
-    auto T4r = create_zero_tensor<double>("T4r", 100, 100);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    reference_einsum("ij <- ik ; jk", 0.0, &T2r, 1.0, T1r, Csq); // transposed
-    reference_einsum("ij <- ik ; kj", 0.0, &T3r, 1.0, T2r, D);
-    reference_einsum("ij <- ik ; kj", 0.0, &T4r, 1.0, T3r, E);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T2r = reference_einsum("ij <- ik ; jk", T1r, Csq);
+    // transposed
+    auto const T3r = reference_einsum("ij <- ik ; kj", T2r, D);
+    auto const T4r = reference_einsum("ij <- ik ; kj", T3r, E);
 
     cg::Graph graph("cp_transposed");
     auto     &T1 = graph.create_zero_tensor<double, 2>("T1", 100, 100);
@@ -107,9 +106,7 @@ TEST_CASE("ContractionPlanning - transposed interior leaf is restructured via a 
     CHECK(count_kind(graph, cg::OpKind::Permute) == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++)
-        for (size_t jj = 0; jj < 100; jj++)
-            CHECK(T4(ii, jj) == Catch::Approx(T4r(ii, jj)).margin(1e-8));
+    CHECK_THAT(T4, einsums::testing::close_to(T4r));
 }
 
 TEST_CASE("ContractionPlanning - every operand orientation folds to the same values", "[ComputeGraph][Passes][CP]") {
@@ -201,10 +198,8 @@ TEST_CASE("ContractionPlanning - a running product read transposed declines the 
     auto L2  = create_random_tensor<double>("L2", 100, 2);
     auto out = create_zero_tensor<double>("out", 100, 2);
 
-    auto mid_ref = create_zero_tensor<double>("mid_ref", 100, 100);
-    auto out_ref = create_zero_tensor<double>("out_ref", 100, 2);
-    reference_einsum("ij <- ik ; kj", 0.0, &mid_ref, 1.0, L0, L1);
-    reference_einsum("ij <- ki ; kj", 0.0, &out_ref, 1.0, mid_ref, L2);
+    auto const mid_ref = reference_einsum("ij <- ik ; kj", L0, L1);
+    auto const out_ref = reference_einsum("ij <- ki ; kj", mid_ref, L2);
 
     cg::Graph graph("cp_transposed_product");
     auto     &mid = graph.create_zero_tensor<double, 2>("mid", 100, 100);
@@ -219,9 +214,7 @@ TEST_CASE("ContractionPlanning - a running product read transposed declines the 
     CHECK(pass.chains_restructured() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++)
-        for (size_t jj = 0; jj < 2; jj++)
-            CHECK(out(ii, jj) == Catch::Approx(out_ref(ii, jj)).margin(1e-10));
+    CHECK_THAT(out, einsums::testing::close_to(out_ref));
 }
 
 TEST_CASE("ContractionPlanning - a permuted output keeps the chain analysis-only", "[ComputeGraph][Passes][CP]") {
@@ -261,10 +254,8 @@ TEST_CASE("ContractionPlanning - transposed OUTPUT is not folded into a straight
     auto T2 = create_zero_tensor<double>("T2", 100, 100);
 
     // Eager reference: T2[j,i] = sum_k T1[i,k] * C[k,j].
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 100);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    reference_einsum("ji <- ik ; kj", 0.0, &T2r, 1.0, T1r, C);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T2r = reference_einsum("ji <- ik ; kj", T1r, C);
 
     cg::Graph graph("cp_transposed_output");
     auto     &T1 = graph.create_zero_tensor<double, 2>("T1", 100, 100);
@@ -278,9 +269,7 @@ TEST_CASE("ContractionPlanning - transposed OUTPUT is not folded into a straight
     pass.run(graph);
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++)
-        for (size_t jj = 0; jj < 100; jj++)
-            CHECK(T2(ii, jj) == Catch::Approx(T2r(ii, jj)).margin(1e-8));
+    CHECK_THAT(T2, einsums::testing::close_to(T2r));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -300,14 +289,10 @@ TEST_CASE("ContractionPlanning - straight-line 4-GEMM chain restructured and cor
     auto E  = create_random_tensor<double>("E", 1, 100);
     auto T4 = create_zero_tensor<double>("T4", 100, 100);
 
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 100);
-    auto T3r = create_zero_tensor<double>("T3r", 100, 1);
-    auto T4r = create_zero_tensor<double>("T4r", 100, 100);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &T2r, 1.0, T1r, C);
-    reference_einsum("ij <- ik ; kj", 0.0, &T3r, 1.0, T2r, D);
-    reference_einsum("ij <- ik ; kj", 0.0, &T4r, 1.0, T3r, E);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T2r = reference_einsum("ij <- ik ; kj", T1r, C);
+    auto const T3r = reference_einsum("ij <- ik ; kj", T2r, D);
+    auto const T4r = reference_einsum("ij <- ik ; kj", T3r, E);
 
     cg::Graph graph("cp_straight");
     auto     &T1 = graph.create_zero_tensor<double, 2>("T1", 100, 100);
@@ -332,9 +317,7 @@ TEST_CASE("ContractionPlanning - straight-line 4-GEMM chain restructured and cor
     CHECK(count_kind(graph, cg::OpKind::Gemm) > 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++)
-        for (size_t jj = 0; jj < 100; jj++)
-            CHECK(T4(ii, jj) == Catch::Approx(T4r(ii, jj)).margin(1e-8));
+    CHECK_THAT(T4, einsums::testing::close_to(T4r));
 }
 
 TEST_CASE("ContractionPlanning - two dependent chains both restructure correctly", "[ComputeGraph][Passes][CP]") {
@@ -362,19 +345,12 @@ TEST_CASE("ContractionPlanning - two dependent chains both restructure correctly
     // chain 2 (X.G2.H2.I2) -> Y (100x1). Both left-to-right orders build a 100x100
     // intermediate and hit a 100^3 contraction that a cheaper parenthesization
     // avoids, so the DP folds BOTH.
-    auto X1r = create_zero_tensor<double>("X1r", 100, 100);
-    auto X2r = create_zero_tensor<double>("X2r", 100, 100);
-    auto Xr  = create_zero_tensor<double>("Xr", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &X1r, 1.0, A1, B1);
-    reference_einsum("ij <- ik ; kj", 0.0, &X2r, 1.0, X1r, C1);
-    reference_einsum("ij <- ik ; kj", 0.0, &Xr, 1.0, X2r, D1);
-    linear_algebra::scale(2.0, &Xr);
-    auto Y1r = create_zero_tensor<double>("Y1r", 100, 100);
-    auto Y2r = create_zero_tensor<double>("Y2r", 100, 100);
-    auto Yr  = create_zero_tensor<double>("Yr", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &Y1r, 1.0, Xr, G2);
-    reference_einsum("ij <- ik ; kj", 0.0, &Y2r, 1.0, Y1r, H2);
-    reference_einsum("ij <- ik ; kj", 0.0, &Yr, 1.0, Y2r, I2);
+    auto const X1r = reference_einsum("ij <- ik ; kj", A1, B1);
+    auto const X2r = reference_einsum("ij <- ik ; kj", X1r, C1);
+    auto const Xr  = reference_einsum("ij <- ik ; kj", 2.0, X2r, D1);
+    auto const Y1r = reference_einsum("ij <- ik ; kj", Xr, G2);
+    auto const Y2r = reference_einsum("ij <- ik ; kj", Y1r, H2);
+    auto const Yr  = reference_einsum("ij <- ik ; kj", Y2r, I2);
 
     cg::Graph graph("cp_two_dep_chains");
     auto     &X1 = graph.create_zero_tensor<double, 2>("X1", 100, 100);
@@ -400,8 +376,7 @@ TEST_CASE("ContractionPlanning - two dependent chains both restructure correctly
     CHECK(pass.chains_restructured() >= 2); // BOTH chains fold
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++)
-        CHECK(Y(ii, 0) == Catch::Approx(Yr(ii, 0)).margin(1e-8)); // corrupted by the stale-index bug
+    CHECK_THAT(Y, einsums::testing::close_to(Yr)); // corrupted by the stale-index bug
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -425,11 +400,8 @@ TEST_CASE("ContractionPlanning - interleaved node prevents chain recognition", "
     auto T1 = create_zero_tensor<double>("T1", 100, 100);
     auto T2 = create_zero_tensor<double>("T2", 100, 1);
 
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    linear_algebra::scale(0.5, &T1r);
-    reference_einsum("ij <- ik ; kj", 0.0, &T2r, 1.0, T1r, C);
+    auto const T1r = reference_einsum("ij <- ik ; kj", 0.5, A, B);
+    auto const T2r = reference_einsum("ij <- ik ; kj", T1r, C);
 
     cg::Graph graph("cp_interleaved");
     {
@@ -447,8 +419,7 @@ TEST_CASE("ContractionPlanning - interleaved node prevents chain recognition", "
     CHECK(pass.chains_restructured() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++)
-        CHECK(T2(ii, 0) == Catch::Approx(T2r(ii, 0)).margin(1e-8));
+    CHECK_THAT(T2, einsums::testing::close_to(T2r));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -468,10 +439,8 @@ TEST_CASE("ContractionPlanning - user-visible interior blocks restructuring", "[
     auto T1 = create_zero_tensor<double>("T1", 100, 100); // user-visible interior
     auto T2 = create_zero_tensor<double>("T2", 100, 1);
 
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &T2r, 1.0, T1r, C);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T2r = reference_einsum("ij <- ik ; kj", T1r, C);
 
     cg::Graph graph("cp_user_interior");
     {
@@ -485,10 +454,8 @@ TEST_CASE("ContractionPlanning - user-visible interior blocks restructuring", "[
     CHECK(pass.chains_restructured() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++) {
-        CHECK(T1(ii, 0) == Catch::Approx(T1r(ii, 0)).margin(1e-8)); // the interior write survived
-        CHECK(T2(ii, 0) == Catch::Approx(T2r(ii, 0)).margin(1e-8));
-    }
+    CHECK_THAT(T1, einsums::testing::close_to(T1r)); // the interior write survived
+    CHECK_THAT(T2, einsums::testing::close_to(T2r));
 }
 
 TEST_CASE("ContractionPlanning - a leaf that is an earlier interior blocks the fold", "[ComputeGraph][Passes][CP]") {
@@ -506,12 +473,9 @@ TEST_CASE("ContractionPlanning - a leaf that is an earlier interior blocks the f
     auto C   = create_random_tensor<double>("C", 100, 100);
     auto out = create_zero_tensor<double>("out", 100, 100);
 
-    auto T0r  = create_zero_tensor<double>("T0r", 100, 100);
-    auto T1r  = create_zero_tensor<double>("T1r", 100, 100);
-    auto outr = create_zero_tensor<double>("outr", 100, 100);
-    reference_einsum("ij <- ik ; kj", 0.0, &T0r, 1.0, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, T0r, C);
-    reference_einsum("ij <- ik ; kj", 0.0, &outr, 1.0, T1r, T0r);
+    auto const T0r  = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T1r  = reference_einsum("ij <- ik ; kj", T0r, C);
+    auto const outr = reference_einsum("ij <- ik ; kj", T1r, T0r);
 
     cg::Graph graph("cp_leaf_is_interior");
     auto     &T0 = graph.create_zero_tensor<double, 2>("T0", 100, 100);
@@ -531,12 +495,10 @@ TEST_CASE("ContractionPlanning - a leaf that is an earlier interior blocks the f
 
     graph.execute();
 
+    CHECK_THAT(out, einsums::testing::close_to(outr));
     double ref_norm = 0.0;
-    for (size_t ii = 0; ii < 100; ii++) {
-        for (size_t jj = 0; jj < 100; jj++) {
-            ref_norm += std::abs(outr(ii, jj));
-            CHECK(out(ii, jj) == Catch::Approx(outr(ii, jj)).margin(1e-8));
-        }
+    for (size_t n = 0; n < 100 * 100; n++) {
+        ref_norm += std::abs(outr.impl().data()[n]);
     }
     REQUIRE(ref_norm > 1e-8);
 }
@@ -579,16 +541,13 @@ TEST_CASE("ContractionPlanning - runtime-rank chain is restructured", "[ComputeG
 
     // Reference on the fixed-rank originals (compile-time Indices einsum needs
     // static rank, so it can't take a RuntimeTensor directly).
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A_t, B_t);
-    reference_einsum("ij <- ik ; kj", 0.0, &T2r, 1.0, T1r, C_t);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A_t, B_t);
+    auto const T2r = reference_einsum("ij <- ik ; kj", T1r, C_t);
 
+    CHECK_THAT(T2, einsums::testing::close_to(T2r));
     double ref_norm = 0.0;
-    for (size_t ii = 0; ii < 100; ii++) {
-        std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), 0};
-        ref_norm += std::abs(T2r(ii, 0));
-        CHECK(T2(idx) == Catch::Approx(T2r(ii, 0)).margin(1e-8));
+    for (size_t n = 0; n < 100; n++) {
+        ref_norm += std::abs(T2r.impl().data()[n]);
     }
     REQUIRE(ref_norm > 1e-8);
 }
@@ -621,15 +580,10 @@ TEST_CASE("ContractionPlanning - user-visible runtime interior still blocks the 
 
     graph.execute();
 
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A_t, B_t);
-    reference_einsum("ij <- ik ; kj", 0.0, &T2r, 1.0, T1r, C_t);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A_t, B_t);
+    auto const T2r = reference_einsum("ij <- ik ; kj", T1r, C_t);
 
-    for (size_t ii = 0; ii < 100; ii++) {
-        std::vector<ptrdiff_t> const idx{static_cast<ptrdiff_t>(ii), 0};
-        CHECK(T2(idx) == Catch::Approx(T2r(ii, 0)).margin(1e-8));
-    }
+    CHECK_THAT(T2, einsums::testing::close_to(T2r));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -647,14 +601,10 @@ TEST_CASE("ContractionPlanning - second run is a no-op", "[ComputeGraph][Passes]
     auto E  = create_random_tensor<double>("E", 1, 100);
     auto T4 = create_zero_tensor<double>("T4", 100, 100);
 
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T2r = create_zero_tensor<double>("T2r", 100, 100);
-    auto T3r = create_zero_tensor<double>("T3r", 100, 1);
-    auto T4r = create_zero_tensor<double>("T4r", 100, 100);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &T2r, 1.0, T1r, C);
-    reference_einsum("ij <- ik ; kj", 0.0, &T3r, 1.0, T2r, D);
-    reference_einsum("ij <- ik ; kj", 0.0, &T4r, 1.0, T3r, E);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T2r = reference_einsum("ij <- ik ; kj", T1r, C);
+    auto const T3r = reference_einsum("ij <- ik ; kj", T2r, D);
+    auto const T4r = reference_einsum("ij <- ik ; kj", T3r, E);
 
     cg::Graph graph("cp_idempotent");
     auto     &T1 = graph.create_zero_tensor<double, 2>("T1", 100, 100);
@@ -687,9 +637,7 @@ TEST_CASE("ContractionPlanning - second run is a no-op", "[ComputeGraph][Passes]
     CHECK(count_kind(graph, cg::OpKind::Materialize) == materialize_after_first);
 
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++)
-        for (size_t jj = 0; jj < 100; jj++)
-            CHECK(T4(ii, jj) == Catch::Approx(T4r(ii, jj)).margin(1e-8));
+    CHECK_THAT(T4, einsums::testing::close_to(T4r));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -800,10 +748,8 @@ TEST_CASE("ContractionPlanning - a restructured chain carries its prefactors", "
     auto             C = create_random_tensor<double>("C", 1, n);
     auto             R = create_zero_tensor<double>("R", n, n);
 
-    auto T1r = create_zero_tensor<double>("T1r", n, n);
-    auto Rr  = create_zero_tensor<double>("Rr", n, n);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 0.5, B, C);
-    reference_einsum("ij <- ik ; kj", 0.0, &Rr, -2.0, T1r, A);
+    auto const T1r = reference_einsum("ij <- ik ; kj", 0.5, B, C);
+    auto const Rr  = reference_einsum("ij <- ik ; kj", -2.0, T1r, A);
 
     cg::Graph g("cp_prefactors");
     auto     &T1 = g.create_zero_tensor<double, 2>("T1", n, n);
@@ -818,19 +764,14 @@ TEST_CASE("ContractionPlanning - a restructured chain carries its prefactors", "
     REQUIRE(pass.chains_restructured() == 1);
     g.execute();
 
-    // Norm-relative, not element-wise. The re-bracketing sums the same products in a different
-    // order, so an element where they cancel agrees to a few ulps of the TERMS and to nothing at
-    // all of itself; an element-wise relative bound there measures the cancellation rather than
-    // the rewrite, and does it on whichever element happened to come out smallest.
-    double error = 0.0;
+    // The re-bracketing sums the same products in a different order, so an element where they
+    // cancel agrees to a few ulps of the TERMS and to nothing at all of itself. The reference's
+    // bound is per element and set by the terms, which holds for any bracketing.
+    CHECK_THAT(R, einsums::testing::close_to(Rr));
     double scale = 0.0;
-    for (size_t r = 0; r < n; r++) {
-        for (size_t c = 0; c < n; c++) {
-            error += (R(r, c) - Rr(r, c)) * (R(r, c) - Rr(r, c));
-            scale += Rr(r, c) * Rr(r, c);
-        }
+    for (size_t e = 0; e < n * n; e++) {
+        scale += std::norm(Rr.impl().data()[e]);
     }
-    CHECK(std::sqrt(error) <= 1e-12 * std::sqrt(scale));
     // And the prefactor itself, which is the discrete claim: a dropped one is off by a FACTOR,
     // four orders above any bound a re-association needs.
     CHECK(std::sqrt(scale) > 0.0);
@@ -913,8 +854,7 @@ TEST_CASE("ContractionPlanning - an interior a loop body reads blocks the fold",
     auto D  = create_zero_tensor<double>("D", 100, 100);
     auto T2 = create_zero_tensor<double>("T2", 100, 1);
 
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A, B);
 
     cg::Graph graph("cp_interior_read_in_body");
     auto     &T1 = graph.declare_runtime_tensor<double>("T1", {100, 100}, /*intermediate=*/true);
@@ -937,9 +877,7 @@ TEST_CASE("ContractionPlanning - an interior a loop body reads blocks the fold",
     manager.add(std::make_shared<cg::passes::Materialization>());
     graph.apply(manager);
     graph.execute();
-    for (size_t ii = 0; ii < 100; ii++) {
-        CHECK(D(ii, 0) == Catch::Approx(T1r(ii, 0)).margin(1e-8));
-    }
+    CHECK_THAT(D, einsums::testing::close_to(T1r));
 }
 
 TEST_CASE("ContractionPlanning - a chain with operands of different element types is left alone",
@@ -965,15 +903,9 @@ TEST_CASE("ContractionPlanning - a chain with operands of different element type
         pass.run(graph);
         graph.execute();
 
-        auto mid_ref = create_zero_tensor<double>("mid_ref", 100, 100);
-        auto ref     = create_zero_tensor<double>("ref", 100, 2);
-        reference_einsum("ij <- ik ; kj", 0.0, &mid_ref, 1.0, L0, L1);
-        reference_einsum("il <- ij ; jl", 0.0, &ref, 1.0, mid_ref, L2);
-        for (size_t ii = 0; ii < 100; ii++) {
-            for (size_t jj = 0; jj < 2; jj++) {
-                CHECK(out(ii, jj) == Catch::Approx(ref(ii, jj)).margin(1e-10));
-            }
-        }
+        auto const mid_ref = reference_einsum("ij <- ik ; kj", L0, L1);
+        auto const ref     = reference_einsum("il <- ij ; jl", mid_ref, L2);
+        CHECK_THAT(out, einsums::testing::close_to(ref));
         return pass.chains_restructured();
     };
 
@@ -990,12 +922,9 @@ TEST_CASE("ContractionPlanning - a chain ending in a permutation operator keeps 
     auto E  = create_random_tensor<double>("E", 1, 100);
     auto T4 = create_zero_tensor<double>("T4", 100, 100);
 
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto T3r = create_zero_tensor<double>("T3r", 100, 1);
-    auto T4r = create_zero_tensor<double>("T4r", 100, 100);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &T3r, 1.0, T1r, D);
-    reference_einsum("ij <- ik ; kj", 0.0, &T4r, 1.0, T3r, E);
+    auto const T1r = reference_einsum("ij <- ik ; kj", A, B);
+    auto const T3r = reference_einsum("ij <- ik ; kj", T1r, D);
+    auto const T4r = reference_einsum("ij <- ik ; kj", T3r, E);
 
     cg::Graph graph("cp_operator");
     auto     &T1 = graph.create_zero_tensor<double, 2>("T1", 100, 100);
@@ -1011,12 +940,7 @@ TEST_CASE("ContractionPlanning - a chain ending in a permutation operator keeps 
     pass.run(graph);
     graph.execute();
 
-    for (size_t i = 0; i < 100; i++) {
-        for (size_t j = 0; j < 100; j++) {
-            double const want = T4r(i, j) - T4r(j, i);
-            REQUIRE(std::abs(T4(i, j) - want) <= 1e-9 * (1.0 + std::abs(want)));
-        }
-    }
+    einsums::testing::require_tensors_close(T4, reference_permute("ij <- ji", 1.0, T4r, -1.0, T4r)); // P(i/j): T4r - T4r^T
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1038,10 +962,8 @@ TEST_CASE("ContractionPlanning - a chain over views restructures and reads each 
         A(i, 0) = BigA(i + 3, 2);
         B(0, i) = BigB(1, i + 1);
     }
-    auto T1r = create_zero_tensor<double>("T1r", 100, 100);
-    auto Dr  = create_zero_tensor<double>("Dr", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &T1r, 1.0, A, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &Dr, 1.0, T1r, E);
+    auto const T1r       = reference_einsum("ij <- ik ; kj", A, B);
+    auto const Dr        = reference_einsum("ij <- ik ; kj", T1r, E);
     auto const untouched = BigD(0, 1);
 
     cg::Graph graph("cp_views");
@@ -1060,9 +982,7 @@ TEST_CASE("ContractionPlanning - a chain over views restructures and reads each 
     CHECK(pass.chains_restructured() == 1);
 
     graph.execute();
-    for (size_t i = 0; i < 100; i++) {
-        CHECK(BigD(i + 4, 0) == Catch::Approx(Dr(i, 0)).margin(1e-10));
-    }
+    einsums::testing::require_tensors_close(BigD(Range{4, 104}, Range{0, 1}), Dr);
     CHECK(BigD(0, 1) == untouched);
 }
 
@@ -1080,10 +1000,8 @@ TEST_CASE("ContractionPlanning - a chain that writes one of its own leaves is no
     for (size_t i = 0; i < 100; i++) {
         A0(i, 0) = P(i + alias, 0);
     }
-    auto Tr = create_zero_tensor<double>("Tr", 100, 100);
-    auto Rr = create_zero_tensor<double>("Rr", 100, 1);
-    reference_einsum("ij <- ik ; kj", 0.0, &Tr, 1.0, A0, B);
-    reference_einsum("ij <- ik ; kj", 0.0, &Rr, 1.0, Tr, L);
+    auto const Tr = reference_einsum("ij <- ik ; kj", A0, B);
+    auto const Rr = reference_einsum("ij <- ik ; kj", Tr, L);
 
     auto      A = A0;
     cg::Graph graph("cp_writes_its_leaf");
@@ -1106,8 +1024,9 @@ TEST_CASE("ContractionPlanning - a chain that writes one of its own leaves is no
     CHECK(pass.chains_restructured() == 0);
 
     graph.execute();
-    for (size_t i = 0; i < 100; i++) {
-        double const got = alias == 0 ? A(i, 0) : P(i, 0);
-        CHECK(got == Catch::Approx(Rr(i, 0)).margin(1e-10));
+    if (alias == 0) {
+        einsums::testing::require_tensors_close(A(Range{0, 100}, Range{0, 1}), Rr);
+    } else {
+        einsums::testing::require_tensors_close(P(Range{0, 100}, Range{0, 1}), Rr);
     }
 }
