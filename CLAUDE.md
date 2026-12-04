@@ -172,8 +172,12 @@ einsums_add_python_unit_test("Modules.<M>" Name SCRIPT test_name_python.py)
   There is no `tests/regressions/` tier and adding one back would be a mistake: a guard that sits beside the component's other invariants is read by the next person about to violate it, and a guard filed by why it was written is not.
   Name the defect in a comment so the case says what it defends, and prefer a deterministic construction over the input that happened to expose it, since a guard that reproduces one run in nine hundred is not a guard.
 - `einsums.testing` provides `ALL_DTYPES`/`REAL_DTYPES`/`COMPLEX_DTYPES`, `tolerance_for`, `assert_close`; prefer parametrizing over `ALL_DTYPES` (float64-only graph tests have hidden real bugs).
-- C++ expected values come from `einsums::testing::reference_einsum(spec, c_pf, &C, ab_pf, A, B)` and `reference_permute(spec, beta, &C, alpha, A)`.
-  They enumerate every index assignment, so keep the tensors small; compare against them to a tolerance, not bitwise.
+- C++ expected values come from `einsums::testing::reference_einsum(spec, [c_pf, C0,] [ab_pf,] A, B)` and `reference_permute(spec, [beta, C0, alpha,] A)`.
+  They return a `ReferenceResult` that carries each element's rounding bound; compare with `require_tensors_close(got, ref)` or `CHECK_THAT(got, close_to(ref))`, never with a hand tolerance (the overloads that take one are deleted for references).
+  A multi-step expected value is a chain: pass a `ReferenceResult` as C0 or as an operand, use `reference_of(x)` for a tensor's exact starting values, and `reference_accumulated(r, n)` for n repeated additions.
+  `to_tensor<T>(name)` materializes a reference to feed a hand computation, and `block(start, extents)` cuts out one tile.
+  When the arithmetic is coarser than the result (two floats contracted into a double), name it: `require_tensors_close<float>(got, ref)`.
+  They enumerate every index assignment, so keep the tensors small.
 - Zero-extent inputs are valid: empty BLAS/LAPACK calls are quick-return no-ops (never let `lwork`-style workspace formulas hit zero) and empty contractions still scale C by its prefactor.
 
 ### CMake Options

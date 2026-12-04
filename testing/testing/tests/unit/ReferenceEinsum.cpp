@@ -39,28 +39,15 @@ T prefactor(double re, double im) {
     }
 }
 
-template <typename TensorType>
-void check_same(TensorType const &got, TensorType const &want) {
-    REQUIRE(got.size() == want.size());
-    double magnitude = 0.0;
-    for (size_t n = 0; n < want.size(); ++n)
-        magnitude = std::max(magnitude, static_cast<double>(std::abs(want.data()[n])));
-    for (size_t n = 0; n < want.size(); ++n) {
-        CAPTURE(n);
-        CHECK_THAT(got.data()[n], einsums::CheckWithinMagnitude(want.data()[n], magnitude));
-    }
-}
-
 /// Run the templated engine and the reference on the same operands and prefactors, and compare.
 template <typename T, bool ConjA = false, typename CIdx, typename CT, typename AIdx, typename AT, typename BIdx, typename BT>
 void agree(std::string_view spec, CIdx const &c_idx, CT C, AIdx const &a_idx, AT const &A, BIdx const &b_idx, BT const &B) {
     CAPTURE(spec);
-    auto    expected = C; // deep copy: both start from the same C, which c_pf must scale
-    T const c_pf     = prefactor<T>(0.5, 0.25);
-    T const ab_pf    = prefactor<T>(1.5, -0.75);
+    T const    c_pf     = prefactor<T>(0.5, 0.25);
+    T const    ab_pf    = prefactor<T>(1.5, -0.75);
+    auto const expected = reference_einsum(spec, c_pf, C, ab_pf, A, B, ConjA, false); // from C before the engine writes it
     einsums::tensor_algebra::einsum<ConjA, false>(c_pf, c_idx, &C, ab_pf, a_idx, A, b_idx, B);
-    reference_einsum(spec, c_pf, &expected, ab_pf, A, B, ConjA, false);
-    check_same(C, expected);
+    CHECK_THAT(C, einsums::testing::close_to(expected));
 }
 
 } // namespace
@@ -92,13 +79,14 @@ TEST_CASE("reference einsum - spec grammar", "[Testing][ReferenceEinsum]") {
 }
 
 TEST_CASE("reference einsum - operands must match the spec", "[Testing][ReferenceEinsum]") {
-    auto A = einsums::create_random_tensor<double>("A", 3, 4);
-    auto B = einsums::create_random_tensor<double>("B", 4, 5);
-    auto C = einsums::create_zero_tensor<double>("C", 3, 5);
+    auto A  = einsums::create_random_tensor<double>("A", 3, 4);
+    auto B  = einsums::create_random_tensor<double>("B", 4, 5);
+    auto C0 = einsums::create_zero_tensor<double>("C0", 3, 4);
 
-    CHECK_THROWS_AS(reference_einsum("ij <- ikl ; kj", &C, A, B), einsums::RankError);
-    CHECK_THROWS_AS(reference_einsum("ij <- ik ; jk", &C, A, B), einsums::DimensionError); // k is 4 in A, 5 in B
-    CHECK_THROWS_AS(reference_einsum("iq <- ik ; kj", &C, A, B), std::invalid_argument);   // q is in neither input
+    CHECK_THROWS_AS(reference_einsum("ij <- ikl ; kj", A, B), einsums::RankError);
+    CHECK_THROWS_AS(reference_einsum("ij <- ik ; jk", A, B), einsums::DimensionError);               // k is 4 in A, 5 in B
+    CHECK_THROWS_AS(reference_einsum("iq <- ik ; kj", A, B), std::invalid_argument);                 // q is in neither input
+    CHECK_THROWS_AS(reference_einsum("ij <- ik ; kj", 1.0, C0, 1.0, A, B), einsums::DimensionError); // C0 is 3x4, C is 3x5
 }
 
 // ── Worked by hand ──────────────────────────────────────────────────────────
@@ -132,8 +120,7 @@ TEST_CASE("reference einsum - small cases worked by hand", "[Testing][ReferenceE
         auto const B = matrix(5, 6, 7, 8);
         for (auto spec : {"ij <- ik ; kj", "ik;kj->ij", "p,q <- p,r ; r,q"}) {
             CAPTURE(spec);
-            auto C = einsums::create_zero_tensor<double>("C", 2, 2);
-            reference_einsum(spec, &C, A, B);
+            auto const C = reference_einsum(spec, A, B).to_tensor<einsums::Tensor<double, 2>>("C");
             CHECK(C(0, 0) == 19);
             CHECK(C(0, 1) == 22);
             CHECK(C(1, 0) == 43);
@@ -143,48 +130,44 @@ TEST_CASE("reference einsum - small cases worked by hand", "[Testing][ReferenceE
 
     SECTION("a repeated letter takes the diagonal") {
         auto const b = vector({10, 100});
-        auto       C = einsums::create_zero_tensor<double>("C", 2);
-        reference_einsum("i <- ii ; i", &C, A, b);
+        auto const C = reference_einsum("i <- ii ; i", A, b).to_tensor<einsums::Tensor<double, 1>>("C");
         CHECK(C(0) == 10);  // A(0,0) * b(0)
         CHECK(C(1) == 400); // A(1,1) * b(1)
     }
 
     SECTION("a letter in one input alone is summed over that input") {
         auto const b = vector({10, 100});
-        auto       C = einsums::create_zero_tensor<double>("C", 2);
-        reference_einsum("i <- ij ; i", &C, A, b);
+        auto const C = reference_einsum("i <- ij ; i", A, b).to_tensor<einsums::Tensor<double, 1>>("C");
         CHECK(C(0) == 30);  // (1 + 2) * 10
         CHECK(C(1) == 700); // (3 + 4) * 100
     }
 
-    SECTION("no output letters writes one element") {
+    SECTION("no output letters gives one element") {
         auto const x = vector({1, 2, 3});
         auto const y = vector({4, 5, 6});
-        auto       d = einsums::create_zero_tensor<double>("d", 1);
-        reference_einsum(" <- i ; i", &d, x, y);
-        CHECK(d(0) == 32);
+        auto const d = reference_einsum(" <- i ; i", x, y);
+        REQUIRE(d.rank() == 0);
+        CHECK(d.impl().data()[0] == 32);
     }
 
     SECTION("an empty sum still scales C, once") {
         auto const E = einsums::create_zero_tensor<double>("E", 2, 0);
         auto const F = einsums::create_zero_tensor<double>("F", 0, 2);
-        auto       C = matrix(1, 2, 3, 4);
-        reference_einsum("ij <- ik ; kj", 2.0, &C, 1.0, E, F);
+        auto const C = reference_einsum("ij <- ik ; kj", 2.0, matrix(1, 2, 3, 4), 1.0, E, F).to_tensor<einsums::Tensor<double, 2>>("C");
         CHECK(C(0, 0) == 2);
         CHECK(C(1, 1) == 8);
     }
 
-    SECTION("c_pf == 0 overwrites C without reading it") {
-        auto C = matrix(std::numeric_limits<double>::quiet_NaN(), 0, 0, 0);
-        reference_einsum("ij <- ik ; kj", 0.0, &C, 1.0, A, matrix(1, 0, 0, 1));
+    SECTION("c_pf == 0 ignores C0") {
+        auto const C0 = matrix(std::numeric_limits<double>::quiet_NaN(), 0, 0, 0);
+        auto const C  = reference_einsum("ij <- ik ; kj", 0.0, C0, 1.0, A, matrix(1, 0, 0, 1)).to_tensor<einsums::Tensor<double, 2>>("C");
         CHECK(C(0, 0) == 1);
     }
 
     SECTION("a repeated output letter writes the diagonal, after scaling all of C") {
         auto const x = vector({2, 3});
         auto const y = vector({5, 7});
-        auto       C = matrix(1, 1, 1, 1);
-        reference_einsum("ii <- i ; i", 10.0, &C, 1.0, x, y);
+        auto const C = reference_einsum("ii <- i ; i", 10.0, matrix(1, 1, 1, 1), 1.0, x, y).to_tensor<einsums::Tensor<double, 2>>("C");
         CHECK(C(0, 0) == 10 + 2 * 5);
         CHECK(C(1, 1) == 10 + 3 * 7);
         CHECK(C(0, 1) == 10);
@@ -192,14 +175,13 @@ TEST_CASE("reference einsum - small cases worked by hand", "[Testing][ReferenceE
     }
 
     SECTION("conjugation") {
-        using Z = std::complex<double>;
-        auto a  = einsums::create_zero_tensor<Z>("a", 1);
-        auto b  = einsums::create_zero_tensor<Z>("b", 1);
-        auto d  = einsums::create_zero_tensor<Z>("d", 1);
-        a(0)    = Z{1, 2};
-        b(0)    = Z{3, 0};
-        reference_einsum(" <- i ; i", Z{0}, &d, Z{1}, a, b, /*conj_a=*/true);
-        CHECK(d(0) == Z{3, -6});
+        using Z      = std::complex<double>;
+        auto a       = einsums::create_zero_tensor<Z>("a", 1);
+        auto b       = einsums::create_zero_tensor<Z>("b", 1);
+        a(0)         = Z{1, 2};
+        b(0)         = Z{3, 0};
+        auto const d = reference_einsum(" <- i ; i", Z{1}, a, b, /*conj_a=*/true);
+        CHECK(d.impl().data()[0] == Z{3, -6});
     }
 }
 
@@ -306,8 +288,7 @@ TEST_CASE("reference permute - worked by hand, and its contract", "[Testing][Ref
     SECTION("a transpose, in both spellings") {
         for (auto spec : {"ji <- ij", "ij -> ji"}) {
             CAPTURE(spec);
-            auto C = einsums::create_zero_tensor<double>("C", 3, 2);
-            reference_permute(spec, 0.0, &C, 1.0, A);
+            auto const C = reference_permute(spec, A).to_tensor<einsums::Tensor<double, 2>>("C");
             CHECK(C(0, 1) == 4);
             CHECK(C(2, 0) == 3);
             CHECK(C(1, 1) == 5);
@@ -315,41 +296,38 @@ TEST_CASE("reference permute - worked by hand, and its contract", "[Testing][Ref
     }
 
     SECTION("prefactors") {
-        auto C = einsums::create_zero_tensor<double>("C", 3, 2);
-        C.set_all(10.0);
-        reference_permute("ji <- ij", 0.5, &C, 2.0, A);
+        auto C0 = einsums::create_zero_tensor<double>("C0", 3, 2);
+        C0.set_all(10.0);
+        auto const C = reference_permute("ji <- ij", 0.5, C0, 2.0, A).to_tensor<einsums::Tensor<double, 2>>("C");
         CHECK(C(2, 1) == 0.5 * 10.0 + 2.0 * 6.0);
     }
 
-    SECTION("beta == 0 overwrites C without reading it") {
-        auto C = einsums::create_zero_tensor<double>("C", 3, 2);
-        C.set_all(std::numeric_limits<double>::quiet_NaN());
-        reference_permute("ji <- ij", 0.0, &C, 1.0, A);
+    SECTION("beta == 0 ignores C0") {
+        auto C0 = einsums::create_zero_tensor<double>("C0", 3, 2);
+        C0.set_all(std::numeric_limits<double>::quiet_NaN());
+        auto const C = reference_permute("ji <- ij", 0.0, C0, 1.0, A).to_tensor<einsums::Tensor<double, 2>>("C");
         CHECK(C(0, 0) == 1);
     }
 
     SECTION("a cyclic rank-3 permutation") {
-        auto T = einsums::create_random_tensor<double>("T", 2, 3, 4);
-        auto C = einsums::create_zero_tensor<double>("C", 4, 2, 3);
-        reference_permute("kij <- ijk", 0.0, &C, 1.0, T);
+        auto       T = einsums::create_random_tensor<double>("T", 2, 3, 4);
+        auto const C = reference_permute("kij <- ijk", T).to_tensor<einsums::Tensor<double, 3>>("C");
         CHECK(C(3, 1, 2) == T(1, 2, 3));
         CHECK(C(0, 0, 1) == T(0, 1, 0));
     }
 
     SECTION("an empty operand") {
-        auto E  = einsums::create_zero_tensor<double>("E", 0, 3);
-        auto CE = einsums::create_zero_tensor<double>("CE", 3, 0);
-        CHECK_NOTHROW(reference_permute("ji <- ij", 0.0, &CE, 1.0, E));
+        auto const E = einsums::create_zero_tensor<double>("E", 0, 3);
+        CHECK(reference_permute("ji <- ij", E).dims() == std::vector<size_t>{3, 0});
     }
 
     SECTION("the contract") {
-        auto C  = einsums::create_zero_tensor<double>("C", 3, 2);
-        auto C3 = einsums::create_zero_tensor<double>("C3", 3, 2, 1);
-        CHECK_THROWS_AS(reference_permute("ji ; ij", 0.0, &C, 1.0, A), std::invalid_argument);    // no arrow
-        CHECK_THROWS_AS(reference_permute("jk <- ij", 0.0, &C, 1.0, A), std::invalid_argument);   // k only in C
-        CHECK_THROWS_AS(reference_permute("jj <- ij", 0.0, &C, 1.0, A), std::invalid_argument);   // repeated letter
-        CHECK_THROWS_AS(reference_permute("ij <- ij", 0.0, &C, 1.0, A), einsums::DimensionError); // C is 3x2, A is 2x3
-        CHECK_THROWS_AS(reference_permute("jik <- ij", 0.0, &C3, 1.0, A), einsums::RankError);    // three letters, two axes of A
+        auto const C0 = einsums::create_zero_tensor<double>("C0", 3, 2);
+        CHECK_THROWS_AS(reference_permute("ji ; ij", A), std::invalid_argument);                  // no arrow
+        CHECK_THROWS_AS(reference_permute("jk <- ij", A), std::invalid_argument);                 // k only in C
+        CHECK_THROWS_AS(reference_permute("jj <- ij", A), std::invalid_argument);                 // repeated letter
+        CHECK_THROWS_AS(reference_permute("ij <- ij", 1.0, C0, 1.0, A), einsums::DimensionError); // C0 is 3x2, C is 2x3
+        CHECK_THROWS_AS(reference_permute("jik <- ijk", A), einsums::RankError);                  // three letters, two axes of A
     }
 }
 
@@ -363,12 +341,11 @@ TEMPLATE_TEST_CASE("reference permute - agrees with the typed permute", "[Testin
     bool const rows  = GENERATE(false, true);
     CAPTURE(rows);
 
-    auto A        = einsums::create_random_tensor<T>(rows, "A", 2, 3, 4);
-    auto C        = einsums::create_random_tensor<T>(rows, "C", 4, 2, 3);
-    auto expected = C;
+    auto       A        = einsums::create_random_tensor<T>(rows, "A", 2, 3, 4);
+    auto       C        = einsums::create_random_tensor<T>(rows, "C", 4, 2, 3);
+    auto const expected = reference_permute("kij <- ijk", beta, C, alpha, A); // from C before the permute writes it
     einsums::tensor_algebra::permute(beta, Indices{k, i, j}, &C, alpha, Indices{i, j, k}, A);
-    reference_permute("kij <- ijk", beta, &expected, alpha, A);
-    check_same(C, expected);
+    CHECK_THAT(C, einsums::testing::close_to(expected));
 }
 
 // ── Mixed precision ─────────────────────────────────────────────────────────
@@ -381,18 +358,15 @@ template <typename TC, typename TA, typename TB>
 void agree_mixed() {
     using namespace einsums::index;
     using einsums::Indices;
-    auto const A        = einsums::create_random_tensor<TA>("A", 4, 5);
-    auto const B        = einsums::create_random_tensor<TB>("B", 5, 3);
-    auto       C        = einsums::create_random_tensor<TC>("C", 4, 3);
-    auto       expected = C;
+    auto const A = einsums::create_random_tensor<TA>("A", 4, 5);
+    auto const B = einsums::create_random_tensor<TB>("B", 5, 3);
+    auto       C = einsums::create_random_tensor<TC>("C", 4, 3);
 
     // The templated engine takes both prefactors as one type; 0.5 and 1.5 are exact in all four.
+    auto const expected = reference_einsum("ij <- ik ; kj", 0.5, C, 1.5, A, B);
     einsums::tensor_algebra::einsum(TC{0.5}, Indices{i, j}, &C, TC{1.5}, Indices{i, k}, A, Indices{k, j}, B);
-    reference_einsum("ij <- ik ; kj", TC{0.5}, &expected, 1.5, A, B);
-    for (size_t n = 0; n < C.size(); ++n) {
-        CAPTURE(n);
-        CHECK(std::abs(C.data()[n] - expected.data()[n]) <= 1.0e-5 * (1.0 + std::abs(expected.data()[n])));
-    }
+    // Two floats contract in float even into a double C, so the bound is float's.
+    einsums::testing::require_tensors_close<einsums::testing::detail::AccumulatorT<TA, TB>>(C, expected);
 }
 
 } // namespace
@@ -422,21 +396,35 @@ TEST_CASE("reference einsum - complex<float> times double", "[Testing][Reference
     static_assert(std::is_same_v<einsums::testing::detail::AccumulatorT<cf, double>, cd>);
     static_assert(std::is_same_v<einsums::testing::detail::AccumulatorT<double, cf>, cd>);
 
-    auto a = einsums::create_zero_tensor<cf>("a", 2);
-    auto b = einsums::create_zero_tensor<double>("b", 2);
-    auto c = einsums::create_zero_tensor<cd>("c", 1);
-    a(0)   = cf{1.0f, 2.0f};
-    a(1)   = cf{3.0f, -1.0f};
-    b(0)   = 1.0 / 3.0; // not representable in float: a float accumulator would round it
-    b(1)   = 2.0;
-    reference_einsum(" <- i ; i", &c, a, b);
-    CHECK(c(0).real() == Catch::Approx(1.0 / 3.0 + 6.0).epsilon(1e-15));
-    CHECK(c(0).imag() == Catch::Approx(2.0 / 3.0 - 2.0).epsilon(1e-15));
+    auto a       = einsums::create_zero_tensor<cf>("a", 2);
+    auto b       = einsums::create_zero_tensor<double>("b", 2);
+    a(0)         = cf{1.0f, 2.0f};
+    a(1)         = cf{3.0f, -1.0f};
+    b(0)         = 1.0 / 3.0; // not representable in float: a float accumulator would round it
+    b(1)         = 2.0;
+    auto const c = reference_einsum(" <- i ; i", a, b);
+    static_assert(std::is_same_v<typename std::remove_cvref_t<decltype(c)>::ValueType, cd>);
+    CHECK(c.impl().data()[0].real() == Catch::Approx(1.0 / 3.0 + 6.0).epsilon(1e-15));
+    CHECK(c.impl().data()[0].imag() == Catch::Approx(2.0 / 3.0 - 2.0).epsilon(1e-15));
 }
 
 namespace {
 
-// |X|, element by element, for checking a reference's magnitudes against the out-parameter oracle.
+// X Y, by three nested loops: the expected values for the reference's own checks, which cannot
+// take them from the reference.
+einsums::Tensor<double, 2> matmul(einsums::Tensor<double, 2> const &x, einsums::Tensor<double, 2> const &y) {
+    auto out = einsums::create_zero_tensor<double>("xy", x.dim(0), y.dim(1));
+    for (size_t i = 0; i < x.dim(0); ++i) {
+        for (size_t j = 0; j < y.dim(1); ++j) {
+            for (size_t k = 0; k < x.dim(1); ++k) {
+                out(i, j) += x(i, k) * y(k, j);
+            }
+        }
+    }
+    return out;
+}
+
+// |X|, element by element, for checking a reference's magnitudes.
 template <typename T>
 einsums::Tensor<double, 2> absolute(einsums::Tensor<T, 2> const &x) {
     einsums::Tensor<double, 2> out("abs", x.dim(0), x.dim(1));
@@ -470,37 +458,29 @@ TEST_CASE("reference einsum - the returning form carries values, magnitudes and 
     auto const       B = einsums::create_random_tensor<double>("B", n, n);
 
     SECTION("one contraction") {
-        auto const ref   = reference_einsum("ij <- ik ; kj", A, B);
-        auto       value = einsums::create_zero_tensor<double>("v", n, n);
-        auto       mag   = einsums::create_zero_tensor<double>("m", n, n);
-        reference_einsum("ij <- ik ; kj", &value, A, B);
-        reference_einsum("ij <- ik ; kj", &mag, absolute(A), absolute(B));
-        check_matches(ref, value, mag);
+        auto const ref = reference_einsum("ij <- ik ; kj", A, B);
+        check_matches(ref, matmul(A, B), matmul(absolute(A), absolute(B)));
         CHECK(ref.terms() == n + 1); // n products, one rounding to store
     }
 
     SECTION("a chain carries magnitudes and adds term counts") {
         auto const first = reference_einsum("ij <- ik ; kj", A, B);
         auto const ref   = reference_einsum("ij <- ik ; kj", first, B);
-        auto       ab    = einsums::create_zero_tensor<double>("ab", n, n);
-        auto       value = einsums::create_zero_tensor<double>("v", n, n);
-        auto       mab   = einsums::create_zero_tensor<double>("mab", n, n);
-        auto       mag   = einsums::create_zero_tensor<double>("m", n, n);
-        reference_einsum("ij <- ik ; kj", &ab, A, B);
-        reference_einsum("ij <- ik ; kj", &value, ab, B);
-        reference_einsum("ij <- ik ; kj", &mab, absolute(A), absolute(B));
-        reference_einsum("ij <- ik ; kj", &mag, mab, absolute(B));
-        check_matches(ref, value, mag);
+        check_matches(ref, matmul(matmul(A, B), B), matmul(matmul(absolute(A), absolute(B)), absolute(B)));
         CHECK(ref.terms() == (n + 1) + n + 1);
     }
 
     SECTION("prefactors and C0") {
         auto const C0    = einsums::create_random_tensor<double>("C0", n, n);
         auto const ref   = reference_einsum("ij <- ik ; kj", -2.0, C0, 3.0, A, B);
-        auto       value = C0;
-        auto       mag   = absolute(C0);
-        reference_einsum("ij <- ik ; kj", -2.0, &value, 3.0, A, B);
-        reference_einsum("ij <- ik ; kj", 2.0, &mag, 3.0, absolute(A), absolute(B));
+        auto       value = matmul(A, B);
+        auto       mag   = matmul(absolute(A), absolute(B));
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t j = 0; j < n; ++j) {
+                value(i, j) = -2.0 * C0(i, j) + 3.0 * value(i, j);
+                mag(i, j)   = 2.0 * std::abs(C0(i, j)) + 3.0 * mag(i, j);
+            }
+        }
         check_matches(ref, value, mag);
         CHECK(ref.terms() == n + 1);
     }
@@ -527,11 +507,9 @@ TEST_CASE("reference permute - the returning form", "[Testing][ReferenceEinsum]"
 
     auto const C0     = einsums::create_random_tensor<double>("C0", 4, 3);
     auto const scaled = reference_permute("ji <- ij", 0.5, C0, 2.0, A);
-    auto       value  = C0;
-    reference_permute("ji <- ij", 0.5, &value, 2.0, A);
     for (size_t i = 0; i < 4; ++i) {
         for (size_t j = 0; j < 3; ++j) {
-            CHECK(scaled.impl().data()[i + j * 4] == Catch::Approx(value(i, j)).epsilon(1e-15));
+            CHECK(scaled.impl().data()[i + j * 4] == Catch::Approx(0.5 * C0(i, j) + 2.0 * A(j, i)).epsilon(1e-15));
         }
     }
 
@@ -543,8 +521,7 @@ TEST_CASE("reference einsum - to_tensor materializes the value for use as an inp
     auto const A    = einsums::create_random_tensor<double>("A", 3, 4);
     auto const B    = einsums::create_random_tensor<double>("B", 4, 2);
     auto const ref  = reference_einsum("ij <- ik ; kj", A, B);
-    auto       want = einsums::create_zero_tensor<double>("want", 3, 2);
-    reference_einsum("ij <- ik ; kj", &want, A, B);
+    auto const want = ref.impl(); // column-major: (i, j) at i + 3 j
 
     auto const as_float = ref.to_tensor<einsums::Tensor<float, 2>>("f");
     CHECK(as_float.name() == "f");
@@ -552,8 +529,8 @@ TEST_CASE("reference einsum - to_tensor materializes the value for use as an inp
     REQUIRE(as_runtime.rank() == 2);
     for (size_t i = 0; i < 3; ++i) {
         for (size_t j = 0; j < 2; ++j) {
-            CHECK(as_float(i, j) == static_cast<float>(want(i, j)));
-            CHECK(as_runtime(i, j) == want(i, j));
+            CHECK(as_float(i, j) == static_cast<float>(want.data()[i + 3 * j]));
+            CHECK(as_runtime(i, j) == want.data()[i + 3 * j]);
         }
     }
     CHECK_THROWS_AS((ref.to_tensor<einsums::Tensor<double, 3>>("wrong")), einsums::RankError);

@@ -15,14 +15,19 @@
 /// either engine, so a bug in one of them cannot hide behind the same code here. It is slow on
 /// purpose; keep the tensors small.
 ///
-/// Semantics, for C = c_pf * C + ab_pf * sum A * B:
+/// Every form returns its result as a ReferenceResult, which carries each element's rounding bound;
+/// none writes into a caller's tensor. Compare with ``require_tensors_close(got, ref)`` or
+/// ``CHECK_THAT(got, close_to(ref))``, which take the tolerance from that bound. A start value C0 may
+/// itself be a ReferenceResult, so a multi-step computation is a chain whose bound grows with it.
+///
+/// Semantics, for C = c_pf * C0 + ab_pf * sum A * B:
 ///
 /// - A letter that appears in C is a free index; every other letter is summed.
 /// - A letter repeated within one input takes that input's diagonal.
 /// - A letter present in only one input and absent from C is summed over that input alone.
-/// - A zero extent is valid: a summed zero extent makes the sum empty, so C = c_pf * C; a free zero
+/// - A zero extent is valid: a summed zero extent makes the sum empty, so C = c_pf * C0; a free zero
 ///   extent leaves C with no elements.
-/// - c_pf == 0 overwrites C without reading it, as BLAS does with beta == 0.
+/// - c_pf == 0 ignores C0, as BLAS ignores C when beta == 0.
 /// - A letter repeated in C writes only C's diagonal along those axes. As in the engines' generic
 ///   loops, every element of C is first scaled by c_pf (zeroed when c_pf == 0), and the diagonal
 ///   then accumulates ab_pf * sum.
@@ -381,48 +386,6 @@ std::size_t reference_contract(ReferenceSpec const &parsed, std::string_view spe
     return terms;
 }
 
-} // namespace detail
-
-/// C = c_pf * C + ab_pf * contract(A, B) over the rank-erased tensors, by brute force.
-///
-/// The operands may have different element types: A and B are read as the accumulator type (see
-/// Accumulator), the sum is formed there, and the result is rounded to C's type once.
-template <typename TC, typename TA, typename TB>
-void reference_einsum(std::string_view spec, TC c_pf, einsums::detail::TensorImpl<TC> *C, detail::AccumulatorT<TA, TB> ab_pf,
-                      einsums::detail::TensorImpl<TA> const &A, einsums::detail::TensorImpl<TB> const &B, bool conj_a = false,
-                      bool conj_b = false) {
-    (void)detail::reference_contract<detail::AccumulatorT<TA, TB>>(parse_reference_spec(spec), spec, c_pf, C, nullptr, ab_pf, A, nullptr, B,
-                                                                   nullptr, conj_a, conj_b);
-}
-
-/// The same, for any tensor type that exposes its TensorImpl through ``impl()``.
-template <typename CType, typename AType, typename BType>
-    requires requires(CType &c, AType const &a, BType const &b) {
-        c.impl();
-        a.impl();
-        b.impl();
-    }
-void reference_einsum(std::string_view spec, typename CType::ValueType c_pf, CType *C,
-                      detail::AccumulatorT<typename AType::ValueType, typename BType::ValueType> ab_pf, AType const &A, BType const &B,
-                      bool conj_a = false, bool conj_b = false) {
-    reference_einsum(spec, c_pf, &C->impl(), ab_pf, A.impl(), B.impl(), conj_a, conj_b);
-}
-
-/// C = contract(A, B), overwriting C.
-template <typename CType, typename AType, typename BType>
-    requires requires(CType &c, AType const &a, BType const &b) {
-        c.impl();
-        a.impl();
-        b.impl();
-    }
-void reference_einsum(std::string_view spec, CType *C, AType const &A, BType const &B) {
-    using TC = typename CType::ValueType;
-    using TR = detail::AccumulatorT<typename AType::ValueType, typename BType::ValueType>;
-    reference_einsum(spec, TC{0}, &C->impl(), TR{1}, A.impl(), B.impl());
-}
-
-namespace detail {
-
 /// The type a reference value is formed in: complex<double> if complex, else double, so the oracle's
 /// own rounding is negligible next to a float32 computation's.
 template <typename T>
@@ -591,11 +554,16 @@ std::size_t terms_of(X const &x) {
 /// The extents of C that @p parsed implies from A's and B's.
 template <typename AImpl, typename BImpl>
 std::vector<std::size_t> output_dims(ReferenceSpec const &parsed, std::string_view spec, AImpl const &A, BImpl const &B) {
+    // A rank mismatch first: otherwise a letter past an operand's last axis reads as missing from it.
+    if (parsed.a.size() != A.rank() || parsed.b.size() != B.rank()) {
+        EINSUMS_THROW_EXCEPTION(RankError, "reference_einsum: '{}' names {} axes of A (rank {}) and {} of B (rank {})", spec,
+                                parsed.a.size(), A.rank(), parsed.b.size(), B.rank());
+    }
     std::vector<std::size_t> dims;
     for (auto const &name : parsed.c) {
-        if (auto const at = std::ranges::find(parsed.a, name); at != parsed.a.end() && parsed.a.size() == A.rank()) {
+        if (auto const at = std::ranges::find(parsed.a, name); at != parsed.a.end()) {
             dims.push_back(A.dim(static_cast<int>(at - parsed.a.begin())));
-        } else if (auto const bt = std::ranges::find(parsed.b, name); bt != parsed.b.end() && parsed.b.size() == B.rank()) {
+        } else if (auto const bt = std::ranges::find(parsed.b, name); bt != parsed.b.end()) {
             dims.push_back(B.dim(static_cast<int>(bt - parsed.b.begin())));
         } else {
             EINSUMS_THROW_EXCEPTION(std::invalid_argument, "reference_einsum: '{}' has an output index in neither input", spec);
@@ -811,68 +779,6 @@ ReferenceResult<W> reference_permute_result(std::string_view spec, W beta, C0Typ
 }
 
 } // namespace detail
-
-/// C = beta * C + alpha * permute(A), by brute force, for tests to check permutations against.
-///
-/// The spec is ``"ji <- ij"`` or ``"ij -> ji"``: one operand on each side, the same letters
-/// (single characters, or comma-separated names), each appearing once. It shares no code with
-/// the permute kernels: one loop over every index of A, element access through the strides.
-/// beta == 0 overwrites C without reading it; an empty operand leaves nothing to do.
-template <typename T>
-void reference_permute(std::string_view spec, T beta, einsums::detail::TensorImpl<T> *C, T alpha, einsums::detail::TensorImpl<T> const &A,
-                       bool conj_a = false) {
-    auto const [c_names, a_names] = detail::parse_permute_spec(spec);
-
-    if (c_names.size() != C->rank() || a_names.size() != A.rank()) {
-        EINSUMS_THROW_EXCEPTION(RankError, "reference_permute: '{}' names {} axes of C (rank {}) and {} of A (rank {})", spec,
-                                c_names.size(), C->rank(), a_names.size(), A.rank());
-    }
-    // Where each axis of C sits in A.
-    std::vector<size_t> c_from_a(c_names.size());
-    for (size_t axis = 0; axis < c_names.size(); ++axis) {
-        c_from_a[axis] = static_cast<size_t>(std::ranges::find(a_names, c_names[axis]) - a_names.begin());
-        if (C->dim(static_cast<int>(axis)) != A.dim(static_cast<int>(c_from_a[axis]))) {
-            EINSUMS_THROW_EXCEPTION(DimensionError, "reference_permute: '{}' has extent {} in C but {} in A", c_names[axis],
-                                    C->dim(static_cast<int>(axis)), A.dim(static_cast<int>(c_from_a[axis])));
-        }
-    }
-    if (A.size() == 0) {
-        return;
-    }
-
-    std::vector<size_t> index(A.rank(), 0);
-    do {
-        size_t a_off = 0, c_off = 0;
-        for (size_t axis = 0; axis < A.rank(); ++axis) {
-            a_off += index[axis] * A.stride(static_cast<int>(axis));
-        }
-        for (size_t axis = 0; axis < C->rank(); ++axis) {
-            c_off += index[c_from_a[axis]] * C->stride(static_cast<int>(axis));
-        }
-        T const value = detail::maybe_conj(A.data()[a_off], conj_a);
-        T      &out   = C->data()[c_off];
-        out           = (beta == T{0}) ? alpha * value : beta * out + alpha * value;
-    } while ([&] {
-        for (size_t k = index.size(); k-- > 0;) {
-            if (++index[k] < A.dim(static_cast<int>(k))) {
-                return true;
-            }
-            index[k] = 0;
-        }
-        return false;
-    }());
-}
-
-/// The same, for any tensor type that exposes its TensorImpl through ``impl()``.
-template <typename CType, typename AType>
-    requires requires(CType &c, AType const &a) {
-        c.impl();
-        a.impl();
-    }
-void reference_permute(std::string_view spec, typename AType::ValueType beta, CType *C, typename AType::ValueType alpha, AType const &A,
-                       bool conj_a = false) {
-    reference_permute(spec, beta, &C->impl(), alpha, A.impl(), conj_a);
-}
 
 /// permute(A), returned with its rounding bound. See @ref ReferenceResult.
 template <typename AType>
