@@ -15,6 +15,7 @@
 #include <Einsums/Tensor/Tensor.hpp>
 #include <Einsums/Tensor/TiledRuntimeTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -408,9 +409,7 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - zero-extent tiles: output tiles st
 
     // Every (i, j) block is reached by some stored pair, the empty ones included.
     REQUIRE(C.num_filled_tiles() == 4);
-    RuntimeTensor<T> want("want", std::vector<size_t>{2, 2});
-    testing::reference_einsum("ij <- ik ; kj", &want, densify(A), densify(B));
-    REQUIRE(all_close(densify(C), want));
+    einsums::testing::require_tensors_close(densify(C), testing::reference_einsum("ij <- ik ; kj", densify(A), densify(B)));
 }
 
 // The CCSD ring term over symmetry-blocked operands, with an irrep that holds no occupied orbitals:
@@ -431,8 +430,8 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - symmetry-blocked rank-4 contractio
 
     cg::einsum("ijab <- imae ; mbej", T{0.5}, &R, T{2.0}, t2, W);
 
-    testing::reference_einsum("ijab <- imae ; mbej", T{0.5}, &want, T{2.0}, densify(t2), densify(W));
-    REQUIRE(all_close(densify(R), want));
+    einsums::testing::require_tensors_close(
+        densify(R), testing::reference_einsum("ijab <- imae ; mbej", T{0.5}, want, T{2.0}, densify(t2), densify(W)));
     // R's stored tiles were all symmetry-allowed, and every contribution lands on one.
     for (auto const &coord : tile_set(R)) {
         REQUIRE((coord[0] ^ coord[1] ^ coord[2] ^ coord[3]) == 0);
@@ -462,9 +461,7 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - tiled outer product pairs every st
     cg::einsum("ij <- i ; j", &C, a, b);
 
     REQUIRE(tile_set(C) == std::set<std::vector<int>>{{0, 0}, {0, 1}, {2, 0}, {2, 1}});
-    RuntimeTensor<T> want("want", std::vector<size_t>{6, 3});
-    testing::reference_einsum("ij <- i ; j", &want, densify(a), densify(b));
-    REQUIRE(all_close(densify(C), want));
+    einsums::testing::require_tensors_close(densify(C), testing::reference_einsum("ij <- i ; j", densify(a), densify(b)));
 }
 
 namespace {
@@ -534,10 +531,8 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - a view operand contracts as a copy
 
     REQUIRE(tile_set(by_view) == tile_set(by_copy));
     REQUIRE(all_close(densify(by_view), densify(by_copy)));
-    RuntimeTensor<T> want = densify(by_copy);
-    want.zero();
-    testing::reference_einsum("ijab <- ijef ; abef", T{0}, &want, T{0.5}, densify(t2), densify(eri_vvvv));
-    REQUIRE(all_close(densify(by_view), want));
+    einsums::testing::require_tensors_close(densify(by_view),
+                                            testing::reference_einsum("ijab <- ijef ; abef", T{0.5}, densify(t2), densify(eri_vvvv)));
 }
 
 // Through a view, C is scaled and written only within the view's sub-blocks: the parent's other
@@ -566,18 +561,11 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - a view output touches only its sub
 
     // Both diagonal blocks are reached; (1, 1) did not exist and is created.
     REQUIRE(tile_set(F) == std::set<std::vector<int>>{{0, 0}, {1, 1}});
-    RuntimeTensor<T> want("want", std::vector<size_t>{2, 3});
-    want.set_all(T{0});
-    {
-        RuntimeTensor<T> prior("prior", std::vector<size_t>{2, 3});
-        prior.zero();
-        prior(std::vector<size_t>{0, 0}) = T{3}; // F(0, 1) and F(0, 2): irrep 0's o x v block, filled with 3
-        prior(std::vector<size_t>{0, 1}) = T{3};
-        testing::reference_einsum("ia <- ie ; ea", T{0}, &want, T{1}, densify(A), densify(B));
-        for (size_t e = 0; e < want.size(); ++e) {
-            want.data()[e] += T{0.5} * prior.data()[e];
-        }
-    }
+    RuntimeTensor<T> prior("prior", std::vector<size_t>{2, 3});
+    prior.zero();
+    prior(std::vector<size_t>{0, 0}) = T{3}; // F(0, 1) and F(0, 2): irrep 0's o x v block, filled with 3
+    prior(std::vector<size_t>{0, 1}) = T{3};
+    auto const want                  = testing::reference_einsum("ia <- ie ; ea", T{0.5}, prior, T{1}, densify(A), densify(B));
     // The view's sub-blocks hold the result.
     RuntimeTensor<T> got("got", std::vector<size_t>{2, 3});
     got.zero();
@@ -589,7 +577,7 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - a view output touches only its sub
             }
         }
     }
-    REQUIRE(all_close(got, want));
+    einsums::testing::require_tensors_close(got, want);
     // Outside them, F(0, 0) of irrep 0 and the o x o, v x o, v x v elements keep their 3.
     REQUIRE(f00(std::vector<size_t>{0, 0}) == T{3});
     REQUIRE(f00(std::vector<size_t>{1, 1}) == T{3});
@@ -712,8 +700,8 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - per-tile and densified lowerings a
         cg::detail::tiled_runtime_einsum<T>(*parsed, T{0.5}, &R, T{2.0}, t2, W, lowering);
         REQUIRE(std::string(cg::detail::last_tiled_lowering()) == (mode == 0 ? "per_tile" : "densified"));
 
-        testing::reference_einsum("ijab <- imae ; mbej", T{0.5}, &want, T{2.0}, densify(t2), densify(W));
-        REQUIRE(all_close(densify(R), want));
+        einsums::testing::require_tensors_close(
+            densify(R), testing::reference_einsum("ijab <- imae ; mbej", T{0.5}, want, T{2.0}, densify(t2), densify(W)));
         tiles_by[mode]  = tile_set(R);
         result_by[mode] = densify(R);
     }
@@ -839,24 +827,24 @@ TEST_CASE("TiledRuntimeTensor - a remembered densified plan never serves stale d
         RuntimeTensor<double> want = densify(R);
         cg::einsum("ijab <- imae ; mbej", c_pf, &R, 1.0, t2, W);
         REQUIRE(std::string(cg::detail::last_tiled_lowering()) == "densified");
-        testing::reference_einsum("ijab <- imae ; mbej", c_pf, &want, 1.0, densify(t2), densify(W));
-        return all_close(densify(R), want);
+        einsums::testing::require_tensors_close(densify(R),
+                                                testing::reference_einsum("ijab <- imae ; mbej", c_pf, want, 1.0, densify(t2), densify(W)));
     };
 
-    REQUIRE(run(0.5)); // plans
-    REQUIRE(run(0.5)); // replays
+    run(0.5); // plans
+    run(0.5); // replays
 
     SECTION("new values on the same tiles") {
         fill_symmetric(t2, 4, 0.9);
         fill_symmetric(W, 4, 0.3);
-        REQUIRE(run(1.0));
+        run(1.0);
     }
     SECTION("a tile added to A") {
         // A symmetry-forbidden block: it changes which pairs contribute, so the plan must too.
         auto &extra = t2.tile({0, 0, 0, 1});
         extra.materialize();
         extra.set_all(0.25);
-        REQUIRE(run(0.5));
+        run(0.5);
     }
     SECTION("a NaN in one call does not reach the next") {
         auto        &tile                     = t2.tile({0, 0, 0, 0});
@@ -865,7 +853,7 @@ TEST_CASE("TiledRuntimeTensor - a remembered densified plan never serves stale d
         TiledRuntimeTensor<double> R("R", Grid{occ, occ, vir, vir});
         cg::einsum("ijab <- imae ; mbej", &R, t2, W);
         tile(std::vector<size_t>{0, 0, 0, 0}) = kept;
-        REQUIRE(run(0.0));
+        run(0.0);
     }
 }
 
@@ -884,8 +872,7 @@ TEST_CASE("TiledRuntimeTensor - views sharing a plan read their own slices", "[C
         auto                       slice = M.view({first, second});
         TiledRuntimeTensor<double> C("C", Grid{nocc, nocc});
         cg::einsum("ij <- ik ; kj", &C, X, slice);
-        RuntimeTensor<double> want("want", std::vector<size_t>{8, 8});
-        want.zero();
+
         // The slice as a dense matrix, read element by element through the view.
         RuntimeTensor<double> dense_slice("slice", std::vector<size_t>{8, 8});
         dense_slice.zero();
@@ -904,8 +891,7 @@ TEST_CASE("TiledRuntimeTensor - views sharing a plan read their own slices", "[C
                 }
             }
         }
-        testing::reference_einsum("ij <- ik ; kj", &want, densify(X), dense_slice);
-        REQUIRE(all_close(densify(C), want));
+        einsums::testing::require_tensors_close(densify(C), testing::reference_einsum("ij <- ik ; kj", densify(X), dense_slice));
     }
 }
 

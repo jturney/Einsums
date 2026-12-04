@@ -12,6 +12,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <algorithm>
 #include <complex>
@@ -27,6 +28,7 @@
 #include <Einsums/Testing.hpp>
 
 using einsums::testing::reference_einsum;
+using einsums::testing::reference_permute;
 
 using namespace einsums;
 namespace cg = einsums::compute_graph;
@@ -135,11 +137,7 @@ TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - does NOT hoist a producer whose
     graph.execute();
 
     // Correct result: C = 0.9 * (A·B) (the reset runs every iteration).
-    auto C_ref = create_zero_tensor<T>("C_ref", 3, 3);
-    reference_einsum("ij <- ik ; kj", &C_ref, A, B);
-    for (size_t k = 0; k < C.size(); ++k) {
-        CHECK(close_to(C.data()[k], pf<T>(0.9, 0.3) * C_ref.data()[k]));
-    }
+    CHECK_THAT(C, einsums::testing::close_to(reference_einsum("ij <- ik ; kj", pf<T>(0.9, 0.3), A, B)));
 }
 
 TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - dependency chain partially hoists", "[ComputeGraph][Passes]", testing::AllScalarTypes) {
@@ -253,12 +251,8 @@ TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - hoisted node with a deferred ou
     ws.materialize_all();
     REQUIRE_NOTHROW(g.execute());
 
-    // acc = N * (A·B).
-    auto AB = create_zero_tensor<T>("AB", 3, 3);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
-    for (size_t k = 0; k < acc.size(); ++k) {
-        CHECK(close_to(acc.data()[k], static_cast<T>(N) * AB.data()[k]));
-    }
+    // acc = A·B added N times.
+    CHECK_THAT(acc, einsums::testing::close_to(einsums::testing::reference_accumulated(reference_einsum("ij <- ik ; kj", A, B), N)));
 }
 
 TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - hoists the writer of a deferred tensor the body declares", "[ComputeGraph][Passes][Loop]",
@@ -289,15 +283,12 @@ TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - hoists the writer of a deferred
     g.apply(pm);
     CHECK(std::ranges::any_of(g.nodes(), [](cg::Node const &n) { return n.kind == cg::OpKind::Einsum; }));
 
-    auto AB = create_zero_tensor<T>("AB", 3, 3);
-    reference_einsum("ij <- ik ; kj", &AB, A, B);
+    auto const want = einsums::testing::reference_accumulated(reference_einsum("ij <- ik ; kj", A, B), N);
     for (int replay = 1; replay <= 2; ++replay) {
         acc.zero();
         REQUIRE_NOTHROW(g.execute());
-        for (size_t k = 0; k < acc.size(); ++k) {
-            INFO("replay " << replay << " element " << k);
-            CHECK(close_to(acc.data()[k], static_cast<T>(N) * AB.data()[k]));
-        }
+        INFO("replay " << replay);
+        CHECK_THAT(acc, einsums::testing::close_to(want));
     }
 }
 
@@ -386,26 +377,23 @@ TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - inner-loop invariant hoists all
     CHECK(outer_desc->body->num_nodes() == 1); // just the inner loop
     CHECK(inner_desc->body->num_nodes() == 1); // just acc += W·B
 
-    // Hand reference: acc = 4·(A·A)·B.
-    auto AA = create_zero_tensor<T>("AA", 3, 3);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
-    auto WB = create_zero_tensor<T>("WB", 3, 3);
-    reference_einsum("ij <- ik ; kj", &WB, AA, B);
+    // Hand reference: acc += (A·A)·B on each of the four inner iterations.
+    auto const AA   = reference_einsum("ij <- ik ; kj", A, A);
+    auto       want = einsums::testing::reference_of(create_zero_tensor<T>("zero", 3, 3));
+    for (int iter = 0; iter < 4; ++iter) {
+        want = reference_einsum("ij <- ik ; kj", T{1}, want, T{1}, AA, B);
+    }
 
     acc.zero();
     graph.execute();
-    for (size_t idx = 0; idx < acc.size(); ++idx) {
-        CHECK(close_to(acc.data()[idx], T{4} * WB.data()[idx]));
-    }
+    CHECK_THAT(acc, einsums::testing::close_to(want));
 
     // Repeated parallel execution must match the sequential reference.
     for (int rep = 0; rep < 10; ++rep) {
         acc.zero();
         cg::DataflowExecutor df;
         graph.execute(df);
-        for (size_t idx = 0; idx < acc.size(); ++idx) {
-            CHECK(close_to(acc.data()[idx], T{4} * WB.data()[idx]));
-        }
+        CHECK_THAT(acc, einsums::testing::close_to(want));
     }
 }
 
@@ -429,11 +417,14 @@ TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - invariant w.r.t. inner loop onl
     auto W   = create_zero_tensor<T>("W", 3, 3);
     auto acc = create_zero_tensor<T>("acc", 3, 3);
 
-    // Reference computed BEFORE execution mutates M and acc.
-    auto MM = create_zero_tensor<T>("MM", 3, 3);
-    reference_einsum("ij <- ik ; kj", &MM, M, M);
-    auto MMB = create_zero_tensor<T>("MMB", 3, 3);
-    reference_einsum("ij <- ik ; kj", &MMB, MM, B);
+    // Reference computed BEFORE execution mutates M and acc, step by step as the loops run it.
+    auto const M2   = reference_permute("ij <- ij", T{0}, M, T{2}, M);
+    auto       want = einsums::testing::reference_of(create_zero_tensor<T>("zero", 3, 3));
+    auto const P0   = reference_einsum("ij <- ik ; kj", M, M);   // outer 0
+    auto const P1   = reference_einsum("ij <- ik ; kj", M2, M2); // outer 1, after M *= 2
+    for (auto const *P : {&P0, &P0, &P1, &P1}) {                 // two inner iterations each
+        want = reference_einsum("ij <- ik ; kj", T{1}, want, T{1}, *P, B);
+    }
 
     cg::Graph graph("lih_inner_only");
     auto     &outer_body = graph.add_loop("outer", 2, [](size_t it) { return it + 1 < 2; });
@@ -471,9 +462,7 @@ TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - invariant w.r.t. inner loop onl
 
     acc.zero();
     graph.execute();
-    for (size_t idx = 0; idx < acc.size(); ++idx) {
-        CHECK(close_to(acc.data()[idx], T{10} * MMB.data()[idx]));
-    }
+    CHECK_THAT(acc, einsums::testing::close_to(want));
 }
 
 TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - does NOT hoist out of a conditional branch inside a loop",
@@ -515,14 +504,11 @@ TEMPLATE_LIST_TEST_CASE("LoopInvariantHoisting - does NOT hoist out of a conditi
     CHECK(then_g.num_nodes() == 2);           // W = A·A and acc += W stay in the branch
 
     // Predicate is always true → acc = 2·(A·A) over the two loop iterations.
-    auto AA = create_zero_tensor<T>("AA", 3, 3);
-    reference_einsum("ij <- ik ; kj", &AA, A, A);
+    auto const want = einsums::testing::reference_accumulated(reference_einsum("ij <- ik ; kj", A, A), 2);
 
     acc.zero();
     graph.execute();
-    for (size_t idx = 0; idx < acc.size(); ++idx) {
-        CHECK(close_to(acc.data()[idx], T{2} * AA.data()[idx]));
-    }
+    CHECK_THAT(acc, einsums::testing::close_to(want));
 }
 
 // An axpby with beta == 0 overwrites its destination; it does NOT read it, so
