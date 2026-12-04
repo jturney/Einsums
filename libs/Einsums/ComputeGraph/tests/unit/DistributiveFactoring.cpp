@@ -8,6 +8,7 @@
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
+#include <Einsums/Testing/TensorCompare.hpp>
 
 #include <Einsums/Testing.hpp>
 
@@ -51,9 +52,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rewrites 2 terms sharing operan
     auto B2 = create_random_tensor<T>("B2", 3, 5);
 
     // Reference: R_ref = A*B1 + A*B2
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
 
     // Graph version
     auto      R = create_zero_tensor<T>("R", 4, 5);
@@ -73,11 +72,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rewrites 2 terms sharing operan
     // Execute factored graph and verify correctness
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-        }
-    }
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rewrites 3 terms", "[ComputeGraph][DistributiveFactoring]", testing::AllScalarTypes) {
@@ -87,10 +82,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rewrites 3 terms", "[ComputeGra
     auto B2 = create_random_tensor<T>("B2", 3, 5);
     auto B3 = create_random_tensor<T>("B3", 3, 5);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B3);
+    auto const R_ref = reference_einsum(
+        "ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2), 1.0, A, B3);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     cg::Graph graph("factor3");
@@ -107,11 +100,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rewrites 3 terms", "[ComputeGra
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-        }
-    }
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - no rewrite when shapes differ", "[ComputeGraph][DistributiveFactoring]",
@@ -161,9 +150,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - shared operand on B side", "[Co
     auto A2 = create_random_tensor<T>("A2", 4, 3);
     auto B  = create_random_tensor<T>("B", 3, 5);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A1, B);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A2, B);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A1, B), 1.0, A2, B);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     cg::Graph graph("factor_b_shared");
@@ -178,11 +165,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - shared operand on B side", "[Co
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-        }
-    }
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rank-4 contraction", "[ComputeGraph][DistributiveFactoring]", testing::AllScalarTypes) {
@@ -191,9 +174,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rank-4 contraction", "[ComputeG
     auto T1 = create_random_tensor<T>("T1", 2, 2, 4, 4);
     auto T2 = create_random_tensor<T>("T2", 2, 2, 4, 4);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 3, 3, 4, 4);
-    reference_einsum("ijab <- ijkl ; klab", 1.0, &R_ref, 1.0, g, T1);
-    reference_einsum("ijab <- ijkl ; klab", 1.0, &R_ref, 1.0, g, T2);
+    auto const R_ref = reference_einsum("ijab <- ijkl ; klab", 1.0, reference_einsum("ijab <- ijkl ; klab", g, T1), 1.0, g, T2);
 
     auto      R = create_zero_tensor<T>("R", 3, 3, 4, 4);
     cg::Graph graph("factor_rank4");
@@ -208,11 +189,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - rank-4 contraction", "[ComputeG
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 3; ii++)
-        for (size_t jj = 0; jj < 3; jj++)
-            for (size_t aa = 0; aa < 4; aa++)
-                for (size_t bb = 0; bb < 4; bb++)
-                    REQUIRE_THAT(R(ii, jj, aa, bb), CheckWithinRel(R_ref(ii, jj, aa, bb), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 // ── Edge case tests ──────────────────────────────────────────────────────────
@@ -225,9 +202,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - different ab_prefactors", "[Com
     auto B2 = create_random_tensor<T>("B2", 3, 5);
 
     // Reference: R = 0.5*A*B1 + 2.0*A*B2
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 0.5, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 2.0, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", 0.5, A, B1), 2.0, A, B2);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     cg::Graph graph("mixed_prefactors");
@@ -242,9 +217,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - different ab_prefactors", "[Com
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - downstream reader keeps program order", "[ComputeGraph][DistributiveFactoring]",
@@ -256,11 +229,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - downstream reader keeps program
     auto E  = create_random_tensor<T>("E", 5, 2);
 
     // Reference: R = A*B1 + A*B2 ; S = R*E (S reads the factored output R)
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
-    auto S_ref = create_zero_tensor<T>("S_ref", 4, 2);
-    reference_einsum("il <- ij ; jl", 0.0, &S_ref, 1.0, R_ref, E);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
+    auto const S_ref = reference_einsum("il <- ij ; jl", R_ref, E);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     auto      S = create_zero_tensor<T>("S", 4, 2);
@@ -278,12 +248,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - downstream reader keeps program
     REQUIRE_NOTHROW(graph.apply<cg::passes::DistributiveFactoring>());
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t ll = 0; ll < 2; ll++)
-            REQUIRE_THAT(S(ii, ll), CheckWithinRel(S_ref(ii, ll), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
+    einsums::testing::require_tensors_close(S, S_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - idempotent", "[ComputeGraph][DistributiveFactoring]", testing::AllScalarTypes) {
@@ -292,9 +258,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - idempotent", "[ComputeGraph][Di
     auto B1 = create_random_tensor<T>("B1", 3, 5);
     auto B2 = create_random_tensor<T>("B2", 3, 5);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     cg::Graph graph("factor_idempotent");
@@ -315,9 +279,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - idempotent", "[ComputeGraph][Di
     REQUIRE(p2.num_groups() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - replay factored graph", "[ComputeGraph][DistributiveFactoring]", testing::AllScalarTypes) {
@@ -326,9 +288,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - replay factored graph", "[Compu
     auto B1 = create_random_tensor<T>("B1", 2, 4);
     auto B2 = create_random_tensor<T>("B2", 2, 4);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 3, 4);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
 
     auto      R = create_zero_tensor<T>("R", 3, 4);
     cg::Graph graph("replay_factored");
@@ -342,16 +302,12 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - replay factored graph", "[Compu
 
     // First execute
     graph.execute();
-    for (size_t ii = 0; ii < 3; ii++)
-        for (size_t jj = 0; jj < 4; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
 
     // Replay
     R.zero();
     graph.execute();
-    for (size_t ii = 0; ii < 3; ii++)
-        for (size_t jj = 0; jj < 4; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - declines a member accumulating with c_pf != 1", "[ComputeGraph][DistributiveFactoring]",
@@ -366,9 +322,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - declines a member accumulating 
     auto R0 = create_random_tensor<T>("R0", 4, 5);
 
     // R_ref = 2*(R0 + A*B1) + A*B2, the sequential meaning of the two nodes.
-    auto R_ref = Tensor<T, 2>(R0);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 2.0, &R_ref, 1.0, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 2.0, reference_einsum("ij <- ik ; kj", 1.0, R0, 1.0, A, B1), 1.0, A, B2);
 
     auto      R = Tensor<T, 2>(R0);
     cg::Graph graph("non_unit_accumulate");
@@ -383,11 +337,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - declines a member accumulating 
     REQUIRE(pass.num_groups() == 0);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-        }
-    }
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - emits ordinary nodes, not one opaque node", "[ComputeGraph][DistributiveFactoring]",
@@ -451,12 +401,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - two consumers share one summed 
     auto B2 = create_random_tensor<T>("B2", 3, 5);
     auto C  = create_random_tensor<T>("C", 6, 3);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    auto S_ref = create_zero_tensor<T>("S_ref", 6, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 1.0, C, B1);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 1.0, C, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
+    auto const S_ref = reference_einsum("lj <- lk ; kj", 1.0, reference_einsum("lj <- lk ; kj", C, B1), 1.0, C, B2);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     auto      S = create_zero_tensor<T>("S", 6, 5);
@@ -488,12 +434,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - two consumers share one summed 
     REQUIRE(num_einsum == 2);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-    for (size_t ll = 0; ll < 6; ll++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(S(ll, jj), CheckWithinRel(S_ref(ll, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
+    einsums::testing::require_tensors_close(S, S_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - sums differing only in a prefactor are not shared",
@@ -506,12 +448,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - sums differing only in a prefac
     auto B2 = create_random_tensor<T>("B2", 3, 5);
     auto C  = create_random_tensor<T>("C", 6, 3);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    auto S_ref = create_zero_tensor<T>("S_ref", 6, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 1.0, C, B1);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 0.5, C, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
+    auto const S_ref = reference_einsum("lj <- lk ; kj", 1.0, reference_einsum("lj <- lk ; kj", C, B1), 0.5, C, B2);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     auto      S = create_zero_tensor<T>("S", 6, 5);
@@ -537,12 +475,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - sums differing only in a prefac
     REQUIRE(num_scale == 2);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-    for (size_t ll = 0; ll < 6; ll++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(S(ll, jj), CheckWithinRel(S_ref(ll, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
+    einsums::testing::require_tensors_close(S, S_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a rewritten operand blocks the second group", "[ComputeGraph][DistributiveFactoring]",
@@ -564,13 +498,9 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a rewritten operand blocks the 
     auto C  = create_random_tensor<T>("C", 6, 3);
     auto Cs = create_random_tensor<T>("Cs", 6, 3);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    auto S_ref = create_zero_tensor<T>("S_ref", 6, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
     // B2 = Bs and C = Cs happen in between, so S sees the new values.
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 1.0, Cs, B1);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 1.0, Cs, Bs);
+    auto const S_ref = reference_einsum("lj <- lk ; kj", 1.0, reference_einsum("lj <- lk ; kj", Cs, B1), 1.0, Cs, Bs);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     auto      S = create_zero_tensor<T>("S", 6, 5);
@@ -603,12 +533,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a rewritten operand blocks the 
 
     graph.execute();
 
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-    for (size_t ll = 0; ll < 6; ll++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(S(ll, jj), CheckWithinRel(S_ref(ll, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
+    einsums::testing::require_tensors_close(S, S_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a proportional sum reuses the build and scales the contraction",
@@ -623,12 +549,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a proportional sum reuses the b
     auto B2 = create_random_tensor<T>("B2", 3, 5);
     auto C  = create_random_tensor<T>("C", 6, 3);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    auto S_ref = create_zero_tensor<T>("S_ref", 6, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 0.5, C, B1);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 0.5, C, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
+    auto const S_ref = reference_einsum("lj <- lk ; kj", 1.0, reference_einsum("lj <- lk ; kj", 0.5, C, B1), 0.5, C, B2);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     auto      S = create_zero_tensor<T>("S", 6, 5);
@@ -659,12 +581,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a proportional sum reuses the b
     REQUIRE(num_einsum == 2);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-    for (size_t ll = 0; ll < 6; ll++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(S(ll, jj), CheckWithinRel(S_ref(ll, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
+    einsums::testing::require_tensors_close(S, S_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a ratio that is not a power of two is not shared", "[ComputeGraph][DistributiveFactoring]",
@@ -678,12 +596,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a ratio that is not a power of 
     auto B2 = create_random_tensor<T>("B2", 3, 5);
     auto C  = create_random_tensor<T>("C", 6, 3);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    auto S_ref = create_zero_tensor<T>("S_ref", 6, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 3.0, C, B1);
-    reference_einsum("lj <- lk ; kj", 1.0, &S_ref, 3.0, C, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
+    auto const S_ref = reference_einsum("lj <- lk ; kj", 1.0, reference_einsum("lj <- lk ; kj", 3.0, C, B1), 3.0, C, B2);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     auto      S = create_zero_tensor<T>("S", 6, 5);
@@ -708,12 +622,8 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a ratio that is not a power of 
     REQUIRE(num_scale == 2); // two builds
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
-    for (size_t ll = 0; ll < 6; ll++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(S(ll, jj), CheckWithinRel(S_ref(ll, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
+    einsums::testing::require_tensors_close(S, S_ref);
 }
 
 TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a complex prefactor keeps its terms apart",
@@ -731,9 +641,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a complex prefactor keeps its t
     T const p1 = testing::prefactor<T>(0.5, 0.3);
     T const p2 = testing::prefactor<T>(2.0, -0.1);
 
-    auto R_ref = create_zero_tensor<T>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, p1, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, p2, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", p1, A, B1), p2, A, B2);
 
     auto      R = create_zero_tensor<T>("R", 4, 5);
     cg::Graph graph("complex_prefactors");
@@ -747,9 +655,7 @@ TEMPLATE_LIST_TEST_CASE("DistributiveFactoring - a complex prefactor keeps its t
     REQUIRE_FALSE(modified);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++)
-        for (size_t jj = 0; jj < 5; jj++)
-            REQUIRE_THAT(R(ii, jj), CheckWithinRel(R_ref(ii, jj), rel_tol<T>()));
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 // ── Profitability, priced against the DETECTED machine profile ───────────────
@@ -790,10 +696,8 @@ TEST_CASE("DistributiveFactoring - declines a bandwidth-bound contraction", "[Co
     auto             R  = create_zero_tensor<double>("R", I, J);
 
     // Reference: the unfactored meaning, which must survive the decline.
-    auto R_ref = create_zero_tensor<double>("R_ref", I, J);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, S, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, S, B2);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, S, B3);
+    auto const R_ref = reference_einsum(
+        "ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", S, B1), 1.0, S, B2), 1.0, S, B3);
 
     cg::Graph graph("bandwidth_bound");
     {
@@ -810,10 +714,7 @@ TEST_CASE("DistributiveFactoring - declines a bandwidth-bound contraction", "[Co
 
     // Untouched graphs still have to compute the right answer.
     graph.execute();
-    for (size_t ii = 0; ii < I; ii++) {
-        REQUIRE_THAT(R(ii, 0), Catch::Matchers::WithinRel(R_ref(ii, 0), 1e-10));
-        REQUIRE_THAT(R(ii, J - 1), Catch::Matchers::WithinRel(R_ref(ii, J - 1), 1e-10));
-    }
+    einsums::testing::require_tensors_close(R, R_ref);
 }
 
 TEST_CASE("DistributiveFactoring - leaves contractions whose operands differ in element type",
@@ -825,9 +726,7 @@ TEST_CASE("DistributiveFactoring - leaves contractions whose operands differ in 
     auto B1 = create_random_tensor<double>("B1", 3, 5);
     auto B2 = create_random_tensor<double>("B2", 3, 5);
 
-    auto R_ref = create_zero_tensor<double>("R_ref", 4, 5);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B1);
-    reference_einsum("ij <- ik ; kj", 1.0, &R_ref, 1.0, A, B2);
+    auto const R_ref = reference_einsum("ij <- ik ; kj", 1.0, reference_einsum("ij <- ik ; kj", A, B1), 1.0, A, B2);
 
     auto      R = create_zero_tensor<double>("R", 4, 5);
     cg::Graph graph("factor_mixed");
@@ -845,9 +744,5 @@ TEST_CASE("DistributiveFactoring - leaves contractions whose operands differ in 
     CHECK(reasons[0].first.find("different element types") != std::string::npos);
 
     graph.execute();
-    for (size_t ii = 0; ii < 4; ii++) {
-        for (size_t jj = 0; jj < 5; jj++) {
-            REQUIRE_THAT(R(ii, jj), Catch::Matchers::WithinRel(R_ref(ii, jj), 1e-10));
-        }
-    }
+    einsums::testing::require_tensors_close(R, R_ref);
 }
