@@ -8,7 +8,12 @@ dependencies:
   # against 0.1 s under 4.4.5, and a test that logs freely stalls in write() until it times out.
   # Capped below 4.5 rather than excluding 4.5.0 alone: 4.5.1 has not been checked for the fix.
   # Before raising the cap, time a CTestTestfile that prints 90k lines under the new release.
-  - cmake <4.5
+  # The floor keeps the solver from settling quietly on an old cmake: every win-64 cmake 4.4.x build
+  # needs zstd <1.6, so with zstd 1.6 in the environment the cap alone resolved to cmake 3.27.4,
+  # which fails on the backslashes in a Windows compiler path. zstd is held below 1.6 until the
+  # cap is raised: 4.5.1 is the first cmake built against zstd 1.6.
+  - cmake >=4.4,<4.5
+  - zstd <1.6
   - ccache
   # NOTE: the C++ compiler is intentionally NOT listed here. The unpinned
   # `cxx-compiler` metapackage lags several major versions behind conda-forge's
