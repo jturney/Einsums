@@ -34,6 +34,9 @@ jobs:
               - '.github/workflows/docs.yml'
             ci:
               - '.github/workflows/**'
+              # The composite actions and the conda environment every build leg installs.
+              - '.github/actions/**'
+              - 'devtools/conda-envs/**'
             src:
               - 'cmake/**'
               - 'libs/**'
