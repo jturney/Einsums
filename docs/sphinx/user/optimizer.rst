@@ -745,7 +745,11 @@ writer adds into it. Two backed operands both over their share whose last axes
 carry the same letter are read in matching blocks of it, so neither is held
 whole: the pair dot ``k,l <- k,l,p,q ; l,k,p,q`` of an explicitly correlated
 method reads both integral tensors a block of ``q`` at a time, and when both
-sides are one tensor each block is read once and serves both. Two that end in
+sides are one tensor each block is read once and serves both. Either operand
+may be a view with constant bounds, such as ``cg.view(F, ["act", "act", "occ",
+"cabs"])``; its box is then read a block at a time from where it starts in the
+stored tensor, unless what the two operands span fits the budget, in which case
+each box is read whole once. Two that end in
 different letters fall back to reading the larger a slab at a time and holding
 the smaller whole. Boxes are read and written independently, so a contraction in a
 loop may read a box of each of two backed operands, two views of one tensor

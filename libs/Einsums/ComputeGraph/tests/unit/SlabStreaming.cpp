@@ -555,6 +555,89 @@ TEST_CASE("SlabStreaming reads one block for both slots when both operands are o
     check_close(s, expected);
 }
 
+TEST_CASE("SlabStreaming reads two fixed boxes in matching blocks of their shared last letter", "[ComputeGraph][Pass][SlabStreaming]") {
+    // The CABS term of the explicitly correlated V and X, S[k,l] = G[k,l,p,q] F[l,k,p,q] over the
+    // occupied-by-CABS blocks: both operands are constant views of their tensors. G and F differ in
+    // shape and the boxes start at different places along the last axis, so each read has to be
+    // shifted by its own box's offset.
+    constexpr std::size_t no = 2;
+    constexpr std::size_t np = 3; // the occupied block of p
+    constexpr std::size_t nq = 7; // the CABS block of q
+    MemoryStore           store_g(filled("G", {no, no, np + 1, nq + 2}, 5U));
+    MemoryStore           store_f(filled("F", {no, no, np + 2, nq + 4}, 17U));
+    auto                  s  = filled("S", {no, no}, 23U);
+    auto const            s0 = testing::reference_of(s);
+
+    cg::Graph graph("box_pair_dot");
+    auto     &g = graph.declare_runtime_tensor<double>("G", {no, no, np + 1, nq + 2});
+    auto     &f = graph.declare_runtime_tensor<double>("F", {no, no, np + 2, nq + 4});
+    graph.annotate_backing(g, store_g.backing());
+    graph.annotate_backing(f, store_f.backing());
+    {
+        cg::CaptureGuard const guard(graph);
+        auto const             whole = cg::ViewAxis::full();
+        auto const            &g_oc  = cg::view_runtime(g, {whole, whole, cg::ViewAxis::range(1, 1 + np), cg::ViewAxis::range(2, 2 + nq)});
+        auto const            &f_oc  = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(2, 2 + np), cg::ViewAxis::range(4, 4 + nq)});
+        cg::einsum("k,l <- k,l,p,q ; l,k,p,q", 0.5, &s, 2.0, g_oc, f_oc);
+    }
+
+    // Two positions of q of both boxes fit, and neither box does.
+    std::size_t const column = no * no * np * sizeof(double);
+    auto const        pass   = stream(graph, static_cast<std::int64_t>(2 * 2 * column));
+    REQUIRE(pass->num_streamed() == 1);
+    CHECK(pass->streamed() == std::vector<std::string>{"G", "F"});
+    CHECK(pass->num_boxes() == 0);
+
+    graph.execute();
+    // Every read stays inside its box, and four blocks of two cover the seven positions.
+    auto const inside = [](Ranges const &ranges, std::size_t p0, std::size_t q0) {
+        return ranges[2].first == p0 && ranges[2].second == p0 + np && ranges[3].first >= q0 && ranges[3].second <= q0 + nq;
+    };
+    REQUIRE(store_g.reads.size() == 4);
+    REQUIRE(store_f.reads.size() == 4);
+    for (std::size_t r = 0; r < 4; ++r) {
+        CHECK(inside(store_g.reads[r], 1, 2));
+        CHECK(inside(store_f.reads[r], 2, 4));
+    }
+
+    auto const g_box    = testing::reference_of(store_g.source).block({0, 0, 1, 2}, {no, no, np, nq});
+    auto const f_box    = testing::reference_of(store_f.source).block({0, 0, 2, 4}, {no, no, np, nq});
+    auto const expected = testing::reference_einsum("k,l <- k,l,p,q ; l,k,p,q", 0.5, s0, 2.0, g_box, f_box);
+    check_close(s, expected);
+}
+
+TEST_CASE("SlabStreaming reads one fixed box once a block when both operands name it", "[ComputeGraph][Pass][SlabStreaming]") {
+    constexpr std::size_t no = 2;
+    constexpr std::size_t np = 3;
+    constexpr std::size_t nq = 6;
+    MemoryStore           store_f(filled("F", {no, no, np + 2, nq + 4}, 17U));
+    auto                  s = RuntimeTensor<double>("S", std::vector<std::size_t>{no, no});
+    s.zero();
+
+    cg::Graph graph("box_pair_norm");
+    auto     &f = graph.declare_runtime_tensor<double>("F", {no, no, np + 2, nq + 4});
+    graph.annotate_backing(f, store_f.backing());
+    {
+        cg::CaptureGuard const guard(graph);
+        auto const             whole = cg::ViewAxis::full();
+        // Two views of one box, as two calls to cg.view with the same space names make.
+        auto const &left  = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(2, 2 + np), cg::ViewAxis::range(4, 4 + nq)});
+        auto const &right = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(2, 2 + np), cg::ViewAxis::range(4, 4 + nq)});
+        cg::einsum("k,l <- k,l,p,q ; l,k,p,q", &s, left, right);
+    }
+
+    std::size_t const column = no * no * np * sizeof(double);
+    auto const        pass   = stream(graph, static_cast<std::int64_t>(4 * column));
+    REQUIRE(pass->num_streamed() == 1);
+    CHECK(pass->streamed() == std::vector<std::string>{"F"});
+
+    graph.execute();
+    CHECK(store_f.reads.size() == 2);
+    auto const f_box    = testing::reference_of(store_f.source).block({0, 0, 2, 4}, {no, no, np, nq});
+    auto const expected = testing::reference_einsum("k,l <- k,l,p,q ; l,k,p,q", f_box, f_box);
+    check_close(s, expected);
+}
+
 TEST_CASE("SlabStreaming leaves a backed tensor that fits its share to the whole load", "[ComputeGraph][Pass][SlabStreaming]") {
     MemoryStore store(filled("B", {4, 3}, 11U));
     auto const  a = filled("A", {5, 4}, 3U);

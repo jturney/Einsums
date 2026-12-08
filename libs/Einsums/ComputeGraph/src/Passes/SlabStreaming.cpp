@@ -63,7 +63,38 @@ struct BackedOperand {
     bool                                 update_after{false};    ///< See SlabStreaming::BackedEntry.
     bool                                 held{false};            ///< See SlabStreaming::BackedEntry.
     bool                                 full{true};             ///< False for a view that slices or permutes.
+    /// The operand's own extents: the tensor's, or the view's.
+    std::vector<std::size_t> dims;
+    /// For a view whose box is fixed (constant bounds, no permutation, no dropped axis, straight
+    /// over the backed tensor): its axes over the stored tensor. Empty otherwise, and for a full
+    /// operand, which needs none.
+    std::vector<ViewAxis> box;
 };
+
+/// Where an operand's last axis starts in the stored tensor's last axis: the box's offset, or zero.
+std::size_t last_offset(BackedOperand const &operand) {
+    if (operand.box.empty() || operand.box.back().kind != ViewAxis::Kind::Range) {
+        return 0;
+    }
+    return static_cast<std::size_t>(operand.box.back().lo.const_value());
+}
+
+/// Whether two view boxes name the same elements.
+bool same_box(std::vector<ViewAxis> const &lhs, std::vector<ViewAxis> const &rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t p = 0; p < lhs.size(); ++p) {
+        if (lhs[p].kind != rhs[p].kind) {
+            return false;
+        }
+        if (lhs[p].kind == ViewAxis::Kind::Range &&
+            (lhs[p].lo.const_value() != rhs[p].lo.const_value() || lhs[p].hi.const_value() != rhs[p].hi.const_value())) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /// The position of the first node of @p graph that writes the tensor @p object in memory, itself
 /// or in a body below it; the node count when none does.
@@ -130,7 +161,18 @@ std::optional<BackedOperand> backed_operand(Graph const &graph, Backed const &ba
         auto const *view = out.view_node ? graph.nodes()[*out.view_node].op_data.get_if<ViewDescriptor>() : nullptr;
         out.full         = view != nullptr && graph.buffer_of(view->parent_id) == graph.buffer_of(tid) && view->permutation.empty() &&
                            std::ranges::all_of(view->axes, [](ViewAxis const &axis) { return axis.kind == ViewAxis::Kind::Full; });
+        TensorHandle const *parent = view != nullptr ? graph.find_tensor(view->parent_id) : nullptr;
+        bool const fixed = view != nullptr && !out.full && parent != nullptr && !parent->is_tensor_view && view->permutation.empty() &&
+                           view->axes.size() == hit->second.backing->dims.size() &&
+                           std::ranges::all_of(view->axes, [](ViewAxis const &axis) {
+                               return axis.kind == ViewAxis::Kind::Full ||
+                                      (axis.kind == ViewAxis::Kind::Range && axis.lo.is_const() && axis.hi.is_const());
+                           });
+        if (fixed) {
+            out.box = view->axes;
+        }
     }
+    out.dims = handle->dims;
     return out;
 }
 
@@ -292,9 +334,10 @@ RuntimeTensorView<T> &view_over(OtherOperand const &operand, std::string const &
 /// through the parameters, which order a parameter-bound VIEW after its write and nothing else.
 template <typename T>
 RuntimeTensor<T> &read_slab(Graph &body, BackedOperand const &backed, std::vector<std::size_t> slab_dims, AxisWalk const &walk,
-                            std::size_t loop) {
+                            std::size_t loop, std::string const &prefix) {
     slab_dims.back() = walk.length;
-    auto &slab       = body.declare_runtime_tensor<T>(fmt::format("{}#slab{}", backed.name, loop), slab_dims, /*intermediate=*/true);
+    auto &slab =
+        body.declare_runtime_tensor<T>(fmt::format("{}#slab{}:{}", backed.name, loop, backed.slot), slab_dims, /*intermediate=*/true);
 
     auto       &ctx     = CaptureContext::current();
     auto const  slab_id = ctx.get_or_register(slab);
@@ -302,9 +345,23 @@ RuntimeTensor<T> &read_slab(Graph &body, BackedOperand const &backed, std::vecto
     for (std::size_t const extent : slab_dims) {
         bytes *= extent;
     }
-    auto io   = compute_graph::detail::backing_io(*backed.backing, slab_id, bytes);
-    io.mode   = DiskIOMode::Window;
-    io.window = slab_window(backed, walk);
+    auto io = compute_graph::detail::backing_io(*backed.backing, slab_id, bytes);
+    io.mode = DiskIOMode::Window;
+    if (backed.box.empty()) {
+        io.window = slab_window(backed, walk);
+    } else {
+        // A view's box, a block of its last axis at a time: the loop's bounds shifted to where the
+        // box starts in the stored tensor, as parameters of their own, which order the read after
+        // the loop writes them.
+        AxisWalk shifted = walk;
+        shifted.offset += last_offset(backed);
+        auto const            bounds = declare_walk_bounds(body, 1, {shifted}, prefix, fmt::format("{}:box{}", loop, backed.slot));
+        std::vector<ViewAxis> axes   = backed.box;
+        axes.back()                  = ViewAxis::range(BoundExpr(bounds.start[0][0]), BoundExpr(bounds.end[0][0]));
+        io.bound_params              = {bounds.start[0][0], bounds.end[0][0]};
+        io.window =
+            std::make_shared<BackingWindow const>(BackingWindow{.backing = backed.backing, .name = backed.name, .axes = std::move(axes)});
+    }
     auto read = build_executor(OpKind::DiskRead, body.tensor(slab_id).dtype, slab_dims.size(), OpData{io}, body, {},
                                std::span<TensorId const>{&slab_id, 1});
     ctx.record(OpKind::DiskRead, fmt::format("read_slab({})", backed.name), {}, {slab_id}, std::move(read), std::move(io));
@@ -320,14 +377,14 @@ void emit_body(Graph &body, Rewrite const &rw, AxisWalk const &walk, std::size_t
     std::string const &lo     = bounds.start[0][0];
     std::string const &hi     = bounds.end[0][0];
 
-    auto                       &slab        = read_slab<T>(body, rw.backed, rw.dims, walk, loop);
+    auto                       &slab        = read_slab<T>(body, rw.backed, rw.dims, walk, loop, rw.prefix);
     auto const                 &slab_view   = view_runtime(slab, std::vector<ViewAxis>(slab.rank(), ViewAxis::full()));
     auto                       &destination = view_over<T>(rw.destination, lo, hi);
     RuntimeTensorView<T> const *other       = nullptr;
     if (rw.shared) {
         other = &slab_view;
     } else if (rw.partner.has_value()) {
-        auto &partner_slab = read_slab<T>(body, *rw.partner, rw.partner_dims, walk, loop);
+        auto &partner_slab = read_slab<T>(body, *rw.partner, rw.partner_dims, walk, loop, rw.prefix);
         other              = &view_runtime(partner_slab, std::vector<ViewAxis>(partner_slab.rank(), ViewAxis::full()));
     } else {
         other = &view_over<T>(rw.other, lo, hi);
@@ -425,6 +482,9 @@ std::vector<std::size_t> last_axis_block(std::vector<std::size_t> dims, std::siz
 /// axes: the same letter ends both, appears once in each and at most once in the output, the two
 /// axes have one extent, and no permutation operator reorders anything.
 bool pairable(EinsumDescriptor const &desc, BackedOperand const &a, BackedOperand const &b) {
+    if ((!a.full && a.box.empty()) || (!b.full && b.box.empty())) {
+        return false;
+    }
     auto const lists = einsum_index_lists(desc);
     if (!lists.operators.empty() || lists.a.empty() || lists.b.empty() || lists.a.back() != lists.b.back()) {
         return false;
@@ -433,9 +493,33 @@ bool pairable(EinsumDescriptor const &desc, BackedOperand const &a, BackedOperan
     if (occurrences(lists.a, letter) != 1 || occurrences(lists.b, letter) != 1 || occurrences(lists.c, letter) > 1) {
         return false;
     }
-    auto const &da = a.backing->dims;
-    auto const &db = b.backing->dims;
+    auto const &da = a.dims;
+    auto const &db = b.dims;
     return !da.empty() && !db.empty() && da.back() == db.back() && da.back() > 0 && a.backing->dtype == b.backing->dtype;
+}
+
+/// The bytes an operand of a backed tensor spans: the whole tensor, or the view's box.
+std::size_t operand_bytes(BackedOperand const &operand) {
+    std::size_t elements = 1;
+    std::size_t stored   = 1;
+    for (std::size_t const extent : operand.backing->dims) {
+        stored *= extent;
+    }
+    for (std::size_t const extent : operand.dims) {
+        elements *= extent;
+    }
+    return stored == 0 ? 0 : detail::stored_bytes(*operand.backing) / stored * elements;
+}
+
+/// The extents of one block of an operand in the stored tensor's axes, and which of them are whole.
+std::pair<std::vector<std::size_t>, std::vector<bool>> stored_block(BackedOperand const &operand, std::size_t block) {
+    std::vector<std::size_t> extents = operand.dims;
+    extents.back()                   = block;
+    std::vector<bool> whole(extents.size());
+    for (std::size_t p = 0; p < extents.size(); ++p) {
+        whole[p] = p < operand.backing->dims.size() && extents[p] == operand.backing->dims[p];
+    }
+    return {extents, whole};
 }
 
 /// Which axes a block of @p block along the last of @p dims covers whole.
@@ -684,6 +768,17 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
             BackedOperand const *larger = nullptr;
             bool                 paired = false;
             if (in_a && in_b && a_read && b_read) {
+                // Both read whole or through fixed boxes, the same letter last in each: both are read
+                // in matching blocks of it, so neither is held, unless what the two span fits the
+                // budget and is better read once. One operand on both sides, the same tensor through
+                // the same box, is read once a block and the slab serves both slots.
+                if (pairable(*desc, *in_a, *in_b)) {
+                    bool const        one   = in_a->object == in_b->object && in_a->full == in_b->full && same_box(in_a->box, in_b->box);
+                    std::size_t const spans = operand_bytes(*in_a) + (one ? 0 : operand_bytes(*in_b));
+                    paired                  = spans > cap;
+                }
+            }
+            if (in_a && in_b && a_read && b_read && !paired) {
                 bool streamed = false;
                 for (BackedOperand const *box : {&*in_a, &*in_b}) {
                     if (!box->full && box->view_node && readable(*box) &&
@@ -697,10 +792,7 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
                     again = true;
                     continue;
                 }
-                // Both read whole, both over their share, and the same letter last in each: both are
-                // read in matching blocks of it, so neither is held. One tensor on both sides is then
-                // read once a block and the slab serves both slots.
-                paired = in_a->full && in_b->full && pairable(*desc, *in_a, *in_b);
+
                 // Otherwise the larger is read a slab at a time and the smaller held, which holds less
                 // than both. One tensor on both sides is held for one side anyway, and a slab of it
                 // read beside that would read it twice.
@@ -717,11 +809,10 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
             if (!readable(use)) {
                 continue;
             }
-            std::size_t const whole = detail::stored_bytes(backing);
             // A view that slices the tensor names the box this contraction needs, and a loop around
             // it (AxisTiling's, typically) has already chosen that box. It is read as it stands,
             // every time the view would have been made, rather than a loop of this pass's own.
-            if (!use.full) {
+            if (!use.full && !paired) {
                 if (!use.view_node) {
                     note_skip(UnseenView, where, Decision{.tensors = {use.name}});
                 } else if (stream_box(graph, *use.view_node, use.name, use.backing, describe(node, *desc), std::nullopt)) {
@@ -737,7 +828,7 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
                 continue;
             }
             auto const &mine = use.slot == 1 ? lists.a : lists.b;
-            if (mine.empty() || backing.dims.empty() || backing.dims.back() == 0) {
+            if (mine.empty() || use.dims.empty() || use.dims.back() == 0) {
                 note_skip(NoLastAxis, where, Decision{.tensors = {use.name}});
                 continue;
             }
@@ -787,18 +878,18 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
             rw.ab_prefactor       = desc->ab_prefactor;
             rw.other              = *other_view;
             rw.destination        = *destination_view;
-            rw.dims               = backing.dims;
+            rw.dims               = use.dims;
             rw.summed             = rw.destination.streamed.empty();
-            std::size_t per_index = whole / backing.dims.back();
+            std::size_t per_index = operand_bytes(use) / use.dims.back();
             if (paired) {
                 rw.partner      = *in_b;
-                rw.shared       = in_a->object == in_b->object;
-                rw.partner_dims = in_b->backing->dims;
+                rw.shared       = in_a->object == in_b->object && in_a->full == in_b->full && same_box(in_a->box, in_b->box);
+                rw.partner_dims = in_b->dims;
                 if (!rw.shared) {
-                    per_index += detail::stored_bytes(*in_b->backing) / in_b->backing->dims.back();
+                    per_index += operand_bytes(*in_b) / in_b->dims.back();
                 }
             }
-            rw.block  = std::clamp<std::size_t>(cap / std::max<std::size_t>(per_index, 1), 1, backing.dims.back());
+            rw.block  = std::clamp<std::size_t>(cap / std::max<std::size_t>(per_index, 1), 1, use.dims.back());
             rw.label  = node.label;
             rw.prefix = fmt::format("slab:{}", _stats.num_streamed);
 
@@ -824,7 +915,7 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
                         extent_of[letters[p]] = dims[p];
                     }
                 };
-                note_extents(mine, backing.dims);
+                note_extents(mine, use.dims);
                 note_extents(theirs, other->dims);
                 note_extents(lists.c, destination->dims);
                 for (auto const &[name, extent] : extent_of) {
@@ -836,7 +927,7 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
             void const *const held = larger == nullptr ? nullptr : larger == &*in_a ? in_b->object : in_a->object;
             graph.replace_nodes(remove, {});
             std::size_t const position = i - below;
-            auto const        walks    = streamed_walks(backing.dims.back(), rw.block, rw.summed);
+            auto const        walks    = streamed_walks(use.dims.back(), rw.block, rw.summed);
             compute_graph::detail::dispatch_scalar_type(backing.dtype, [&]<typename T>(T) {
                 for (std::size_t l = 0; l < walks.size(); ++l) {
                     std::size_t const iterations = walk_iterations({walks[l]});
@@ -850,25 +941,26 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
                 }
             });
 
-            double const reads = _replays * std::ceil(static_cast<double>(backing.dims.back()) / static_cast<double>(rw.block));
-            std::string  partner_name;
-            if (paired) {
-                partner_name = rw.shared ? use.name : in_b->name;
-            }
+            double const      reads        = _replays * std::ceil(static_cast<double>(use.dims.back()) / static_cast<double>(rw.block));
+            std::string const partner_name = paired ? in_b->name : std::string{};
             _stats.records.push_back(Record{.tensor  = use.name,
                                             .label   = rw.label,
-                                            .extent  = backing.dims.back(),
+                                            .extent  = use.dims.back(),
                                             .block   = rw.block,
-                                            .bytes   = whole,
+                                            .bytes   = operand_bytes(use),
                                             .flops   = flops,
                                             .summed  = rw.summed,
-                                            .partner = partner_name});
-            note_box(use.backing, use.name, last_axis_block(backing.dims, rw.block), last_axis_whole(backing.dims, rw.block), reads);
+                                            .partner = partner_name,
+                                            .shared  = rw.shared});
+            {
+                auto const [extents, whole_axis] = stored_block(use, rw.block);
+                note_box(use.backing, use.name, extents, whole_axis, reads);
+            }
             _stats.streamed.push_back(use.name);
             _stats.blocks.push_back(static_cast<std::int64_t>(rw.block));
             if (paired && !rw.shared) {
-                note_box(in_b->backing, in_b->name, last_axis_block(rw.partner_dims, rw.block), last_axis_whole(rw.partner_dims, rw.block),
-                         reads);
+                auto const [extents, whole_axis] = stored_block(*in_b, rw.block);
+                note_box(in_b->backing, in_b->name, extents, whole_axis, reads);
                 _stats.streamed.push_back(in_b->name);
                 _stats.blocks.push_back(static_cast<std::int64_t>(rw.block));
             }
@@ -1288,7 +1380,8 @@ void SlabStreaming::record_decisions() {
                                             "its own slice",
                             record.bytes, intensity) +
                     (record.partner.empty()            ? std::string{}
-                     : record.partner == record.tensor ? "; one read of each block serves both operands"
+                     : record.shared                   ? "; one read of each block serves both operands"
+                     : record.partner == record.tensor ? std::string{"; another box of it is read in the same blocks beside it"}
                                                        : fmt::format("; '{}' is read in the same blocks beside it", record.partner)),
                 std::move(about));
     }

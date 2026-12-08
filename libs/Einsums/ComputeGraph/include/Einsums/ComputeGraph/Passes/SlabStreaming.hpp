@@ -67,7 +67,10 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
  * once in each, are read in matching blocks of it, so neither is held whole; the budget is split
  * over the two slabs. The pair dots of explicitly correlated MP2, ``k,l <- k,l,p,q ; l,k,p,q``,
  * are this shape. One tensor on both sides is read once a block, and the slab serves both
- * slots. Of two backed operands over their share that end in different letters, the larger is
+ * slots. Either operand may be a view with constant bounds, no permutation and no dropped axis:
+ * its box is read a block of its last axis at a time, from where the box starts in the stored
+ * tensor, unless what the two operands span fits the budget, when each box is read whole once.
+ * Of two backed operands over their share that end in different letters, the larger is
  * streamed and the smaller held.
  *
  * The slab reads run in order with the contraction: a block's read finishes before its
@@ -274,9 +277,11 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
         bool        summed{false};
         bool        writes{false}; ///< The contraction produces the tensor into its storage.
         bool        box{false};    ///< A view's box is moved in place of the view.
-        /// The other operand of a contraction both of whose operands are read in matching blocks;
-        /// the tensor's own name when both operands are one tensor. Empty otherwise.
+        /// The other operand's tensor, when both operands of the contraction are read in matching
+        /// blocks; empty otherwise. It may be the same tensor through another box.
         std::string partner;
+        /// Both operands are one tensor through one box, so one read serves both.
+        bool shared{false};
         /// For a box: its extent on each declared axis, and whether that is the whole axis, which
         /// with the order the tensor ends up stored in gives its runs.
         std::vector<std::size_t> extents;
