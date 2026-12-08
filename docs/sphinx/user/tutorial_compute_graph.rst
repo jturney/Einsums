@@ -273,6 +273,34 @@ with ``cg.index_space``, and annotation takes names rather than ids:
     pm = cg.PassManager()
     pm.add(scaling)
     pm.run(g)
+
+Direct sums
+-----------
+
+Some spaces are laid end to end inside a larger one. An explicitly correlated
+method stores its RI basis as the orbital basis followed by the complementary
+auxiliary basis, so an axis over ``ri`` holds the ``obs`` functions first and
+the ``cabs`` functions after them. ``declare_direct_sum`` records that layout,
+with each part's extent, and also declares each part contained in the whole and
+the parts disjoint from each other:
+
+.. code-block:: python
+
+    registry.declare_direct_sum("ri", [("obs", nbf), ("cabs", ncabs)])
+    cg.annotate(K, ("ri", "ri"), graph=g)
+
+    with cg.capture(g):
+        K_oc = cg.view(K, ["obs", "cabs"])     # K[:nbf, nbf:]
+        K_c  = cg.view(K, ["cabs", (-1, -1)])  # K[nbf:, :]
+
+Each axis of ``cg.view`` takes a ``(lo, hi)`` range, ``(-1, -1)`` for the whole
+axis, or a space name. A name selects that part's block of an axis annotated with
+a sum that contains it, through nested sums too, and the view's axis is annotated
+with the part, so contractions over the view bind their letters to ``obs`` and
+``cabs`` without a second annotation. The axis must be exactly as long as the
+sum's declared total; a layout that does not describe the tensor is refused when
+the view is captured rather than read at the wrong offset. From C++ the same view
+is ``cg::view_subspaces(K, {"obs", "cabs"})``.
     print(scaling.report_string())
 
 Cost polynomials reach Python as their renderings - ``scaling.total_flops_str()``

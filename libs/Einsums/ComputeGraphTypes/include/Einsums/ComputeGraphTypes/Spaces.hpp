@@ -33,6 +33,7 @@
 #include <Einsums/Config/Namespace.hpp>
 #include <Einsums/Python/Annotations.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -512,6 +513,166 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE SpaceRegi
     }
 
     /**
+     * @brief Declare @p whole the direct sum of @p parts, in order, each with its extent.
+     *
+     * ``declare_direct_sum("ri", {{"obs", nbf}, {"cabs", ncabs}})`` says an axis over ri holds
+     * the obs elements first and the cabs elements after them, nbf + ncabs in all, so cabs sits
+     * at offset nbf. A view of such an axis can then be asked for by part name
+     * (``cg::view_subspaces``) instead of by a hand-written range. Each part is also declared
+     * contained in @p whole and the parts disjoint from each other, so the relation queries
+     * agree with the layout. A part may itself be a direct sum; its declared total must then
+     * equal the extent given here, whichever is declared first.
+     *
+     * Declaring the same layout again is a no-op. The declaration is atomic: when it throws,
+     * nothing it would have declared is kept.
+     *
+     * @param[in] whole The name of the space the parts make up.
+     * @param[in] parts Each part's name and extent, in storage order. At least one.
+     * @throws std::invalid_argument if a name is not registered, if @p parts is empty, names a
+     *         space twice or names @p whole, if @p whole already has a different layout, if an
+     *         extent disagrees with a nested sum's, or if the containments and disjointness the
+     *         layout implies contradict what is already declared.
+     * @versionadded{2.0.0}
+     */
+    APIARY_EXPOSE void declare_direct_sum(std::string const &whole, std::vector<std::pair<std::string, std::size_t>> const &parts) {
+        std::vector<std::pair<SpaceId, std::size_t>> ids;
+        ids.reserve(parts.size());
+        auto const id_of = [this](std::string const &name) {
+            auto const found = find(name);
+            if (!found.has_value()) {
+                throw std::invalid_argument("SpaceRegistry::declare_direct_sum: no space named '" + name + "' is registered");
+            }
+            return *found;
+        };
+        for (auto const &[name, extent] : parts) {
+            ids.emplace_back(id_of(name), extent);
+        }
+        declare_direct_sum(id_of(whole), ids);
+    }
+
+    /// @brief The same declaration, naming the spaces by id.
+    /// @param[in] whole The space the parts make up.
+    /// @param[in] parts Each part and its extent, in storage order.
+    void declare_direct_sum(SpaceId whole, std::vector<std::pair<SpaceId, std::size_t>> const &parts) {
+        std::scoped_lock const guard(_mutex);
+        char const            *what = "declare_direct_sum";
+        std::size_t const      w    = check(whole, what);
+        if (parts.empty()) {
+            throw std::invalid_argument("SpaceRegistry::declare_direct_sum: '" + _spaces[w].name + "' needs at least one part");
+        }
+
+        std::vector<DirectSumPart> layout;
+        std::size_t                offset = 0;
+        for (auto const &[part, extent] : parts) {
+            std::size_t const p = check(part, what);
+            if (p == w) {
+                throw std::invalid_argument("SpaceRegistry::declare_direct_sum: '" + _spaces[w].name + "' cannot be a part of itself");
+            }
+            if (std::ranges::any_of(layout, [&](DirectSumPart const &seen) { return seen.space == part; })) {
+                throw std::invalid_argument("SpaceRegistry::declare_direct_sum: '" + _spaces[p].name + "' appears twice in '" +
+                                            _spaces[w].name + "'");
+            }
+            if (auto const nested = total_of(p); nested.has_value() && *nested != extent) {
+                throw std::invalid_argument("SpaceRegistry::declare_direct_sum: '" + _spaces[p].name + "' is given extent " +
+                                            std::to_string(extent) + " but is itself the direct sum of " + std::to_string(*nested));
+            }
+            layout.push_back(DirectSumPart{.space = part, .offset = offset, .extent = extent});
+            offset += extent;
+        }
+
+        if (auto const held = _sums.find(whole.value()); held != _sums.end()) {
+            if (held->second == layout) {
+                return;
+            }
+            throw std::invalid_argument("SpaceRegistry::declare_direct_sum: '" + _spaces[w].name +
+                                        "' already has a different direct-sum layout");
+        }
+        // Where the whole is itself a part of a declared sum, the total must be the extent it was given there.
+        for (auto const &[outer, outer_parts] : _sums) {
+            for (DirectSumPart const &part : outer_parts) {
+                if (part.space == whole && part.extent != offset) {
+                    throw std::invalid_argument("SpaceRegistry::declare_direct_sum: '" + _spaces[w].name + "' totals " +
+                                                std::to_string(offset) + " but is a part of '" + _spaces[outer].name + "' with extent " +
+                                                std::to_string(part.extent));
+                }
+            }
+        }
+
+        Matrix contained = _contained;
+        Matrix disjoint  = _disjoint;
+        for (DirectSumPart const &part : layout) {
+            auto const p = static_cast<std::size_t>(part.space.value());
+            if (reaches(contained, w, p)) {
+                throw std::invalid_argument("SpaceRegistry::declare_direct_sum: '" + _spaces[p].name + "' within '" + _spaces[w].name +
+                                            "' contradicts the declared containment '" + _spaces[w].name + "' within '" + _spaces[p].name +
+                                            "'");
+            }
+            close_edge(contained, p, w);
+        }
+        for (std::size_t i = 0; i < layout.size(); ++i) {
+            for (std::size_t j = i + 1; j < layout.size(); ++j) {
+                auto const a   = static_cast<std::size_t>(layout[i].space.value());
+                auto const b   = static_cast<std::size_t>(layout[j].space.value());
+                disjoint[a][b] = 1;
+                disjoint[b][a] = 1;
+            }
+        }
+        validate(contained, disjoint, what);
+        _contained = std::move(contained);
+        _disjoint  = std::move(disjoint);
+        _sums.emplace(whole.value(), std::move(layout));
+    }
+
+    /**
+     * @brief The total extent of @p whole, when it is a declared direct sum.
+     * @param[in] whole The space to ask about.
+     * @return The sum of its parts' extents, or nothing when no layout is declared for it.
+     * @throws std::invalid_argument if the id is invalid.
+     * @versionadded{2.0.0}
+     */
+    APIARY_EXPOSE [[nodiscard]] std::optional<std::size_t> direct_sum_extent(SpaceId whole) const {
+        std::scoped_lock const guard(_mutex);
+        return total_of(check(whole, "direct_sum_extent"));
+    }
+
+    /**
+     * @brief The parts of @p whole, in storage order, when it is a declared direct sum.
+     * @param[in] whole The space to ask about.
+     * @return Its parts, empty when no layout is declared for it.
+     * @throws std::invalid_argument if the id is invalid.
+     * @versionadded{2.0.0}
+     */
+    APIARY_EXPOSE [[nodiscard]] std::vector<SpaceId> direct_sum_parts(SpaceId whole) const {
+        std::scoped_lock const guard(_mutex);
+        (void)check(whole, "direct_sum_parts");
+        std::vector<SpaceId> out;
+        if (auto const held = _sums.find(whole.value()); held != _sums.end()) {
+            for (DirectSumPart const &part : held->second) {
+                out.push_back(part.space);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * @brief Where @p part sits along an axis over @p whole: its offset and its extent.
+     *
+     * Follows nested sums, so a part of a part is found at the sum of the two offsets.
+     *
+     * @param[in] whole The space the axis ranges over.
+     * @param[in] part The space whose block is wanted.
+     * @return ``(offset, extent)``, or nothing when @p part is not inside @p whole's declared layout.
+     * @throws std::invalid_argument if either id is invalid.
+     * @versionadded{2.0.0}
+     */
+    APIARY_EXPOSE [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> subspace_range(SpaceId whole, SpaceId part) const {
+        std::scoped_lock const guard(_mutex);
+        (void)check(whole, "subspace_range");
+        (void)check(part, "subspace_range");
+        return range_of(whole, part);
+    }
+
+    /**
      * @brief Whether @p smaller has a smaller scale than @p larger.
      * @param[in] smaller The candidate smaller space.
      * @param[in] larger The candidate larger space.
@@ -622,6 +783,41 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE SpaceRegi
   private:
     /// Square boolean relation matrix, one row and column per registered space.
     using Matrix = std::vector<std::vector<std::uint8_t>>;
+
+    /// One part of a declared direct sum: which space, where it starts, how long it is.
+    struct DirectSumPart {
+        SpaceId     space;
+        std::size_t offset{0};
+        std::size_t extent{0};
+
+        bool operator==(DirectSumPart const &) const = default;
+    };
+
+    /// The total of @p whole's declared layout, or nothing. Caller holds the mutex.
+    [[nodiscard]] std::optional<std::size_t> total_of(std::size_t whole) const {
+        auto const held = _sums.find(static_cast<std::uint32_t>(whole));
+        if (held == _sums.end()) {
+            return std::nullopt;
+        }
+        return held->second.back().offset + held->second.back().extent;
+    }
+
+    /// @p part's block inside @p whole, through nested sums. Caller holds the mutex.
+    [[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>> range_of(SpaceId whole, SpaceId part) const {
+        auto const held = _sums.find(whole.value());
+        if (held == _sums.end()) {
+            return std::nullopt;
+        }
+        for (DirectSumPart const &entry : held->second) {
+            if (entry.space == part) {
+                return std::pair{entry.offset, entry.extent};
+            }
+            if (auto const inner = range_of(entry.space, part); inner.has_value()) {
+                return std::pair{entry.offset + inner->first, inner->second};
+            }
+        }
+        return std::nullopt;
+    }
 
     /**
      * @brief Validate an id and turn it into a storage index.
@@ -746,6 +942,9 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE SpaceRegi
 
     /// Declared disjointness, symmetric. Derived disjointness is computed by @ref derived_disjoint.
     Matrix _disjoint;
+
+    /// Declared direct-sum layouts, keyed by the whole's id.
+    std::unordered_map<std::uint32_t, std::vector<DirectSumPart>> _sums;
 };
 
 EINSUMS_NAMESPACE_END(compute_graph)

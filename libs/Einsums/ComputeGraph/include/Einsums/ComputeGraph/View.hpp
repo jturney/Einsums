@@ -655,6 +655,126 @@ view_python(ParentT &parent, std::vector<std::pair<std::int64_t, std::int64_t>> 
     return view_runtime(parent, std::move(axes));
 }
 
+/// @brief A view whose axes may be named by a part of a declared direct sum.
+///
+/// One entry per parent axis in each list. Where @p spaces names a space, the axis must be
+/// annotated with a direct sum that contains it (``SpaceRegistry::declare_direct_sum``), and the
+/// view takes that part's block of the axis; naming the axis's own space takes all of it. Where
+/// @p spaces is empty the axis follows @p ranges as in @ref view_python. The parent's axis must
+/// be as long as its sum's declared total, so a layout that does not describe the tensor is
+/// refused at capture instead of reading the wrong block.
+///
+/// The view's axes are annotated too: a named axis with the part it selects, a whole axis with
+/// the parent's space, so a contraction over the view binds its letters to the right spaces.
+/// The recorded View node holds the resolved ranges, as a range view would.
+///
+/// Must be called inside a capture context.
+///
+/// @code
+///   reg.declare_direct_sum("ri", [("obs", nbf), ("cabs", ncabs)])
+///   g.annotate_spaces(K, [ri, ri])
+///   with cg.capture(g):
+///       K_oc = cg.view(K, ["obs", "cabs"])   # K[:nbf, nbf:]
+/// @endcode
+/// @throws std::invalid_argument if a list's length differs from the parent's rank, if a named
+///         space is not registered, if the axis carries no direct sum containing it, or if the
+///         axis's extent differs from the sum's declared total.
+/// @versionadded{2.0.0}
+template <RuntimeRankTensorConcept ParentT>
+// clang-format off
+APIARY_EXPOSE
+APIARY_MODULE("graph")
+APIARY_RVP(reference)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::RuntimeTensorView<float>)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::RuntimeTensorView<double>)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::RuntimeTensorView<std::complex<float>>)
+APIARY_INSTANTIATE_AS("view_subspaces", einsums::RuntimeTensorView<std::complex<double>>)
+// clang-format on
+RuntimeTensorView<typename std::remove_cvref_t<ParentT>::ValueType> &
+view_subspaces_python(ParentT &parent, std::vector<std::pair<std::int64_t, std::int64_t>> const &ranges,
+                      std::vector<std::string> const &spaces) {
+    if (ranges.size() != parent.rank() || spaces.size() != parent.rank()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::view: {} ranges and {} space names for a rank-{} parent", ranges.size(),
+                                spaces.size(), parent.rank());
+    }
+    auto &ctx = CaptureContext::current();
+    if (!ctx.is_capturing() || ctx.graph() == nullptr) {
+        EINSUMS_THROW_EXCEPTION(std::logic_error, "cg::view by space name called outside of capture");
+    }
+    Graph         &graph                = *ctx.graph();
+    SpaceRegistry &registry             = graph.space_registry();
+    auto const [parent_id, parent_slot] = ctx.get_slot(parent);
+    (void)parent_slot;
+    auto const &annotations = graph.tensor_spaces(parent_id);
+
+    std::vector<ViewAxis> axes;
+    std::vector<SpaceId>  result_spaces;
+    for (std::size_t axis = 0; axis < parent.rank(); ++axis) {
+        SpaceId const axis_space = axis < annotations.size() ? annotations[axis] : SpaceId{};
+        if (spaces[axis].empty()) {
+            auto const [lo, hi] = ranges[axis];
+            bool const whole    = lo < 0 && hi < 0;
+            axes.push_back(whole ? ViewAxis::full() : ViewAxis::range(lo, hi));
+            result_spaces.push_back(whole ? axis_space : SpaceId{});
+            continue;
+        }
+        auto const part = registry.find(spaces[axis]);
+        if (!part.has_value()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::view: no space named '{}' is registered", spaces[axis]);
+        }
+        if (!axis_space.valid()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "cg::view: axis {} of '{}' carries no space annotation, so '{}' cannot be found along it; annotate "
+                                    "the axis with the direct sum that contains it",
+                                    axis, parent.name(), spaces[axis]);
+        }
+        if (*part == axis_space) {
+            axes.push_back(ViewAxis::full());
+            result_spaces.push_back(axis_space);
+            continue;
+        }
+        auto const block = registry.subspace_range(axis_space, *part);
+        if (!block.has_value()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::view: '{}' is not a part of '{}', the space axis {} of '{}' ranges over",
+                                    spaces[axis], registry.space(axis_space).name, axis, parent.name());
+        }
+        auto const total = registry.direct_sum_extent(axis_space);
+        if (!total.has_value() || *total != parent.dim(axis)) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "cg::view: axis {} of '{}' has extent {}, but the direct sum '{}' it is annotated with totals {}", axis,
+                                    parent.name(), parent.dim(axis), registry.space(axis_space).name, total.value_or(0));
+        }
+        auto const lo = static_cast<std::int64_t>(block->first);
+        axes.push_back(ViewAxis::range(lo, lo + static_cast<std::int64_t>(block->second)));
+        result_spaces.push_back(*part);
+    }
+
+    auto &slice                 = view_runtime(parent, std::move(axes));
+    auto const [slice_id, slot] = ctx.get_slot(slice);
+    (void)slot;
+    for (std::size_t axis = 0; axis < result_spaces.size(); ++axis) {
+        if (result_spaces[axis].valid()) {
+            graph.annotate_space_axis(slice_id, axis, result_spaces[axis]);
+        }
+    }
+    return slice;
+}
+
+/// @brief A view taking, along each axis, the block of the named direct-sum part.
+///
+/// @ref view_subspaces_python with every axis named; an empty name takes the whole axis.
+/// @versionadded{2.0.0}
+template <RuntimeRankTensorConcept ParentT>
+RuntimeTensorView<typename std::remove_cvref_t<ParentT>::ValueType> &view_subspaces(ParentT                        &parent,
+                                                                                    std::vector<std::string> const &spaces) {
+    std::vector<std::pair<std::int64_t, std::int64_t>> const whole(parent.rank(), {-1, -1});
+    return view_subspaces_python(parent, whole, spaces);
+}
+
 /// @brief Python-friendly indexed view supporting rank-reducing integer indices.
 ///
 /// One ``(kind, a, b)`` triple per parent axis:

@@ -244,6 +244,32 @@ def _resolve_space(registry, space):
     return space
 
 
+def view(parent, axes):
+    """A graph-registered view of ``parent``, one entry of ``axes`` per parent axis.
+
+    Each entry is a ``(lo, hi)`` range, ``(-1, -1)`` for the whole axis, or the
+    name of a space. A name selects that part's block of an axis annotated with
+    a direct sum (``SpaceRegistry.declare_direct_sum``); naming the axis's own
+    space takes all of it. The view's axes are annotated with the spaces they
+    select, so a contraction over the view binds its letters to them.
+
+    Must be called inside ``capture``::
+
+        reg.declare_direct_sum("ri", [("obs", nbf), ("cabs", ncabs)])
+        cg.annotate(K, ["ri", "ri"], graph=g)
+        with cg.capture(g):
+            K_oc = cg.view(K, ["obs", "cabs"])     # K[:nbf, nbf:]
+            K_c = cg.view(K, ["cabs", (-1, -1)])   # K[nbf:, :]
+    """
+    core = _core()
+    axes = list(axes)
+    if not any(isinstance(a, str) for a in axes):
+        return core.view(parent, axes)
+    ranges = [(-1, -1) if isinstance(a, str) else tuple(a) for a in axes]
+    spaces = [a if isinstance(a, str) else "" for a in axes]
+    return core.view_subspaces(parent, ranges, spaces)
+
+
 def _resolve_tag(tag):
     """Turn an ``annotate`` tag argument into a ``ProvenanceTag``.
 
