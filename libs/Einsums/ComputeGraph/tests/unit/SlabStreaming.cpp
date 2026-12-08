@@ -485,6 +485,76 @@ TEST_CASE("SlabStreaming streams the larger of two backed operands over their sh
     check_close(c, expected);
 }
 
+TEST_CASE("SlabStreaming reads two backed operands in matching blocks of their shared last letter", "[ComputeGraph][Pass][SlabStreaming]") {
+    // The pair dot of explicitly correlated MP2, S[k,l] = G[k,l,p,q] F[l,k,p,q]: both operands are
+    // over the budget and end in the summed letter q, so both are read a block of q at a time and
+    // neither is held whole beside the other.
+    constexpr std::size_t no = 2;
+    constexpr std::size_t nn = 6;
+    MemoryStore           store_g(filled("G", {no, no, nn, nn}, 5U));
+    MemoryStore           store_f(filled("F", {no, no, nn, nn}, 17U));
+    auto                  s  = filled("S", {no, no}, 23U);
+    auto const            s0 = testing::reference_of(s);
+
+    cg::Graph graph("pair_dot");
+    auto     &g = graph.declare_runtime_tensor<double>("G", {no, no, nn, nn});
+    auto     &f = graph.declare_runtime_tensor<double>("F", {no, no, nn, nn});
+    graph.annotate_backing(g, store_g.backing());
+    graph.annotate_backing(f, store_f.backing());
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("k,l <- k,l,p,q ; l,k,p,q", 0.5, &s, 2.0, g, f);
+    }
+
+    // Two columns of q of both tensors fit, and neither tensor does.
+    std::size_t const column = no * no * nn * sizeof(double);
+    auto const        pass   = stream(graph, static_cast<std::int64_t>(2 * 2 * column));
+    REQUIRE(pass->num_streamed() == 1);
+    CHECK(pass->streamed() == std::vector<std::string>{"G", "F"});
+    CHECK_FALSE(declined_because(*pass, "held whole beside"));
+
+    graph.execute();
+    CHECK_FALSE(store_g.read_whole());
+    CHECK_FALSE(store_f.read_whole());
+    CHECK(store_g.reads.size() == 3);
+    CHECK(store_f.reads.size() == 3);
+
+    auto const expected = testing::reference_einsum("k,l <- k,l,p,q ; l,k,p,q", 0.5, s0, 2.0, store_g.source, store_f.source);
+    check_close(s, expected);
+}
+
+TEST_CASE("SlabStreaming reads one block for both slots when both operands are one backed tensor", "[ComputeGraph][Pass][SlabStreaming]") {
+    constexpr std::size_t no   = 2;
+    constexpr std::size_t nn   = 6;
+    auto const            spec = GENERATE(std::string("k,l <- k,l,p,q ; l,k,p,q"), std::string("k,l <- k,l,p,q ; k,l,p,q"));
+    CAPTURE(spec);
+    MemoryStore store_f(filled("F", {no, no, nn, nn}, 17U));
+    auto        s = RuntimeTensor<double>("S", std::vector<std::size_t>{no, no});
+    s.zero();
+
+    cg::Graph graph("pair_norm");
+    auto     &f = graph.declare_runtime_tensor<double>("F", {no, no, nn, nn});
+    graph.annotate_backing(f, store_f.backing());
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum(cg::EinsumFormatString(spec), &s, f, f);
+    }
+
+    // Four columns of q fit: one tensor, so the whole budget goes to its block.
+    std::size_t const column = no * no * nn * sizeof(double);
+    auto const        pass   = stream(graph, static_cast<std::int64_t>(4 * column));
+    REQUIRE(pass->num_streamed() == 1);
+    CHECK(pass->streamed() == std::vector<std::string>{"F"});
+    CHECK_FALSE(declined_because(*pass, "both operands of the contraction are backed"));
+
+    graph.execute();
+    CHECK_FALSE(store_f.read_whole());
+    CHECK(store_f.reads.size() == 2);
+
+    auto const expected = testing::reference_einsum(spec, store_f.source, store_f.source);
+    check_close(s, expected);
+}
+
 TEST_CASE("SlabStreaming leaves a backed tensor that fits its share to the whole load", "[ComputeGraph][Pass][SlabStreaming]") {
     MemoryStore store(filled("B", {4, 3}, 11U));
     auto const  a = filled("A", {5, 4}, 3U);
@@ -1114,15 +1184,15 @@ TEST_CASE("SlabStreaming produces a write-backed tensor its setup body computes"
 
 TEST_CASE("SlabStreaming loads a streamed-out tensor whole for a reader it cannot stream, after the writes",
           "[ComputeGraph][Pass][SlabStreaming]") {
-    // D[i,l] = T[i,j] T[l,j] reads T twice, which this pass declines, so T is filled whole from its
-    // storage. The fill carries the storage's key, so it runs after the block loops that wrote it.
+    // D[j,l] = T[i,j] T[i,l] reads T twice, ending in two different letters, which this pass declines,
+    // so T is filled whole from its storage. The fill carries the storage's key, so it runs after the block loops that wrote it.
     constexpr std::size_t ni = 4;
     constexpr std::size_t nk = 3;
     constexpr std::size_t nj = 5;
     WriteStore            store("T");
     auto const            a = filled("A", {ni, nk}, 3U);
     auto const            b = filled("B", {nk, nj}, 7U);
-    auto                  d = RuntimeTensor<double>("D", std::vector<std::size_t>{ni, ni});
+    auto                  d = RuntimeTensor<double>("D", std::vector<std::size_t>{nj, nj});
     d.zero();
 
     cg::Graph graph("whole_reader");
@@ -1131,7 +1201,7 @@ TEST_CASE("SlabStreaming loads a streamed-out tensor whole for a reader it canno
     {
         cg::CaptureGuard const guard(graph);
         cg::einsum("i,j <- i,k ; k,j", &t, a, b);
-        cg::einsum("i,l <- i,j ; l,j", &d, t, t);
+        cg::einsum("j,l <- i,j ; i,l", &d, t, t);
     }
     auto const pass = stream(graph, static_cast<std::int64_t>(2 * ni * sizeof(double)));
     REQUIRE(pass->num_written() == 1);
@@ -1169,6 +1239,42 @@ TEST_CASE("SlabStreaming loads a streamed-out tensor whole for a reader it canno
     CHECK(store.reads[0] == Ranges{{0, ni}, {0, nj}});
 
     auto const want_t = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
+    auto const want_d = testing::reference_einsum("j,l <- i,j ; i,l", want_t, want_t);
+    check_close(d, want_d);
+}
+
+TEST_CASE("SlabStreaming reads a streamed-out tensor on both sides in shared blocks, after the writes",
+          "[ComputeGraph][Pass][SlabStreaming]") {
+    // D[i,l] = T[i,j] T[l,j] reads T on both sides, ending in j both times, so the loops that read
+    // it take one slab of j for both slots. The reads go to the storage the write loops filled, so
+    // they must come after every write.
+    constexpr std::size_t ni = 4;
+    constexpr std::size_t nk = 3;
+    constexpr std::size_t nj = 5;
+    WriteStore            store("T");
+    auto const            a = filled("A", {ni, nk}, 3U);
+    auto const            b = filled("B", {nk, nj}, 7U);
+    auto                  d = RuntimeTensor<double>("D", std::vector<std::size_t>{ni, ni});
+    d.zero();
+
+    cg::Graph graph("paired_reader");
+    auto     &t = graph.declare_runtime_tensor<double>("T", {ni, nj});
+    graph.annotate_backing(t, store.backing());
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("i,j <- i,k ; k,j", &t, a, b);
+        cg::einsum("i,l <- i,j ; l,j", &d, t, t);
+    }
+    auto const pass = stream(graph, static_cast<std::int64_t>(2 * ni * sizeof(double)));
+    // The write loops count as one stream and the paired read as another.
+    REQUIRE(pass->num_written() == 1);
+    CHECK(pass->num_streamed() == 2);
+    CHECK_FALSE(declined_because(*pass, "both operands of the contraction are backed"));
+    CHECK(graph.verify().empty());
+
+    graph.execute();
+    CHECK(store.reads.size() == 3);
+    auto const want_t = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
     auto const want_d = testing::reference_einsum("i,l <- i,j ; l,j", want_t, want_t);
     check_close(d, want_d);
 }
@@ -1185,7 +1291,7 @@ TEST_CASE("Reorder keeps a reader of a streamed-out tensor after the loops that 
     WriteStore            store("T");
     auto const            a = filled("A", {ni, nk}, 3U);
     auto const            b = filled("B", {nk, nj}, 7U);
-    auto                  d = RuntimeTensor<double>("D", std::vector<std::size_t>{ni, ni});
+    auto                  d = RuntimeTensor<double>("D", std::vector<std::size_t>{nj, nj});
     d.zero();
 
     cg::Graph graph("reordered_whole_reader");
@@ -1194,7 +1300,7 @@ TEST_CASE("Reorder keeps a reader of a streamed-out tensor after the loops that 
     {
         cg::CaptureGuard const guard(graph);
         cg::einsum("i,j <- i,k ; k,j", &t, a, b);
-        cg::einsum("i,l <- i,j ; l,j", &d, t, t);
+        cg::einsum("j,l <- i,j ; i,l", &d, t, t);
     }
     auto slabs = std::make_shared<cg::passes::SlabStreaming>();
     slabs->set_slab_budget(static_cast<std::int64_t>(2 * ni * sizeof(double)));
@@ -1229,7 +1335,7 @@ TEST_CASE("Reorder keeps a reader of a streamed-out tensor after the loops that 
 
     graph.execute();
     auto const want_t = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
-    auto const want_d = testing::reference_einsum("i,l <- i,j ; l,j", want_t, want_t);
+    auto const want_d = testing::reference_einsum("j,l <- i,j ; i,l", want_t, want_t);
     check_close(d, want_d);
 }
 

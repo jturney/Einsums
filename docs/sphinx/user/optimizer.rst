@@ -740,9 +740,14 @@ the order of a new entry, for a caller who knows how a later run will read it.
 The report says which tensors were streamed and why the others were not. A
 decline names its reason: the last-axis letter repeated in an operand, a view
 that permutes the tensor, one backed tensor read on both sides of a
-contraction, a destination whose first writer adds into it. Of two backed
-operands both over their share, the larger is read a slab at a time and the
-smaller held whole. Boxes are read and written independently, so a contraction in a
+contraction under two different last letters, a destination whose first
+writer adds into it. Two backed operands both over their share whose last axes
+carry the same letter are read in matching blocks of it, so neither is held
+whole: the pair dot ``k,l <- k,l,p,q ; l,k,p,q`` of an explicitly correlated
+method reads both integral tensors a block of ``q`` at a time, and when both
+sides are one tensor each block is read once and serves both. Two that end in
+different letters fall back to reading the larger a slab at a time and holding
+the smaller whole. Boxes are read and written independently, so a contraction in a
 loop may read a box of each of two backed operands, two views of one tensor
 among them, and write a box of a third. A box over an axis that is not the last
 is many short runs of the file, and the report gives the count for each box.

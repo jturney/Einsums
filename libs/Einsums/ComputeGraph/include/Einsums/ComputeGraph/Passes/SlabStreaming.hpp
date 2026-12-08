@@ -58,10 +58,17 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
  *
  * Declined, with the reason in the skip tally, and left to the whole load: a backed tensor whose
  * last-axis letter is repeated in any operand or the destination; one read through a view other
- * than a full one; a contraction that reads one backed tensor on both sides; one with permutation
- * operators; any node but a contraction; operands that are not rank-erased tensors. A backed
- * operand held in memory anyway, one that fits or that the graph wrote, is an ordinary operand,
- * and of two backed operands both over their share the larger is streamed and the smaller held.
+ * than a full one; a contraction that reads one backed tensor on both sides under two different
+ * last letters; one with permutation operators; any node but a contraction; operands that are
+ * not rank-erased tensors. A backed operand held in memory anyway, one that fits or that the
+ * graph wrote, is an ordinary operand.
+ *
+ * Two backed operands both over their share whose last axes carry the same letter, appearing
+ * once in each, are read in matching blocks of it, so neither is held whole; the budget is split
+ * over the two slabs. The pair dots of explicitly correlated MP2, ``k,l <- k,l,p,q ; l,k,p,q``,
+ * are this shape. One tensor on both sides is read once a block, and the slab serves both
+ * slots. Of two backed operands over their share that end in different letters, the larger is
+ * streamed and the smaller held.
  *
  * The slab reads run in order with the contraction: a block's read finishes before its
  * contraction starts. A graph this pass has rewritten cannot be saved, like one AxisTiling has
@@ -267,6 +274,9 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
         bool        summed{false};
         bool        writes{false}; ///< The contraction produces the tensor into its storage.
         bool        box{false};    ///< A view's box is moved in place of the view.
+        /// The other operand of a contraction both of whose operands are read in matching blocks;
+        /// the tensor's own name when both operands are one tensor. Empty otherwise.
+        std::string partner;
         /// For a box: its extent on each declared axis, and whether that is the whole axis, which
         /// with the order the tensor ends up stored in gives its runs.
         std::vector<std::size_t> extents;
