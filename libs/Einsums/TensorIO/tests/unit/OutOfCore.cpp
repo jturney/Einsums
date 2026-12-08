@@ -274,7 +274,7 @@ RuntimeTensor<double> filled(std::string const &name, std::vector<std::size_t> c
 } // namespace
 
 TEST_CASE("Random programs over backed tensors replay correctly and hold no streamed tensor whole without saying why",
-          "[TensorIO][Backing][OutOfCore]") {
+          "[TensorIO][Backing][OutOfCore][fuzz]") {
     auto const seed = GENERATE(range(0, 120));
     INFO("seed " << seed);
     std::mt19937  rng(static_cast<std::mt19937::result_type>(seed));

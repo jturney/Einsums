@@ -571,7 +571,7 @@ size_t run_one(std::mt19937 &rng, std::uint32_t seed, unsigned machine) {
 
 } // namespace
 
-TEST_CASE("MixedWidthDifferential - drawn graphs replay identically at any width", "[ComputeGraph][Executor][ThreadWidth]") {
+TEST_CASE("MixedWidthDifferential - drawn graphs replay identically at any width", "[ComputeGraph][Executor][ThreadWidth][fuzz]") {
     unsigned const machine = machine_threads();
     if (machine < 2) {
         SKIP("a width can only differ from 1 on a machine with more than one thread");
