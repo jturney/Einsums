@@ -182,6 +182,9 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
     /// @name Reasons
     /// The codes this pass records its decisions under (@ref Decision::code).
     /// @{
+    static constexpr Reason UnfixedView{"axis-tiling.unfixed-view",
+                                        "a statement names a view whose box is not fixed (a bound set by a parameter, a "
+                                        "permutation, a dropped axis, or a view of a view), so its slices cannot be named"};
     static constexpr Reason ZeroCap{"axis-tiling.zero-cap", "the memory cap is zero, which is how a caller asks for the captured schedule"};
     static constexpr Reason NoBudget{"axis-tiling.no-budget",
                                      "the cap is derived from --einsums:max-memory, which is zero, so there is no budget to tile against"};
@@ -246,10 +249,12 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
     /// the algebraic form on a load.
     [[nodiscard]] PassPhase phase() const override { return PassPhase::StructuralResource; }
     /// @copydoc OptimizerPass::understood_features
-    /// Not views, conjugation or redirected slots: a sliced body re-emits a dotc as a dot and bakes the handle's own object.
+    /// Views only with a fixed box, which a body slices as the tensor beneath; not conjugation or
+    /// redirected slots: a sliced body re-emits a dotc as a dot and bakes the handle's own object.
     [[nodiscard]] std::optional<NodeFeatures> understood_features() const override {
         return NodeFeatures{} | NodeFeature::PermutationOperators | NodeFeature::ComplexPrefactor | NodeFeature::MixedPrecision |
-               NodeFeature::Grouped | NodeFeature::ControlFlow | NodeFeature::Tiled | NodeFeature::RawScalar;
+               NodeFeature::Grouped | NodeFeature::ControlFlow | NodeFeature::Tiled | NodeFeature::RawScalar | NodeFeature::Views |
+               NodeFeature::WritesView;
     }
 
     /// @copydoc OptimizerPass::recurse_into_subgraphs

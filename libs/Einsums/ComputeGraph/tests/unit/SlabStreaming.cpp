@@ -961,6 +961,212 @@ TEST_CASE("SlabStreaming reads both backed operands of a contraction a box at a 
     check_close(out, expected);
 }
 
+TEST_CASE("AxisTiling slices a write-backed tensor's box through the constant view that names it", "[ComputeGraph][Pass][SlabStreaming]") {
+    FreeRuns const free_runs;
+    // The explicitly correlated integral stage writes each block of F[act, act, ri, ri] through a
+    // constant view of it: F[a,c,b,d] (obs, cabs) = sum_s T[a,b,c,s] C[s,d]. AxisTiling used to
+    // decline any statement that names a view, so the box was computed whole in memory; now it
+    // slices the box, each slice a view of F itself, and SlabStreaming writes every block of the
+    // box into F's storage. The rest of F's storage is never written.
+    constexpr std::size_t o    = 2;
+    constexpr std::size_t nobs = 3;
+    constexpr std::size_t nri  = 8;
+    constexpr std::size_t ncab = nri - nobs;
+    constexpr std::size_t ns   = 4;
+    // Where the box starts along the axis the loop slices: at 0, and past it, where every slice's
+    // bounds are the walk's shifted by the box's start.
+    std::size_t const lo = GENERATE(std::size_t{0}, std::size_t{4});
+    WriteStore        store("F");
+    auto const        t = filled("T", {o, nobs, o, ns}, 3U);
+    auto const        c = filled("C", {ns, ncab}, 7U);
+
+    cg::Graph graph("box through a view");
+    {
+        auto &f = graph.declare_runtime_tensor<double>("F", {o, o, nri, nri});
+        graph.annotate_backing(f, store.backing());
+        auto const             whole = cg::ViewAxis::full();
+        cg::CaptureGuard const guard(graph);
+        auto &box = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(lo, lo + nobs), cg::ViewAxis::range(nobs, nri)});
+        cg::einsum("a,c,b,d <- a,b,c,s ; s,d", 0.0, &box, 1.0, t, c);
+    }
+    CHECK(graph.verify().empty());
+
+    auto tiling = std::make_shared<cg::passes::AxisTiling>();
+    tiling->set_memory_cap(static_cast<std::int64_t>(o * o * nobs * 2 * sizeof(double)));
+    auto slabs = std::make_shared<cg::passes::SlabStreaming>();
+    slabs->set_slab_budget(static_cast<std::int64_t>(o * o * nobs * 2 * sizeof(double)));
+    auto            materialize = std::make_shared<cg::passes::Materialization>();
+    cg::PassManager manager;
+    manager.add(tiling);
+    manager.add(slabs);
+    manager.add(materialize);
+    graph.apply(manager);
+    INFO(fmt::format("tiling: {}", fmt::join(tiling->explain(), " | ")));
+    REQUIRE(tiling->num_tiled() == 1);
+    CHECK(slabs->num_boxes() >= 1);
+    CHECK(graph.verify().empty());
+
+    graph.execute();
+    // Every write lands inside the box, none covers all of it, and together they cover it once.
+    std::vector<int> covered(o * o * nri * nri, 0);
+    for (auto const &ranges : store.writes) {
+        REQUIRE(ranges.size() == 4);
+        CHECK(ranges[2].first >= lo);
+        CHECK(ranges[2].second <= lo + nobs);
+        CHECK(ranges[3].first >= nobs);
+        CHECK(ranges[3].second <= nri);
+        CHECK_FALSE((ranges[2] == std::pair<std::size_t, std::size_t>{lo, lo + nobs} &&
+                     ranges[3] == std::pair<std::size_t, std::size_t>{nobs, nri}));
+        for (std::size_t a = ranges[0].first; a < ranges[0].second; ++a) {
+            for (std::size_t b = ranges[1].first; b < ranges[1].second; ++b) {
+                for (std::size_t p = ranges[2].first; p < ranges[2].second; ++p) {
+                    for (std::size_t q = ranges[3].first; q < ranges[3].second; ++q) {
+                        ++covered[a + (b * o) + (p * o * o) + (q * o * o * nri)];
+                    }
+                }
+            }
+        }
+    }
+    for (std::size_t a = 0; a < o; ++a) {
+        for (std::size_t b = 0; b < o; ++b) {
+            for (std::size_t p = 0; p < nri; ++p) {
+                for (std::size_t q = 0; q < nri; ++q) {
+                    bool const inside = p >= lo && p < lo + nobs && q >= nobs;
+                    CHECK(covered[a + (b * o) + (p * o * o) + (q * o * o * nri)] == (inside ? 1 : 0));
+                }
+            }
+        }
+    }
+    // The box of what was stored, against the contraction it holds.
+    auto const            stored = store.stored();
+    RuntimeTensor<double> got("got", {o, o, nobs, ncab});
+    for (std::size_t a = 0; a < o; ++a) {
+        for (std::size_t b = 0; b < o; ++b) {
+            for (std::size_t p = 0; p < nobs; ++p) {
+                for (std::size_t q = 0; q < ncab; ++q) {
+                    got.data()[a + (b * o) + (p * o * o) + (q * o * o * nobs)] =
+                        stored.data()[a + (b * o) + ((lo + p) * o * o) + ((nobs + q) * o * o * nri)];
+                }
+            }
+        }
+    }
+    check_close(got, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", t, c));
+}
+
+TEST_CASE("AxisTiling slices two boxes of one write-backed tensor as two regions", "[ComputeGraph][Pass][SlabStreaming]") {
+    FreeRuns const free_runs;
+    // The integral stage writes several blocks of F, each through a view of its own. A box is its
+    // own region: the statement writing the other box does not touch it, so each statement is
+    // sliced in a loop of its own.
+    //
+    // Placeholder for what SlabStreaming does next. Each loop writes F in memory where the other
+    // can see it, and storing one loop's blocks while the other's stay in memory would let the
+    // store of F after its last writer overwrite them, so F is computed whole and stored once.
+    // Once SlabStreaming decides the writers of one tensor together (every writer a box, the boxes
+    // disjoint, each one streamable), this becomes: no write covers F whole, the writes cover
+    // both boxes once and nothing else, and the elements outside them keep the store's NaN.
+    constexpr std::size_t o    = 2;
+    constexpr std::size_t nobs = 3;
+    constexpr std::size_t nri  = 7;
+    constexpr std::size_t ncab = nri - nobs;
+    constexpr std::size_t ns   = 4;
+    WriteStore            store("F");
+    auto const            t = filled("T", {o, nobs, o, ns}, 3U);
+    auto const            c = filled("C", {ns, ncab}, 7U);
+    auto const            u = filled("U", {o, ncab, o, ns}, 5U);
+    auto const            d = filled("D", {ns, nobs}, 9U);
+
+    cg::Graph graph("two boxes");
+    {
+        auto &f = graph.declare_runtime_tensor<double>("F", {o, o, nri, nri});
+        graph.annotate_backing(f, store.backing());
+        auto const             whole = cg::ViewAxis::full();
+        cg::CaptureGuard const guard(graph);
+        auto                  &oc = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(0, nobs), cg::ViewAxis::range(nobs, nri)});
+        auto                  &co = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(nobs, nri), cg::ViewAxis::range(0, nobs)});
+        cg::einsum("a,c,b,d <- a,b,c,s ; s,d", 0.0, &oc, 1.0, t, c);
+        cg::einsum("a,c,b,d <- a,b,c,s ; s,d", 0.0, &co, 1.0, u, d);
+    }
+    REQUIRE(graph.verify().empty());
+
+    auto tiling = std::make_shared<cg::passes::AxisTiling>();
+    tiling->set_memory_cap(static_cast<std::int64_t>(o * o * nobs * 2 * sizeof(double)));
+    auto slabs = std::make_shared<cg::passes::SlabStreaming>();
+    slabs->set_slab_budget(static_cast<std::int64_t>(o * o * nobs * 2 * sizeof(double)));
+    cg::PassManager manager;
+    manager.add(tiling);
+    manager.add(slabs);
+    manager.add(std::make_shared<cg::passes::Materialization>());
+    graph.apply(manager);
+    INFO(fmt::format("tiling: {}", fmt::join(tiling->explain(), " | ")));
+    CHECK(tiling->num_tiled() == 2);
+    CHECK(graph.verify().empty());
+    CHECK(std::ranges::any_of(slabs->skip_reasons(),
+                              [](auto const &entry) { return entry.first == cg::passes::SlabStreaming::WrittenElsewhere.text; }));
+
+    graph.execute();
+    REQUIRE(store.writes.size() == 1);
+    // Each box holds its own contraction.
+    auto const stored = store.stored();
+    auto const at     = [&](std::size_t a, std::size_t b, std::size_t p, std::size_t q) {
+        return stored.data()[a + (b * o) + (p * o * o) + (q * o * o * nri)];
+    };
+    RuntimeTensor<double> got_oc("oc", {o, o, nobs, ncab});
+    RuntimeTensor<double> got_co("co", {o, o, ncab, nobs});
+    for (std::size_t a = 0; a < o; ++a) {
+        for (std::size_t b = 0; b < o; ++b) {
+            for (std::size_t p = 0; p < nri; ++p) {
+                for (std::size_t q = 0; q < nri; ++q) {
+                    bool const in_oc = p < nobs && q >= nobs;
+                    bool const in_co = p >= nobs && q < nobs;
+                    if (in_oc) {
+                        got_oc.data()[a + (b * o) + (p * o * o) + ((q - nobs) * o * o * nobs)] = at(a, b, p, q);
+                    } else if (in_co) {
+                        got_co.data()[a + (b * o) + ((p - nobs) * o * o) + (q * o * o * ncab)] = at(a, b, p, q);
+                    }
+                }
+            }
+        }
+    }
+    check_close(got_oc, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", t, c));
+    check_close(got_co, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", u, d));
+}
+
+TEST_CASE("AxisTiling declines a statement that names a view of a view", "[ComputeGraph][Pass][AxisTiling]") {
+    // A view of a view has no box in the tensor beneath it that a slice could name directly.
+    constexpr std::size_t n  = 6;
+    auto const            a  = filled("A", {n, n}, 3U);
+    auto const            b  = filled("B", {n, n}, 7U);
+    auto                  f  = filled("F", {n + 2, n + 2}, 5U);
+    auto const            f0 = f;
+
+    cg::Graph graph("view of a view");
+    {
+        cg::CaptureGuard const guard(graph);
+        auto                  &outer = cg::view_runtime(f, {cg::ViewAxis::range(1, n + 2), cg::ViewAxis::range(1, n + 2)});
+        auto                  &inner = cg::view_runtime(outer, {cg::ViewAxis::range(0, n), cg::ViewAxis::range(0, n)});
+        cg::einsum("i,j <- i,k ; k,j", 0.0, &inner, 1.0, a, b);
+    }
+    auto tiling = std::make_shared<cg::passes::AxisTiling>();
+    tiling->set_memory_cap(static_cast<std::int64_t>(n * sizeof(double)));
+    cg::PassManager manager;
+    manager.add(tiling);
+    graph.apply(manager);
+    CHECK(tiling->num_tiled() == 0);
+    CHECK(std::ranges::any_of(tiling->skip_reasons(),
+                              [](auto const &entry) { return entry.first.find("box is not fixed") != std::string::npos; }));
+
+    graph.execute();
+    RuntimeTensor<double> got("got", {n, n});
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+            got.data()[i + (j * n)] = f.data()[(i + 1) + ((j + 1) * (n + 2))];
+        }
+    }
+    check_close(got, testing::reference_einsum("i,j <- i,k ; k,j", a, b));
+    CHECK(f.data()[0] == f0.data()[0]);
+}
+
 TEST_CASE("SlabStreaming writes a box a contraction computes from a box it reads", "[ComputeGraph][Pass][SlabStreaming]") {
     FreeRuns const free_runs;
     //   H[Q,a,f] = sum_e P[Q,a,e] X[e,f]

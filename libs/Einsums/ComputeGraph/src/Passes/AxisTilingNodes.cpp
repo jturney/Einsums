@@ -44,6 +44,35 @@ std::optional<std::vector<std::vector<std::string>>> registered_letters(Node con
 
 } // namespace
 
+std::optional<FixedView> fixed_view(Graph const &graph, TensorId tid) {
+    TensorHandle const *handle = graph.find_tensor(tid);
+    if (handle == nullptr || !handle->is_tensor_view) {
+        return std::nullopt;
+    }
+    auto const &nodes = graph.nodes();
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].kind != OpKind::View || std::ranges::find(nodes[i].outputs, tid) == nodes[i].outputs.end()) {
+            continue;
+        }
+        auto const         *view   = nodes[i].op_data.get_if<ViewDescriptor>();
+        TensorHandle const *parent = view != nullptr ? graph.find_tensor(view->parent_id) : nullptr;
+        if (parent == nullptr || parent->is_tensor_view || !parent->is_runtime || !view->permutation.empty() ||
+            view->axes.size() != parent->rank || view->axes.size() != handle->rank) {
+            return std::nullopt;
+        }
+        bool const fixed = std::ranges::all_of(view->axes, [](ViewAxis const &axis) {
+            return axis.kind == ViewAxis::Kind::Full || (axis.kind == ViewAxis::Kind::Range && axis.lo.is_const() && axis.hi.is_const());
+        });
+        // A view of all of its tensor names no box, and is what a body makes of a tensor it owns.
+        bool const whole = std::ranges::all_of(view->axes, [](ViewAxis const &axis) { return axis.kind == ViewAxis::Kind::Full; });
+        if (!fixed || whole) {
+            return std::nullopt;
+        }
+        return FixedView{.node = i, .parent = view->parent_id, .axes = view->axes};
+    }
+    return std::nullopt;
+}
+
 std::optional<std::vector<SlotRef>> slots_of(Graph const &graph, Node const &node) {
     auto handle_rank = [&graph](TensorId tid) -> std::optional<std::size_t> {
         auto const *handle = graph.find_tensor(tid);

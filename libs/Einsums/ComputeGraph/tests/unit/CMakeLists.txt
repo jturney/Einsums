@@ -309,6 +309,7 @@ set(ComputeGraphTests
     test_pass_denominator_fusion_python.py
     test_direct_sum_spaces_python.py
     test_hyp_slab_pairing_python.py
+    test_hyp_axis_tiling_views_python.py
     test_scf_python.py
     test_scale_python.py
     test_spaces_python.py

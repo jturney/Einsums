@@ -865,6 +865,8 @@ bool RegionAnalysis::build(Labelling const &labelling, Plan &plan, std::string &
     };
 
     plan.replaced.clear();
+    plan.dropped_views.clear();
+    plan.boxes.clear();
     for (std::size_t const i : _members) {
         if (!node_is_sliced(labelling, i)) {
             continue;
@@ -892,6 +894,32 @@ bool RegionAnalysis::build(Labelling const &labelling, Plan &plan, std::string &
         reason = "no statement of the run carries a sliced axis, so there is nothing for a loop to hold";
         return false;
     }
+    // A fixed box the body names as slices of the tensor beneath: the View node that made it goes
+    // with the region when nothing else uses the box, or it would keep the tensor in memory whole.
+    std::set<std::size_t> views_made;
+    for (auto const &op : plan.ops) {
+        for (auto const &slot : op.slots) {
+            auto const box = fixed_view(_graph, slot.tid);
+            if (!box) {
+                continue;
+            }
+            plan.boxes.emplace(slot.tid, *box);
+            if (views_made.contains(box->node)) {
+                continue;
+            }
+            bool const used_outside = std::ranges::any_of(std::views::iota(std::size_t{0}, nodes.size()), [&](std::size_t j) {
+                if (j == box->node || std::ranges::find(plan.replaced, j) != plan.replaced.end()) {
+                    return false;
+                }
+                auto const [reads, writes] = const_cast<Graph &>(_graph).effective_io(nodes[j]);
+                return std::ranges::find(reads, slot.tid) != reads.end() || std::ranges::find(writes, slot.tid) != writes.end();
+            });
+            if (!used_outside) {
+                views_made.insert(box->node);
+            }
+        }
+    }
+    plan.dropped_views.assign(views_made.begin(), views_made.end());
 
     for (TensorId const tid : _written) {
         auto const hit = labelling.store.tensor.find(tid);
@@ -909,7 +937,9 @@ bool RegionAnalysis::build(Labelling const &labelling, Plan &plan, std::string &
         // A caller's tensor keeps its own buffer and is written through a slice of it, and so does
         // an intermediate something outside the region still reads or writes whole. Only an
         // intermediate the region alone touches is re-declared at slice extents.
-        if (!_scope.intermediate(tid) || _touched_outside.contains(_graph.buffer_of(tid)) || _scope.touched_beyond(tid)) {
+        // A view is a box of another tensor's buffer, which is the one written.
+        if (handle->is_tensor_view || !_scope.intermediate(tid) || _touched_outside.contains(_graph.buffer_of(tid)) ||
+            _scope.touched_beyond(tid)) {
             continue;
         }
         plan.body_owned.emplace_back(tid, hit->second);

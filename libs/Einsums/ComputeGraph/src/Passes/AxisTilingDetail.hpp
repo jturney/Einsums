@@ -104,6 +104,18 @@ struct SlotRef {
     std::size_t rank{0};
 };
 
+/// A view whose box is fixed: made by a View node with constant bounds, no permutation and no
+/// dropped axis, straight over a tensor that is not itself a view. A body names a slice of it as
+/// a view of that tensor directly, its bounds shifted to where the box starts.
+struct FixedView {
+    std::size_t           node{0};   ///< The View node that makes it.
+    TensorId              parent{0}; ///< The tensor it is laid over.
+    std::vector<ViewAxis> axes;      ///< Its box, one entry per axis of the parent.
+};
+
+/// @p tid as a fixed view, or nothing when it is not a view or its box is not fixed.
+std::optional<FixedView> fixed_view(Graph const &graph, TensorId tid);
+
 /// The operand slots of @p node, or nothing when the node is not one this pass reads.
 std::optional<std::vector<SlotRef>> slots_of(Graph const &graph, Node const &node);
 
@@ -222,6 +234,12 @@ struct Plan {
     /// where it is, ahead of the loop once the dependency sort has placed it, because a value
     /// the body would compute identically on every iteration belongs outside.
     std::vector<std::size_t> replaced;
+    /// View nodes that made a fixed box only the replaced statements use: removed with them, but
+    /// not moved, so they take no part in choosing where the loop goes.
+    std::vector<std::size_t> dropped_views;
+    /// The fixed views the replaced statements name, by view: resolved while the View nodes that
+    /// make them are still in the graph, since emission removes them before it builds the body.
+    std::map<TensorId, FixedView> boxes;
 
     /// Graph-owned intermediates carrying a sliced axis, re-declared at slice extents inside
     /// the body: the tensor, and where its sliced axes are.

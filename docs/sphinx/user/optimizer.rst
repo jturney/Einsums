@@ -525,6 +525,14 @@ that bring the footprint under the cap; and how deep, since a chunk of slices is
 the grouped form of the same body. Zero is the spelling for a caller who wants the
 captured schedule.
 
+A statement may name its operands through constant views, the way a block of a
+tensor over a direct sum is written: ``cg.view(F, ["act", "act", "obs", "cabs"])``.
+Each slice of such a view is a view of the tensor beneath it, its bounds shifted
+to where the box starts, so a write-backed ``F`` is written a block of its box
+at a time. A view whose bounds are set by a parameter, that permutes or drops
+an axis, or that is laid over another view, has no box a slice can name, and a
+statement that uses one is left whole.
+
 By default the cap is derived from the machine. An intermediate may take what
 :option:`--einsums:max-memory` leaves after every other tensor alive beside it:
 the caller's tensors throughout, an intermediate from its first writer to its

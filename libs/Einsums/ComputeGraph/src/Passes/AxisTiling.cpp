@@ -492,8 +492,23 @@ bool AxisTiling::tile_region(Graph &graph, TensorId seed, Allowance const &allow
 
     // The statements that read or write a tensor, by the buffer underneath it.
     auto const touchers = [&](TensorId tid) {
-        TensorId const           buffer = graph.buffer_of(tid);
         std::vector<std::size_t> out;
+        // A fixed view is a box of its tensor, and the statements that use THAT box are the
+        // region: the tensor's other boxes, written by statements of their own, are not part of
+        // it, and the View node that makes the box is an addressing step ahead of the loop.
+        if (auto const box = fixed_view(graph, tid)) {
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                if (i == box->node) {
+                    continue;
+                }
+                auto const [reads, writes] = graph.effective_io(nodes[i]);
+                if (std::ranges::find(reads, tid) != reads.end() || std::ranges::find(writes, tid) != writes.end()) {
+                    out.push_back(i);
+                }
+            }
+            return out;
+        }
+        TensorId const buffer = graph.buffer_of(tid);
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             if (io[i].reads.contains(buffer) || io[i].writes.contains(buffer)) {
                 out.push_back(i);
@@ -501,8 +516,19 @@ bool AxisTiling::tile_region(Graph &graph, TensorId seed, Allowance const &allow
         }
         return out;
     };
+    // A view operand is sliced as a box of the tensor beneath it, which needs that box fixed.
+    auto const names_unfixed_view = [&](std::size_t i) {
+        auto const slots = slots_of(graph, nodes[i]);
+        return slots.has_value() && std::ranges::any_of(*slots, [&](SlotRef const &slot) {
+                   auto const *handle = graph.find_tensor(slot.tid);
+                   return handle != nullptr && handle->is_tensor_view && !fixed_view(graph, slot.tid);
+               });
+    };
     auto const sliceable = [&](std::size_t i) {
         if (!tileable_kind(nodes[i].kind) && !registered_sliceable(nodes[i])) {
+            return false;
+        }
+        if (names_unfixed_view(i)) {
             return false;
         }
         return admits(graph, nodes[i]);
@@ -573,7 +599,11 @@ bool AxisTiling::tile_region(Graph &graph, TensorId seed, Allowance const &allow
             while (true) {
                 if (auto const barrier = std::ranges::find_if_not(members, sliceable); barrier != members.end()) {
                     barrier_label = sliced_members.empty() ? fmt::format("; statement '{}'", nodes[*barrier].label) : std::string{};
-                    fall_back("a statement that reads or writes an intermediate the loop has to stream is one this pass cannot slice");
+                    fall_back(
+                        (nodes[*barrier].kind == OpKind::View || names_unfixed_view(*barrier))
+                            ? std::string{UnfixedView.text}
+                            : std::string{
+                                  "a statement that reads or writes an intermediate the loop has to stream is one this pass cannot slice"});
                     break;
                 }
                 analysis.emplace(graph, scope, members, seed);

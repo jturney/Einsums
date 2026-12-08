@@ -188,6 +188,26 @@ void emit_body(Graph &parent, Graph &body, Plan const &plan, std::vector<AxisWal
     auto const &index_of = bounds.start;
     auto const &end_of   = bounds.end;
 
+    // The same walk shifted along axis k by where a fixed box starts in its tensor, since a bound
+    // is a parameter or a constant and not a sum of the two. Declared once per axis and offset.
+    std::map<std::pair<std::size_t, std::size_t>, detail::WalkBounds> shifted;
+    auto bounds_at = [&](std::size_t k, std::size_t offset) -> detail::WalkBounds const & {
+        if (offset == 0) {
+            return bounds;
+        }
+        auto const key = std::pair{k, offset};
+        if (auto const hit = shifted.find(key); hit != shifted.end()) {
+            return hit->second;
+        }
+        std::vector<AxisWalk> moved = walks;
+        moved[k].offset += offset;
+        std::string const name = fmt::format("{}box{}+{}", tag, k, offset);
+        return shifted
+            .emplace(key, table != nullptr ? declare_table_bounds(body, moved, *table, "axtile", name)
+                                           : declare_walk_bounds(body, depth, moved, "axtile", name))
+            .first->second;
+    };
+
     // ── The operands ────────────────────────────────────────────────────────
     std::map<std::tuple<TensorId, std::vector<int>, std::size_t>, RuntimeTensorView<T> *> views;
 
@@ -214,6 +234,25 @@ void emit_body(Graph &parent, Graph &body, Plan const &plan, std::vector<AxisWal
         RuntimeTensorView<T> *made = nullptr;
         if (auto const local = owned.find({tid, member}); local != owned.end()) {
             made = &view_runtime(*local->second, std::vector<ViewAxis>(local->second->rank(), ViewAxis::full()));
+        } else if (auto const box = plan.boxes.find(tid); box != plan.boxes.end()) {
+            // A fixed box is sliced as the tensor beneath it, so the slice is one view of that
+            // tensor, not a view of a view, which is what lets SlabStreaming move it as a box.
+            auto const           &base = parent.tensor(box->second.parent);
+            std::vector<ViewAxis> recipe;
+            recipe.reserve(box->second.axes.size());
+            for (std::size_t p = 0; p < box->second.axes.size(); ++p) {
+                auto const &axis = box->second.axes[p];
+                if (p >= labels.size() || labels[p] == kFree) {
+                    recipe.push_back(axis);
+                    continue;
+                }
+                auto const        k      = static_cast<std::size_t>(labels[p]);
+                std::size_t const offset = axis.kind == ViewAxis::Kind::Range ? static_cast<std::size_t>(axis.lo.const_value()) : 0;
+                auto const       &at     = bounds_at(k, offset);
+                recipe.push_back(walks[k].range ? ViewAxis::range(BoundExpr(at.start[member][k]), BoundExpr(at.end[member][k]))
+                                                : ViewAxis::drop(BoundExpr(at.start[member][k])));
+            }
+            made = &view_runtime(*static_cast<RuntimeTensor<T> *>(base.live_ptr()), std::move(recipe));
         } else {
             // The live object, not the caller's: the caller may have dropped its tensor once it
             // was captured, and capturing over the stand-in still names the same operand.
@@ -489,6 +528,9 @@ bool emit_tiled_loop(Graph &graph, Plan const &plan) {
         for (std::size_t const position : plan.replaced) {
             remove[position] = true;
         }
+        for (std::size_t const position : plan.dropped_views) {
+            remove[position] = true;
+        }
         // At the site the analysis chose, which every statement in between allows: the last
         // replaced position when nothing between depends on an earlier statement, the first when
         // no later statement depends on anything between.
@@ -497,7 +539,9 @@ bool emit_tiled_loop(Graph &graph, Plan const &plan) {
 
         // Where that landed: the splice shifts an insert down by the erased nodes BELOW it. The
         // loops follow the zeroing, one after another, in the order @ref loop_walks lists them.
-        auto const below = static_cast<std::size_t>(std::ranges::count_if(plan.replaced, [site](std::size_t p) { return p < site; }));
+        auto const before = [site](std::size_t p) { return p < site; };
+        auto const below =
+            static_cast<std::size_t>(std::ranges::count_if(plan.replaced, before) + std::ranges::count_if(plan.dropped_views, before));
         std::size_t const position = (site - below) + prologue;
         if (plan.triangle.has_value()) {
             auto const loops = triangle_loops(plan.extents[0], plan.blocks[0]);
