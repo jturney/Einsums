@@ -171,6 +171,9 @@ end so their annotations describe the final node set:
 ``MultiTermFactorization``
     Re-bracket products and share partial products between them. The search half
     is off unless asked for; see :ref:`tutorial-optimizer`.
+``DenominatorFusion``
+    Divide by an energy denominator built with ``outer_sum`` inside the einsum or
+    axpby that reads the quotient, so neither the denominator nor the quotient is stored.
 ``LayoutAssignment``
     Choose each intermediate's storage order so that contraction kernels make
     fewer internal copies, and fold away a permuted copy the choice makes an

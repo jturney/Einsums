@@ -155,7 +155,7 @@ These optimization passes are bound as Python classes:
 ``DeadNodeElimination``, ``SymmetrizedAccumulation``, ``ElementWiseFusion``,
 ``LinearCombinationContractionFolding``, ``DistributiveFactoring``,
 ``LoopInvariantHoisting``, ``ScratchPrivatization``, ``MultiTermFactorization``,
-``LayoutAssignment``, ``ContractionPlanning``, ``Reorder``, ``Materialization``,
+``DenominatorFusion``, ``LayoutAssignment``, ``ContractionPlanning``, ``Reorder``, ``Materialization``,
 ``SymmetryPropagation``, ``ScalingAnalysis``, ``StreamContractionFusion``,
 ``InplaceOptimization``, ``MemoryPlanning``, and the opt-in ``AxisTiling``,
 ``BasisTruncation`` and ``LaplaceTransform``. ``FactorizationPass``,

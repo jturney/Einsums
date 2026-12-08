@@ -1136,39 +1136,40 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
      * 20. LoopInvariantHoisting (structural-algebraic): move invariant ops out of Loop bodies
      * 21. ScratchPrivatization (structural-resource): clone reused scratch to break false WAR/WAW chains
      * 22. MultiTermFactorization (structural-algebraic): parenthesize a region's contractions and share terms
-     * 23. LayoutAssignment (structural-algebraic): choose storage orders so contractions read operands flat
-     * 24. ContractionPlanning (structural-algebraic): cost-model chain reassociation
-     * 25. AxisTiling (structural-resource): stream an intermediate the memory budget cannot hold
-     * 26. SlabStreaming (structural-resource): read a backed tensor too large for its share a slab at a time
-     * 27. GEMMBatching (tuning): collapse compatible GEMMs into one BatchedGemm
-     * 28. Reorder (tuning): memory-aware topological sort
-     * 29. IOPrefetch (tuning): overlap DiskRead with compute
-     * 30. DistributionPlanning (structural-resource): classify indices for distributed dispatch
-     * 31. Materialization (tuning): resize deferred tensors to local partitions
-     * 32. SymmetryPropagation (analysis): infer symmetry on graph intermediates and
+     * 23. DenominatorFusion (structural-resource): divide by an energy denominator inside the quotient's reader
+     * 24. LayoutAssignment (structural-algebraic): choose storage orders so contractions read operands flat
+     * 25. ContractionPlanning (structural-algebraic): cost-model chain reassociation
+     * 26. AxisTiling (structural-resource): stream an intermediate the memory budget cannot hold
+     * 27. SlabStreaming (structural-resource): read a backed tensor too large for its share a slab at a time
+     * 28. GEMMBatching (tuning): collapse compatible GEMMs into one BatchedGemm
+     * 29. Reorder (tuning): memory-aware topological sort
+     * 30. IOPrefetch (tuning): overlap DiskRead with compute
+     * 31. DistributionPlanning (structural-resource): classify indices for distributed dispatch
+     * 32. Materialization (tuning): resize deferred tensors to local partitions
+     * 33. SymmetryPropagation (analysis): infer symmetry on graph intermediates and
      *                                 push to backing tensors for rank-2 BLAS dispatch
-     * 33. ScalingAnalysis (diagnostic): report every contraction's cost polynomial and what limits it
-     * 34. StreamContractionFusion (tuning): loop-fuse sibling contractions over one big tensor
+     * 34. ScalingAnalysis (diagnostic): report every contraction's cost polynomial and what limits it
+     * 35. StreamContractionFusion (tuning): loop-fuse sibling contractions over one big tensor
      *
      * GPU block (when a GPU backend or mock is available):
-     * 35. DeviceEligibility (structural-resource): record which nodes a device can run
-     * 36. GPUPlacement (structural-resource): cost-model based node-to-GPU assignment
-     * 37. TransferInsertion (structural-resource): insert HostToDevice / DeviceToHost nodes
-     * 38. TransferElimination (structural-resource): drop redundant transfers
-     * 39. GPUDiagnostics (diagnostic): log placement decisions
-     * 40. StreamAssignment (tuning): assign CUDA streams for overlap
+     * 36. DeviceEligibility (structural-resource): record which nodes a device can run
+     * 37. GPUPlacement (structural-resource): cost-model based node-to-GPU assignment
+     * 38. TransferInsertion (structural-resource): insert HostToDevice / DeviceToHost nodes
+     * 39. TransferElimination (structural-resource): drop redundant transfers
+     * 40. GPUDiagnostics (diagnostic): log placement decisions
+     * 41. StreamAssignment (tuning): assign CUDA streams for overlap
      *
      * Distributed block (when MPI or its mock is available):
-     * 41. InputSlicing (structural-resource): create per-rank views of distributed inputs
-     * 42. SUMMAExpansion (structural-resource): expand einsums to SUMMA loops on square grids
-     * 43. CommunicationInsertion (structural-resource): insert allreduces for replicated outputs
-     * 44. CommunicationElimination (structural-resource): drop redundant communications
-     * 45. CommunicationScheduling (structural-resource): split allreduce into async iallreduce + wait
+     * 42. InputSlicing (structural-resource): create per-rank views of distributed inputs
+     * 43. SUMMAExpansion (structural-resource): expand einsums to SUMMA loops on square grids
+     * 44. CommunicationInsertion (structural-resource): insert allreduces for replicated outputs
+     * 45. CommunicationElimination (structural-resource): drop redundant communications
+     * 46. CommunicationScheduling (structural-resource): split allreduce into async iallreduce + wait
      *
      * Tail (always registered):
-     * 46. InplaceOptimization (tuning): merge elementwise outputs into dying inputs
-     * 47. FreeInsertion (tuning): free intermediates after last consumer
-     * 48. MemoryPlanning (tuning): tensor liveness, peak memory, and arena planning
+     * 47. InplaceOptimization (tuning): merge elementwise outputs into dying inputs
+     * 48. FreeInsertion (tuning): free intermediates after last consumer
+     * 49. MemoryPlanning (tuning): tensor liveness, peak memory, and arena planning
      *
      * Passes registered with @ref register_default_pass run beside their anchors.
      *

@@ -23,7 +23,7 @@ namespace APIARY_MODULE("graph") compute_graph {
  * ScaleAbsorption looks for OpKind::Scale followed by a prefactor-bearing op.
  *
  * Categories:
- * - **TensorAlgebra**: Einsum, UnaryEinsum, Permute, Transpose, ElementTransform
+ * - **TensorAlgebra**: Einsum, UnaryEinsum, DenominatorEinsum, Permute, Transpose, ElementTransform
  * - **BLAS-level**: Gemm, Gemv, Ger, Dot, Scale, Axpby, DirectProduct
  * - **Element-wise, reductions and scans**: ElementwiseMaxMin, ReduceAxes, Compare, Select, Scan
  * - **LAPACK-level**: Syev, Heev, Gesv, Getrf, Getrs, Invert, SymmGemm, Norm
@@ -34,12 +34,13 @@ namespace APIARY_MODULE("graph") compute_graph {
  */
 enum class APIARY_EXPOSE OpKind : std::uint8_t {
     // Tensor algebra operations
-    Einsum,           ///< Tensor contraction from a string spec, via dispatch::string_einsum()
-    UnaryEinsum,      ///< One-operand einsum from a string spec: diagonal, trace, partial trace, axis sum
-    Permute,          ///< Index reordering from a string spec, via dispatch::string_permute_impl()
-    GroupedPermute,   ///< Many independent index reorderings, one per member
-    Transpose,        ///< 2D transpose, via tensor_permute::transpose()
-    ElementTransform, ///< Element-wise unary transform
+    Einsum,            ///< Tensor contraction from a string spec, via dispatch::string_einsum()
+    UnaryEinsum,       ///< One-operand einsum from a string spec: diagonal, trace, partial trace, axis sum
+    DenominatorEinsum, ///< One- or two-operand einsum weighted by a separable reciprocal, as DenominatorFusion writes it
+    Permute,           ///< Index reordering from a string spec, via dispatch::string_permute_impl()
+    GroupedPermute,    ///< Many independent index reorderings, one per member
+    Transpose,         ///< 2D transpose, via tensor_permute::transpose()
+    ElementTransform,  ///< Element-wise unary transform
 
     // LinearAlgebra - BLAS level
     BatchedGemm,           ///< Many independent GEMMs in one `gemm_batch` call
@@ -181,6 +182,8 @@ inline std::string_view op_kind_name(OpKind kind) {
         return "Einsum";
     case OpKind::UnaryEinsum:
         return "UnaryEinsum";
+    case OpKind::DenominatorEinsum:
+        return "DenominatorEinsum";
     case OpKind::Permute:
         return "Permute";
     case OpKind::GroupedPermute:

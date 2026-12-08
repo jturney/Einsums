@@ -123,7 +123,9 @@ _GUARD_CORPORA = ((440_000, 2, 6), (450_000, 0, 10))
 #: flops since its detected cost model restructured nothing on the x86 CI
 #: runners; the corpus then measured it at 0.08 and MultiTermFactorization,
 #: which re-brackets some of the same chains when it runs second, at 0.10, the
-#: same on every machine.
+#: same on every machine. DenominatorFusion measured 0.07 when its motif joined,
+#: low because its motif is one of eleven and about two in five of its draws
+#: carry a shape the pass must decline.
 _FIRE_FLOORS = {
     "ProvenancePropagation": 0.065,
     "DeltaElimination": 0.09,
@@ -136,6 +138,7 @@ _FIRE_FLOORS = {
     "DistributiveFactoring": 0.09,
     "MultiTermFactorization": 0.09,
     "ContractionPlanning": 0.04,
+    "DenominatorFusion": 0.035,
 }
 
 
@@ -185,7 +188,7 @@ def test_every_motif_is_drawn():
             prog = allpass_program(np.random.default_rng(base + seed), depth, max_stmts)
             walk(prog)
             slots |= allpass_named_slots(prog)
-    for opcode in ("aperm", "dot", "dotc", "ddiv", "leinsum", "perm", "axpby", "einsum", "xeinsum"):
+    for opcode in ("aperm", "dot", "dotc", "ddiv", "osum", "leinsum", "perm", "axpby", "einsum", "xeinsum"):
         assert opcode in opcodes, f"no program in the guard corpus holds a {opcode!r} statement"
     for role, by_shape in ALLPASS_XM_BY.items():
         role_slots = {s for group in by_shape.values() for s in group}

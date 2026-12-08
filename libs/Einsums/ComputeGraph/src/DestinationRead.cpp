@@ -59,6 +59,9 @@ bool reads_destination(Node const &node) {
     if (auto const *u = node.op_data.get_if<UnaryEinsumDescriptor>()) {
         return !is_zero(u->c_prefactor);
     }
+    if (auto const *w = node.op_data.get_if<DenominatorEinsumDescriptor>()) {
+        return !is_zero(w->c_prefactor);
+    }
     if (auto const *p = node.op_data.get_if<TiledPermuteDescriptor>()) {
         return !is_zero(p->beta);
     }
@@ -116,6 +119,13 @@ std::optional<std::size_t> destination_operand_count(Node const &node) {
     case OpKind::Scan:
     case OpKind::UnaryEinsum:
         return 1; // A
+    case OpKind::DenominatorEinsum: {
+        auto const *w = node.op_data.get_if<DenominatorEinsumDescriptor>();
+        if (w == nullptr) {
+            return std::nullopt;
+        }
+        return (w->b_indices.empty() ? 1 : 2) + w->denominator_indices.size(); // the operands, then the energy vectors
+    }
     default:
         break;
     }

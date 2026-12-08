@@ -83,6 +83,7 @@ set(ComputeGraphTests
     SaveLoad.cpp
     Scan.cpp
     UnaryEinsum.cpp
+    DenominatorFusion.cpp
     SetupSubgraph.cpp
     CostModel.cpp
     LoopOptimizationCorrectness.cpp
@@ -304,6 +305,7 @@ set(ComputeGraphTests
     test_scan_python.py
     test_unary_einsum_python.py
     test_hyp_unary_einsum_diff_python.py
+    test_pass_denominator_fusion_python.py
     test_scf_python.py
     test_scale_python.py
     test_spaces_python.py

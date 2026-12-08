@@ -67,6 +67,7 @@
  * - Reorder: Memory-aware topological sort
  * - LoopInvariantHoisting: Move invariant ops out of loops
  * - LayoutAssignment: Choose each intermediate's storage order so contractions read flat
+ * - DenominatorFusion: Divide by an energy denominator inside the operation that reads the quotient
  *
  * Analysis-only:
  * - MemoryPlanning: Tensor liveness analysis
@@ -109,6 +110,7 @@
 #include <Einsums/ComputeGraph/Passes/CrossSpaceValidation.hpp>
 #include <Einsums/ComputeGraph/Passes/DeadNodeElimination.hpp>
 #include <Einsums/ComputeGraph/Passes/DeltaElimination.hpp>
+#include <Einsums/ComputeGraph/Passes/DenominatorFusion.hpp>
 #include <Einsums/ComputeGraph/Passes/DeviceEligibility.hpp>
 #include <Einsums/ComputeGraph/Passes/DistributionPlanning.hpp>
 #include <Einsums/ComputeGraph/Passes/DistributiveFactoring.hpp>

@@ -269,6 +269,35 @@ struct UnaryEinsumDescriptor {
 };
 
 /**
+ * @brief Metadata for @ref OpKind::DenominatorEinsum, an einsum whose divided operand is divided
+ *        element by element by a separable denominator it never stores.
+ *
+ * With one operand it computes ``C = c_prefactor*C + prefactor*einsum(A / D)``, and with two
+ * ``C = c_prefactor*C + prefactor*einsum(A ; B / D)`` (or ``A / D ; B`` when @ref divided_operand
+ * is 0), where ``D = sum_k denominator_coefficients[k] * e_k[denominator_indices[k]]`` and e_k is
+ * the k-th energy vector the node reads after its operands. D is formed per element in the order
+ * ``cg::outer_sum`` forms it, so each quotient matches the stored chain's.
+ *
+ * Only the DenominatorFusion pass writes one, in the resource phase, so the kind is built but
+ * never saved: a saved graph holds the outer sum, the division and the consumer it replaced.
+ * @versionadded{2.0.0}
+ */
+struct DenominatorEinsumDescriptor {
+    /// The descriptor's name: its identity inside an @ref OpData.
+    static constexpr std::string_view descriptor_name = "DenominatorEinsumDescriptor";
+    PrefactorScalar                   c_prefactor{double{0}};   ///< Prefactor on the destination (0 = overwrite).
+    PrefactorScalar                   prefactor{double{1}};     ///< Prefactor on the weighted sum.
+    std::vector<std::string>          c_indices;                ///< Output index names, each once.
+    std::vector<std::string>          a_indices;                ///< A's index names, each once.
+    std::vector<std::string>          b_indices;                ///< B's index names; empty for the one-operand form.
+    std::size_t                       divided_operand{0};       ///< Which operand D divides: 0 for A, 1 for B.
+    std::vector<std::string>          denominator_indices;      ///< The letter each energy vector runs along, one per vector.
+    std::vector<double>               denominator_coefficients; ///< The signed weight of each energy vector.
+
+    bool operator==(DenominatorEinsumDescriptor const &) const = default; ///< Field-wise.
+};
+
+/**
  * @brief Metadata for the DENSE element-wise binary kinds,
  *        @ref OpKind::DirectProduct and @ref OpKind::DirectDivision.
  *

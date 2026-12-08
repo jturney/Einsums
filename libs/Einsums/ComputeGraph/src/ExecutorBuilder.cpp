@@ -51,6 +51,7 @@
 #include "BackingIoExecutors.hpp"
 #include "BodyReplay.hpp"
 #include "LifecycleExecutors.hpp"
+#include "Operations/DenominatorEinsumKernels.hpp"
 #include "Operations/ExtremaKernels.hpp"
 #include "Operations/MaskKernels.hpp"
 #include "Operations/ScanKernels.hpp"
@@ -577,6 +578,24 @@ std::function<void()> build_unary_einsum(packed_gemm::ScalarType dtype, UnaryEin
                 conj_a = desc.conj_a, a, c]() {
             WAGGLE_ZONE("unary einsum execute");
             detail::run_unary_einsum<T>(c_indices, a_indices, conj_a, as<T>(c_pf), *c.impl<T>(), as<T>(a_pf), *a.impl<T>());
+        };
+    });
+}
+
+/// The fused einsum DenominatorFusion writes: its operands, then one energy vector per denominator letter.
+std::function<void()> build_denominator_einsum(packed_gemm::ScalarType dtype, DenominatorEinsumDescriptor const &desc,
+                                               std::vector<OperandAccessor> operands, std::vector<OperandAccessor> energies,
+                                               OperandAccessor const &c) {
+    return detail::dispatch_scalar_type(dtype, [&]<typename T>(T /*tag*/) -> std::function<void()> {
+        return [desc, operands, energies, c]() {
+            WAGGLE_ZONE("denominator einsum execute");
+            std::vector<::einsums::detail::TensorImpl<T> const *> vectors;
+            vectors.reserve(energies.size());
+            for (auto const &e : energies) {
+                vectors.push_back(e.impl<T>());
+            }
+            detail::run_denominator_einsum<T>(desc, as<T>(desc.c_prefactor), *c.impl<T>(), as<T>(desc.prefactor), operands[0].impl<T>(),
+                                              operands.size() > 1 ? operands[1].impl<T>() : nullptr, vectors);
         };
     });
 }
@@ -1661,8 +1680,8 @@ bool may_build(OpKind kind) noexcept {
 }
 
 bool is_rebuild_only(OpKind kind) noexcept {
-    return is_grouped_raisable(kind) || kind == OpKind::Materialize || kind == OpKind::Free || kind == OpKind::Initialize ||
-           kind == OpKind::DiskRead || kind == OpKind::DiskWrite;
+    return is_grouped_raisable(kind) || kind == OpKind::DenominatorEinsum || kind == OpKind::Materialize || kind == OpKind::Free ||
+           kind == OpKind::Initialize || kind == OpKind::DiskRead || kind == OpKind::DiskWrite;
 }
 
 std::string reconstruction_blocker(Node const &node) {
@@ -1689,6 +1708,9 @@ std::string reconstruction_blocker(Node const &node) {
         case OpKind::Initialize:
             return "lifecycle nodes are placed by the resource phase for one machine and are deliberately not saved; "
                    "save before that phase and run it again after loading";
+        case OpKind::DenominatorEinsum:
+            return "a fused denominator is a resource decision and is deliberately not saved; save before the resource phase, "
+                   "which holds the outer sum, the division and their consumer, and run it again after loading";
         case OpKind::DiskRead:
         case OpKind::DiskWrite:
             return "storage transfers are placed by the resource phase for one machine, or carry an executor the caller "
@@ -1993,8 +2015,8 @@ std::function<void()> build_executor(OpKind kind, packed_gemm::ScalarType dtype,
     // kinds, which have no tensor destination of any rank. Rank is not
     // dispatched on anyway; see the header. The lifecycle kinds name a tensor of any rank,
     // a registered scalar included, and do nothing that depends on it.
-    bool const scalar_destination_ok = kind == OpKind::Einsum || kind == OpKind::UnaryEinsum || kind == OpKind::Dot ||
-                                       kind == OpKind::Trace || kind == OpKind::Norm || kind == OpKind::ReduceAxes ||
+    bool const scalar_destination_ok = kind == OpKind::Einsum || kind == OpKind::UnaryEinsum || kind == OpKind::DenominatorEinsum ||
+                                       kind == OpKind::Dot || kind == OpKind::Trace || kind == OpKind::Norm || kind == OpKind::ReduceAxes ||
                                        kind == OpKind::WriteParam || is_control_flow(kind) || is_lifecycle(kind) ||
                                        kind == OpKind::DiskRead || kind == OpKind::DiskWrite;
     if (rank == 0 && !scalar_destination_ok) {
@@ -2144,6 +2166,26 @@ std::function<void()> build_executor(OpKind kind, packed_gemm::ScalarType dtype,
                                     d.c_indices.size(), rank);
         }
         return build_unary_einsum(dtype, d, resolve_operand(graph, inputs[0], kind, "A"), resolve_operand(graph, outputs[0], kind, "C"));
+    }
+    case OpKind::DenominatorEinsum: {
+        need(kind, "outputs", outputs, 1);
+        auto const       &d        = expect<DenominatorEinsumDescriptor>(kind, desc, "DenominatorEinsumDescriptor");
+        std::size_t const operands = d.b_indices.empty() ? 1 : 2;
+        // A trailing destination is the read-modify-write convention, not an energy vector.
+        need(kind, "inputs", inputs, operands + d.denominator_indices.size());
+        if (d.c_indices.size() != rank && !(d.c_indices.empty() && rank == 1)) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "build_executor(DenominatorEinsum): {} output indices for a rank-{} node",
+                                    d.c_indices.size(), rank);
+        }
+        std::vector<OperandAccessor> ops;
+        std::vector<OperandAccessor> energies;
+        for (std::size_t k = 0; k < operands; ++k) {
+            ops.push_back(resolve_operand(graph, inputs[k], kind, k == 0 ? "A" : "B"));
+        }
+        for (std::size_t k = 0; k < d.denominator_indices.size(); ++k) {
+            energies.push_back(resolve_operand(graph, inputs[operands + k], kind, "energy"));
+        }
+        return build_denominator_einsum(dtype, d, std::move(ops), std::move(energies), resolve_operand(graph, outputs[0], kind, "C"));
     }
     case OpKind::Scan: {
         need(kind, "inputs", inputs, 1);

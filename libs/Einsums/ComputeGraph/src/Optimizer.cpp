@@ -24,6 +24,7 @@
 #include <Einsums/ComputeGraph/Passes/CrossSpaceValidation.hpp>
 #include <Einsums/ComputeGraph/Passes/DeadNodeElimination.hpp>
 #include <Einsums/ComputeGraph/Passes/DeltaElimination.hpp>
+#include <Einsums/ComputeGraph/Passes/DenominatorFusion.hpp>
 #include <Einsums/ComputeGraph/Passes/DeviceEligibility.hpp>
 #include <Einsums/ComputeGraph/Passes/DistributionPlanning.hpp>
 #include <Einsums/ComputeGraph/Passes/DistributiveFactoring.hpp>
@@ -1298,6 +1299,12 @@ std::vector<std::shared_ptr<OptimizerPass>> PassManager::build_builtin_default_p
     // work thrown away; ahead of ContractionPlanning because the two would otherwise re-bracket
     // the same chains from different premises, and this one sees all the chains at once.
     list.push_back(std::make_shared<passes::MultiTermFactorization>());
+
+    // Energy denominators, once the algebra has settled and before anything lays out, plans or
+    // sizes the tensors: an outer sum, the division by it and the one reader of the quotient become
+    // one node, so neither the denominator nor the quotient exists for LayoutAssignment to order,
+    // ContractionPlanning to re-bracket or Materialization to allocate.
+    list.push_back(std::make_shared<passes::DenominatorFusion>());
 
     // Storage order, once the algebraic node set has settled and before anything plans against
     // it. A contraction whose operand has no flat (M,K) reading is copied into one before the

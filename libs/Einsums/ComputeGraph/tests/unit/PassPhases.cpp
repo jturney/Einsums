@@ -79,6 +79,7 @@ std::map<std::string, cg::PassPhase> const &expected_phases() {
         // Structural-resource: node-set changes made for machine reasons.
         {"TiledExpansion", cg::PassPhase::StructuralResource},
         {"ScratchPrivatization", cg::PassPhase::StructuralResource},
+        {"DenominatorFusion", cg::PassPhase::StructuralResource},
         {"DistributionPlanning", cg::PassPhase::StructuralResource},
         {"DeviceEligibility", cg::PassPhase::StructuralResource},
         {"GPUPlacement", cg::PassPhase::StructuralResource},
@@ -211,6 +212,9 @@ std::map<std::string, cg::PassTier> const &expected_tiers() {
         // sums into the destination in a different order. A letter the output keeps writes each
         // block's slice by the captured contraction.
         {"SlabStreaming", cg::PassTier::ReAssociating}, // legs pending
+        // Each quotient is the chain's, denominator included bit for bit, but the fused kernel sums
+        // an einsum's terms in its own order rather than the contraction route's.
+        {"DenominatorFusion", cg::PassTier::ReAssociating}, // legs pending
     };
     return table;
 }

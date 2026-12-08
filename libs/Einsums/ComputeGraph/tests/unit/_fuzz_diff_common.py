@@ -286,6 +286,7 @@ ETRANSFORM_FNS = [
 #   ("dot", kind, out, A, B)                v[out] = [sum(A * B)]
 #   ("dotc", kind, out, A, B)               v[out] = [sum(conj(A) * B)]
 #   ("ddiv", a, A, D, cpf, C)               m[C] = a * m[A] / m[D] + cpf * m[C]
+#   ("osum", D, (e0, e1), (c0, c1))         m[D] = c0 * v[e0][:, None] + c1 * v[e1][None, :]
 #
 # plus the statements above, over the extra pool slots ``ALLPASS_*`` describes.
 #
@@ -1098,6 +1099,10 @@ def _interp_np_stmts(stmts, m, v, t, dt, key):
         elif k == "ddiv":
             _, a, A, D, cpf, C = s
             m[C] = cast(a * (m[A] / m[D]) + cpf * m[C])
+        elif k == "osum":
+            _, D, (e0, e1), (c0, c1) = s
+            # Summed from zero in axis order, as cg::outer_sum forms it.
+            m[D] = cast((0.0 + c0 * v[e0][:, None]) + c1 * v[e1][None, :])
         elif k == "vdecl":
             pass
         elif k == "loop":
@@ -1207,6 +1212,9 @@ def _emit_primitive(s, m, v, t):
     elif k == "ddiv":
         _, a, A, D, cpf, C = s
         einsums.linalg.direct_division(a, m[A], m[D], cpf, m[C])
+    elif k == "osum":
+        _, D, (e0, e1), (c0, c1) = s
+        einsums.linalg.outer_sum(m[D], [v[e0], v[e1]], [c0, c1])
     else:  # pragma: no cover
         raise AssertionError(f"not a primitive: {k!r}")
 
@@ -1636,7 +1644,7 @@ _DEFAULT_PASS_NAMES = (
     "AntisymmetrizerFolding", "AntisymmetrizerExpansion", "ConstantFolding", "ScaleAbsorption",
     "PermuteFusion", "CSE", "DeadNodeElimination", "SymmetrizedAccumulation", "ElementWiseFusion",
     "LinearCombinationContractionFolding", "DistributiveFactoring", "LoopInvariantHoisting",
-    "ScratchPrivatization", "MultiTermFactorization", "LayoutAssignment", "ContractionPlanning", "AxisTiling",
+    "ScratchPrivatization", "MultiTermFactorization", "DenominatorFusion", "LayoutAssignment", "ContractionPlanning", "AxisTiling",
     "SlabStreaming",
     "GEMMBatching", "Reorder", "IOPrefetch", "DistributionPlanning", "Materialization",
     "SymmetryPropagation", "SpacePropagation", "CrossSpaceValidation", "ScalingAnalysis",
@@ -2170,10 +2178,10 @@ def measure_program_single_pass(prog, m_arrays, v_arrays, t_arrays, label,
 # Every default pass in a shuffled order
 #
 # ``check_program_rich_pipeline`` shuffles the passes that act on operators,
-# views and scratch. The default pipeline holds eleven more that no shuffled
+# views and scratch. The default pipeline holds twelve more that no shuffled
 # arm ever ran: the delta and provenance pair, the four antisymmetrizer passes,
-# SymmetrizedAccumulation, the two sum-factoring folds, and the two passes that
-# re-bracket products. Each is a recognizer for a shape the random corpus never
+# SymmetrizedAccumulation, the two sum-factoring folds, the two passes that
+# re-bracket products, and DenominatorFusion. Each is a recognizer for a shape the random corpus never
 # draws (a tensor declared an identity, a bound antisymmetric input, a
 # transposed accumulation, a chain large enough for a cost model to have an
 # opinion), so shuffling them over that corpus would shuffle them without ever
@@ -2209,11 +2217,12 @@ def measure_program_single_pass(prog, m_arrays, v_arrays, t_arrays, label,
 #   dfsrc        the operands of the distributive motif
 #   lccft, lccfv the rank-3 and vector operands of the 2J-K motif (lccft also
 #                serves as a rank-3 fold source)
+#   eocc, evir   the denominator motif's orbital energies, below -1 and above 1
 #
 # Roles only one motif writes: ``mtfout``, ``cpout``, ``dfout``, ``lccfout``
 # and ``symout``, each that motif's result. Graph-owned roles, created only
-# when a program names them: ``scratch``, ``symacc``, ``foldscr``, ``cpscr``
-# and ``deltascr``.
+# when a program names them: ``scratch``, ``symacc``, ``foldscr``, ``cpscr``,
+# ``deltascr`` and ``denscr``.
 #
 # The dedicated roles keep each motif's shape intact wherever it lands: a
 # recognizer finds the single writer or the untouched operand it looks for,
@@ -2249,6 +2258,7 @@ ALLPASS_XM_SLOTS: list[tuple[tuple[int, ...], str]] = (
     + [((n, n), "foldscr") for n in DIMS[1:] for _ in range(12)]
     + [((ALLPASS_BL, ALLPASS_BL), "scratch") for _ in range(2)]
     + [((ALLPASS_BL, ALLPASS_BL), "cpscr") for _ in range(4)]
+    + [((n, n), "denscr") for n in DIMS for _ in range(4)]
 )
 
 ALLPASS_XT_BASE = len(R3_SHAPES)
@@ -2267,7 +2277,11 @@ def _slots_by_role(slots, base):
 
 
 ALLPASS_XV_BASE = len(VEC_LENS)
-ALLPASS_XV_SLOTS: list[tuple[tuple[int, ...], str]] = [((k,), "lccfv") for k in R3_DIMS]
+ALLPASS_XV_SLOTS: list[tuple[tuple[int, ...], str]] = (
+    [((k,), "lccfv") for k in R3_DIMS]
+    + [((n,), "eocc") for n in DIMS for _ in range(2)]
+    + [((n,), "evir") for n in DIMS for _ in range(2)]
+)
 
 ALLPASS_XM_BY = _slots_by_role(ALLPASS_XM_SLOTS, ALLPASS_XM_BASE)
 ALLPASS_XV_BY = _slots_by_role(ALLPASS_XV_SLOTS, ALLPASS_XV_BASE)
@@ -2277,8 +2291,9 @@ ALLPASS_XV_BY = _slots_by_role(ALLPASS_XV_SLOTS, ALLPASS_XV_BASE)
 #: ``foldscr`` scratch only the rank-2 fold motif writes, so its operands keep
 #: the single writer the antisymmetrizer passes look for; ``cpscr`` is the
 #: chain motif's interior, for the same reason; ``deltascr`` holds a transposed
-#: delta and nothing else (see _motif_delta).
-_ALLPASS_SCRATCH_ROLES = ("scratch", "symacc", "foldscr", "cpscr", "deltascr")
+#: delta and nothing else (see _motif_delta); ``denscr`` holds the denominator
+#: motif's denominators and quotients (see _motif_denominator).
+_ALLPASS_SCRATCH_ROLES = ("scratch", "symacc", "foldscr", "cpscr", "deltascr", "denscr")
 ALLPASS_XT_BY = _slots_by_role(ALLPASS_XT_SLOTS, ALLPASS_XT_BASE)
 
 #: The letters an ``aperm`` spells its operand and result with, per pool.
@@ -2800,6 +2815,53 @@ def _motif_multi_term(rng):
     return _respelled(rng, stmts)
 
 
+def _xv(rng, role, shape, exclude=()):
+    return _pick(rng, ALLPASS_XV_BY.get(role, {}), shape, exclude)
+
+
+def _motif_denominator(rng):
+    """An outer-sum denominator, a division by it and one reader: DenominatorFusion.
+
+    The reader is a matrix product with the quotient in either slot, or an
+    axpby (the amplitude update). Some draws carry a shape the pass must
+    decline: a second reader of the quotient, a division that accumulates, a
+    write to the dividend before the reader, a reader whose destination is the
+    dividend. A quarter of the time a second dividend shares the denominator,
+    which then goes only when both divisions are fused.
+    """
+    n = int(rng.choice(DIMS[1:]))
+    eo, ev = _xv(rng, "eocc", (n,)), _xv(rng, "evir", (n,))
+    scr = _pick_distinct(lambda exclude=(): _pick(rng, ALLPASS_XM_BY["denscr"], (n, n), exclude), 3)
+    users = _pick_distinct(lambda exclude=(): _pick_mat(rng, (n, n), exclude), 3)
+    if eo is None or ev is None or scr is None or users is None:
+        return _fallback(rng)
+    D, T, T2 = scr
+    X, Y, C = users
+    variant = rng.spawn(1)[0]
+    occ_first = variant.random() < 0.5
+    vecs, coefs = ((eo, ev), (1.0, -1.0)) if occ_first else ((ev, eo), (-1.0, 1.0))
+    alpha = 1.0 if variant.random() < 0.5 else _scalar(rng)
+    accumulate = variant.random() < 0.1
+    stmts = [("osum", D, vecs, coefs),
+             ("ddiv", alpha, X, D, (_scalar(rng) if accumulate else 0.0), T)]
+    if variant.random() < 0.15:
+        stmts.append(("scale", _scalar(rng), X))
+    if variant.random() < 0.15:
+        C = X
+    pick = variant.random()
+    if pick < 0.35:
+        stmts.append(("einsum", _MATMUL, _scalar(rng), Y, T, float(rng.integers(0, 2)), C, False, False))
+    elif pick < 0.6:
+        stmts.append(("einsum", _MATMUL, _scalar(rng), T, Y, float(rng.integers(0, 2)), C, False, False))
+    else:
+        stmts.append(("axpby", _scalar(rng), T, _scalar(rng), C))
+    if variant.random() < 0.1:
+        stmts.append(("axpy", _scalar(rng), T, Y))
+    if variant.random() < 0.25:
+        stmts += [("ddiv", 1.0, Y, D, 0.0, T2), ("axpby", _scalar(rng), T2, 1.0, C if C != X else Y)]
+    return stmts
+
+
 def _respelled(rng, stmts):
     """@p stmts, a third of the time with every product spelled ``ij <- ik ; kj``.
 
@@ -2866,7 +2928,7 @@ def _motif_chain(rng):
 _ALLPASS_MOTIFS = ((_motif_delta, 1.5), (_motif_zero_block, 1.0), (_motif_antisym_fold, 3.0),
                    (_motif_antisym_fold3, 2.0), (_motif_linearity, 1.5), (_motif_symacc, 1.5),
                    (_motif_lccf, 1.0), (_motif_distributive, 1.5), (_motif_multi_term, 2.0),
-                   (_motif_chain, 2.0))
+                   (_motif_chain, 2.0), (_motif_denominator, 1.5))
 _ALLPASS_MOTIF_P = np.array([w for _, w in _ALLPASS_MOTIFS]) / sum(w for _, w in _ALLPASS_MOTIFS)
 
 
@@ -2929,6 +2991,11 @@ def allpass_seed_arrays(rng, dtype="float64"):
         if role == "sym":
             x = rng.standard_normal(shape)
             return (2.0 + np.abs(x + x.T)).astype(dt)
+        if role in ("eocc", "evir"):
+            # Real orbital energies, occupied below -1 and virtual above 1, so
+            # every denominator e_i - e_a is at most -2.
+            x = 1.0 + np.abs(rng.standard_normal(shape))
+            return (-x if role == "eocc" else x).astype(dt)
         return gen(shape).astype(dt)
 
     xm = [fill(sh, role) for sh, role in ALLPASS_XM_SLOTS]
@@ -3043,15 +3110,15 @@ def _build_all_passes(prog, arrays, name):
     return g, (mats + x_users, vecs + x_vecs, r3s + xt_users)
 
 
-#: The eleven default passes no other shuffled arm runs.
+#: The twelve default passes no other shuffled arm runs.
 _ALL_PASSES_ADDED = [
     "ProvenancePropagation", "DeltaElimination", "AntisymmetryDetection", "AntisymmetrizerLinearity",
     "AntisymmetryInference", "AntisymmetrizerFolding", "SymmetrizedAccumulation",
     "LinearCombinationContractionFolding", "DistributiveFactoring", "MultiTermFactorization",
-    "ContractionPlanning",
+    "ContractionPlanning", "DenominatorFusion",
 ]
 
-#: What the all-passes arm shuffles: the rich list plus the eleven above.
+#: What the all-passes arm shuffles: the rich list plus the twelve above.
 _ALL_PASSES = _RICH_SAFE_PASSES + _ALL_PASSES_ADDED
 
 #: The counters that say a pass acted, where its return value cannot. The
@@ -3069,6 +3136,7 @@ _ALL_PASSES_FIRE_ATTRS = {
     "DistributiveFactoring": ("num_eliminated",),
     "MultiTermFactorization": ("num_shared", "num_rebracketed"),
     "ContractionPlanning": ("chains_restructured",),
+    "DenominatorFusion": ("num_fused",),
 }
 
 #: Per pass: trials that ran it and trials on which it fired.

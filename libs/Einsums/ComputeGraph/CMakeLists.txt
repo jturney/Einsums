@@ -81,6 +81,7 @@ set(ComputeGraphHeaders
     Einsums/ComputeGraph/Passes/DistributionPlanning.hpp
     Einsums/ComputeGraph/Passes/CSE.hpp
     Einsums/ComputeGraph/Passes/DeadNodeElimination.hpp
+    Einsums/ComputeGraph/Passes/DenominatorFusion.hpp
     Einsums/ComputeGraph/Passes/DistributiveFactoring.hpp
     Einsums/ComputeGraph/Passes/ElementWiseFusion.hpp
     Einsums/ComputeGraph/Passes/FreeInsertion.hpp
@@ -243,6 +244,7 @@ set(ComputeGraphSources
     Passes/DistributionPlanning.cpp
     Passes/CSE.cpp
     Passes/DeadNodeElimination.cpp
+    Passes/DenominatorFusion.cpp
     Passes/DistributiveFactoring.cpp
     Passes/ElementWiseFusion.cpp
     Passes/FreeInsertion.cpp
