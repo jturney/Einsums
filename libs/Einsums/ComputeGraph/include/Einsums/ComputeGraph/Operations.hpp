@@ -6827,6 +6827,156 @@ void einsum_python(std::string const &spec, CType *C, AType const &A, BType cons
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// one-operand einsum: diagonals, traces, partial traces, axis sums
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace detail {
+
+/// @p spec parsed as a one-operand einsum, or std::invalid_argument carrying the parser's message.
+inline ParsedUnaryEinsumSpec parse_unary_einsum_or_throw(std::string_view spec) {
+    auto parse_result = parse_unary_einsum_spec(spec);
+    if (!parse_result) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}", parse_result.error().message);
+    }
+    return std::move(parse_result.value());
+}
+
+/// Check @p C and @p A against @p parsed: each rank against its index count, and every axis a
+/// letter names against the one extent that letter has.
+template <typename AType, typename CType>
+void check_unary_einsum(ParsedUnaryEinsumSpec const &parsed, AType const &A, CType const &C) {
+    if (tensor_rank(A) != parsed.a_indices.size()) {
+        EINSUMS_THROW_EXCEPTION(RankError, "cg::einsum '{}': the operand has rank {} but the spec names {} indices", parsed.raw,
+                                tensor_rank(A), parsed.a_indices.size());
+    }
+    // A scalar output may be a rank-0 tensor or a one-element rank-1 one, as for the two-operand einsum.
+    bool const scalar_sink = parsed.c_indices.empty() && tensor_rank(C) == 1 && C.dim(0) == 1;
+    if (tensor_rank(C) != parsed.c_indices.size() && !scalar_sink) {
+        EINSUMS_THROW_EXCEPTION(RankError, "cg::einsum '{}': the output has rank {} but the spec names {} indices", parsed.raw,
+                                tensor_rank(C), parsed.c_indices.size());
+    }
+    for (std::size_t p = 0; p < parsed.a_indices.size(); ++p) {
+        for (std::size_t q = p + 1; q < parsed.a_indices.size(); ++q) {
+            if (parsed.a_indices[p] == parsed.a_indices[q] && A.dim(p) != A.dim(q)) {
+                EINSUMS_THROW_EXCEPTION(DimensionError,
+                                        "cg::einsum '{}': index '{}' has extent {} on axis {} of the operand and {} on axis {}", parsed.raw,
+                                        parsed.a_indices[p], A.dim(p), p, A.dim(q), q);
+            }
+        }
+    }
+    for (std::size_t k = 0; k < parsed.c_indices.size(); ++k) {
+        auto const p = static_cast<std::size_t>(std::ranges::find(parsed.a_indices, parsed.c_indices[k]) - parsed.a_indices.begin());
+        if (C.dim(k) != A.dim(p)) {
+            EINSUMS_THROW_EXCEPTION(DimensionError, "cg::einsum '{}': index '{}' has extent {} in the output and {} in the operand",
+                                    parsed.raw, parsed.c_indices[k], C.dim(k), A.dim(p));
+        }
+    }
+}
+
+} // namespace detail
+
+/**
+ * @brief Graph-aware einsum over ONE operand: a diagonal, trace, partial trace or axis sum.
+ *
+ * ``C = c_pf * C + a_pf * einsum(A)``. A letter repeated in A's indices walks those axes
+ * together, and a letter of A absent from C is summed:
+ * @code
+ * cg::einsum("i,j <- i,j,i,j", 0.0, &D, 1.0, X);  // D(i,j) = X(i,j,i,j), numpy "ijij->ij"
+ * cg::einsum("i,j <- i,j,j,i", 0.0, &E, 1.0, X);  // E(i,j) = X(i,j,j,i), numpy "ijji->ij"
+ * cg::einsum("p,q <- p,i,q,i", 0.0, &J, 1.0, G);  // J(p,q) = sum_i G(p,i,q,i), numpy "piqi->pq"
+ * cg::einsum(" <- i,i", 0.0, &t, 1.0, M);         // the trace of M, into a rank-0 t
+ * @endcode
+ *
+ * Each output element is summed by one thread, in a fixed order, so the result does not depend
+ * on the thread count. With @p c_pf zero, C is overwritten without being read. A zero extent in C
+ * makes the call a no-op; a zero extent on a summed letter makes every sum zero, so C is scaled
+ * by @p c_pf exactly once. Recorded as an @ref OpKind::UnaryEinsum node under capture.
+ *
+ * @param[in]     spec   ``"<output> <- <operand>"``, with no ``;``. The operand may be wrapped in
+ *                       ``conj(...)``. Permutation operators are not supported here.
+ * @param[in]     c_pf   Prefactor on C.
+ * @param[in,out] C      The output; its letters are distinct and each appears in A. A scalar output
+ *                       may be a rank-0 tensor or a one-element rank-1 one.
+ * @param[in]     a_pf   Prefactor on the reduced operand.
+ * @param[in]     A      The operand.
+ * @param[in]     conj_a Conjugate A; a no-op on a real one. ORed with a ``conj(...)`` wrapper.
+ * @throws std::invalid_argument When the spec is malformed, or when C provably overlaps A
+ *         without the spec being the identity on the same layout.
+ * @throws RankError When a rank differs from its index count.
+ * @throws DimensionError When the axes a letter names disagree on its extent.
+ * @versionadded{2.0.0}
+ */
+template <BasicTensorConcept AType, BasicTensorConcept CType>
+    requires std::is_same_v<typename AType::ValueType, typename CType::ValueType> &&
+             (!TiledTensorConcept<AType> && !TiledTensorConcept<CType>)
+void einsum(UnaryEinsumFormatString spec, typename AType::ValueType c_pf, CType *C, typename AType::ValueType a_pf, AType const &A,
+            bool conj_a = false) {
+    using T                      = typename AType::ValueType;
+    ParsedUnaryEinsumSpec parsed = detail::parse_unary_einsum_or_throw(spec);
+    parsed.conj_a                = IsComplexV<T> && (parsed.conj_a || conj_a);
+    detail::check_unary_einsum(parsed, A, *C);
+    // Each output element is written once, after its whole sum is read, so only an identity on the
+    // very same layout may run in place; anything else would read elements it has already written.
+    if (detail::provably_overlap(*C, A) && !(detail::same_layout(*C, A) && parsed.c_indices == parsed.a_indices)) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "cg::einsum '{}': the output overlaps the operand; a one-operand einsum runs in place only as the "
+                                "identity on the very same tensor",
+                                parsed.raw);
+    }
+
+    auto &ctx = CaptureContext::current();
+    if (detail::runs_eagerly(ctx, "cg::einsum", C, A)) {
+        detail::eager_unary_einsum<T>(parsed, c_pf, C->impl(), a_pf, A.impl());
+        return;
+    }
+    TensorId const a_id = ctx.get_slot(A).first;
+    TensorId const c_id = ctx.get_slot(*C).first;
+    detail::capture_unary_einsum<T>(ctx, parsed, c_pf, a_pf, a_id, c_id, detail::tensor_rank(*C));
+}
+
+/// One-operand einsum with the default prefactors: C is overwritten with einsum(A).
+/// @versionadded{2.0.0}
+template <BasicTensorConcept AType, BasicTensorConcept CType>
+    requires std::is_same_v<typename AType::ValueType, typename CType::ValueType> &&
+             (!TiledTensorConcept<AType> && !TiledTensorConcept<CType>)
+void einsum(UnaryEinsumFormatString spec, CType *C, AType const &A) {
+    using T = typename AType::ValueType;
+    einsum(spec, T{0}, C, T{1}, A);
+}
+
+/// Graph-aware one-operand einsum, as ``einsums.einsum(spec, C, A)`` reaches it.
+///
+/// ``einsums.einsum`` routes here when it is given one operand; see the C++ ``cg::einsum`` with a
+/// single operand for the semantics. A letter may repeat in the operand, as
+/// ``einsum("i,j <- i,j,i,j", D, X)``, numpy's ``"ijij->ij"``.
+/// @versionadded{2.0.0}
+template <TensorConcept AType, TensorConcept CType>
+    requires(std::is_same_v<typename AType::ValueType, typename CType::ValueType>)
+// clang-format off
+APIARY_EXPOSE
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<float, std::allocator<float>>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<float, std::allocator<float>>, einsums::RuntimeTensorView<float>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<float>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<float>, einsums::RuntimeTensorView<float>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<double, std::allocator<double>>, einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<double, std::allocator<double>>, einsums::RuntimeTensorView<double>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<double>, einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<double>, einsums::RuntimeTensorView<double>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>, einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>, einsums::RuntimeTensorView<std::complex<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<std::complex<float>>, einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<std::complex<float>>, einsums::RuntimeTensorView<std::complex<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>, einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>, einsums::RuntimeTensorView<std::complex<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<std::complex<double>>, einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<std::complex<double>>, einsums::RuntimeTensorView<std::complex<double>>)
+// clang-format on
+void unary_einsum_python(std::string const &spec, CType *C, AType const &A, typename CType::ValueType c_pf = typename CType::ValueType{0},
+                         typename AType::ValueType a_pf = typename AType::ValueType{1}, bool conj_a = false) {
+    einsum(UnaryEinsumFormatString(std::string_view{spec}), c_pf, C, a_pf, A, conj_a);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // parallel_for: graph-capturable data-parallel loop via TaskPool
 // ─────────────────────────────────────────────────────────────────────────────
 

@@ -1314,6 +1314,52 @@ TEST_CASE("SaveLoad - the kind that joined at 1.22.0 writes a golden and refuses
     }
 }
 
+// UnaryEinsum became saveable at 1.24.0. The golden holds a pair diagonal that overwrites and a
+// partial trace that accumulates, so a repeated letter, a summed letter and both prefactors are in it.
+TEST_CASE("SaveLoad - the kind that joined at 1.24.0 writes a golden and refuses a malformed spec", "[ComputeGraph][SaveLoad]") {
+    RuntimeTensor<double> X("X", std::vector<size_t>{3, 4, 3, 4});
+    RuntimeTensor<double> D("D", std::vector<size_t>{3, 4});
+    RuntimeTensor<double> J("J", std::vector<size_t>{3, 3});
+    for (auto *t : {&X, &D, &J}) {
+        t->zero();
+    }
+
+    cg::Graph graph("unary_einsum_golden");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("i,j <- i,j,i,j", &D, X);
+        cg::einsum("p,q <- p,i,q,i", 1.0, &J, 0.5, X);
+    }
+    REQUIRE(graph.serializability_report().empty());
+
+    std::string const saved = must_save(graph);
+    if (std::getenv("EINSUMS_WRITE_GOLDEN") != nullptr) {
+        std::ofstream out(std::filesystem::path{EINSUMS_GRAPH_IR_GOLDEN_DIR} / "v1_24_0_unary_einsum.eig.json", std::ios::binary);
+        out << saved;
+    }
+    (void)must_load(saved);
+
+    SECTION("a one-operand einsum without its operand indices is refused") {
+        CHECK_THAT(load_refusal(patched(saved, R"("a_indices":["i","j","i","j"])", R"("a_index":["i","j","i","j"])")),
+                   Catch::Matchers::ContainsSubstring("a_indices"));
+    }
+    SECTION("a one-operand einsum without its conjugation flag is refused") {
+        CHECK_THAT(load_refusal(patched(saved, R"("conj_a":false)", R"("conj":false)")), Catch::Matchers::ContainsSubstring("conj_a"));
+    }
+    SECTION("an output index the operand does not carry is refused") {
+        CHECK_THAT(load_refusal(patched(saved, R"("c_indices":["i","j"])", R"("c_indices":["i","k"])")),
+                   Catch::Matchers::ContainsSubstring("does not appear in the operand"));
+    }
+    SECTION("an output index named twice is refused") {
+        CHECK_THAT(load_refusal(patched(saved, R"("c_indices":["i","j"])", R"("c_indices":["i","i"])")),
+                   Catch::Matchers::ContainsSubstring("more than once"));
+    }
+    SECTION("an output index count other than the rank is refused") {
+        CHECK_THAT(load_refusal(patched(saved, R"("c_indices":["i","j"])", R"("c_indices":["i"])")),
+                   Catch::Matchers::ContainsSubstring("rank-2"));
+    }
+}
+
 TEMPLATE_LIST_TEST_CASE("SaveLoad - a named element transform round-trips", "[ComputeGraph][SaveLoad]", testing::AllScalarTypes) {
     using T = TestType;
     auto A  = create_random_tensor<T>("A", 3, 3);

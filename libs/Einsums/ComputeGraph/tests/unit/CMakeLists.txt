@@ -82,6 +82,7 @@ set(ComputeGraphTests
     RunMetrics.cpp
     SaveLoad.cpp
     Scan.cpp
+    UnaryEinsum.cpp
     SetupSubgraph.cpp
     CostModel.cpp
     LoopOptimizationCorrectness.cpp
@@ -301,6 +302,8 @@ set(ComputeGraphTests
     test_permute_views_python.py
     test_scalar_writers_python.py
     test_scan_python.py
+    test_unary_einsum_python.py
+    test_hyp_unary_einsum_diff_python.py
     test_scf_python.py
     test_scale_python.py
     test_spaces_python.py

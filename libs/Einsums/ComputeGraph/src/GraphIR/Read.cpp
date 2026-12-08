@@ -826,6 +826,33 @@ void read_descriptor(IrNode &node, Fields const &fields, GateFlagTable const &ga
         node.descriptor = std::move(desc);
         return;
     }
+    case OpKind::UnaryEinsum: {
+        // Every key is required: no file before 1.24.0 could hold a UnaryEinsum node.
+        UnaryEinsumDescriptor desc;
+        desc.c_prefactor = fields.prefactor("c_prefactor", PrefactorScalar{double{0}});
+        desc.a_prefactor = fields.prefactor("a_prefactor", PrefactorScalar{double{1}});
+        desc.c_indices   = fields.strings("c_indices");
+        desc.a_indices   = fields.strings("a_indices");
+        desc.conj_a      = fields.flag("conj_a");
+        if (desc.a_indices.empty()) {
+            fields.note("a_indices", fields.position(), "a one-operand einsum's operand has no indices");
+        }
+        if (desc.c_indices.size() != node.rank && !(desc.c_indices.empty() && node.rank == 1)) {
+            fields.note("c_indices", fields.position(),
+                        fmt::format("{} output indices for a rank-{} node", desc.c_indices.size(), node.rank));
+        }
+        for (std::size_t i = 0; i < desc.c_indices.size(); ++i) {
+            auto const &letter = desc.c_indices[i];
+            if (std::ranges::find(desc.a_indices, letter) == desc.a_indices.end()) {
+                fields.note("c_indices", fields.position(), fmt::format("output index '{}' does not appear in the operand", letter));
+            } else if (std::find(desc.c_indices.begin() + static_cast<std::ptrdiff_t>(i) + 1, desc.c_indices.end(), letter) !=
+                       desc.c_indices.end()) {
+                fields.note("c_indices", fields.position(), fmt::format("output index '{}' appears more than once", letter));
+            }
+        }
+        node.descriptor = std::move(desc);
+        return;
+    }
     case OpKind::Scan: {
         // Every key is required: no file before 1.22.0 could hold a Scan node, so an absent one is
         // a malformed document, and a guessed default would be a different scan.

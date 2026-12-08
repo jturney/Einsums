@@ -1,0 +1,80 @@
+{
+  "einsums_graph_ir": "1.24.0",
+  "provenance": {"library_version":"2.0.0a4.dev0","config_fingerprint":"0x2fa3752f1dd24fcf","structural_passes":[]},
+  "name": "unary_einsum_golden",
+  "manifest": [
+    {
+      "id": 0,
+      "name": "D",
+      "direction": "output",
+      "dtype": "float64",
+      "rank": 2,
+      "dims": [3,4],
+      "dim_symbols": [],
+      "spaces": [],
+      "spaces_inferred": false,
+      "scope": "graph",
+      "init": "none",
+      "alloc": "materialized",
+      "aliases_input": null
+    },
+    {
+      "id": 1,
+      "name": "J",
+      "direction": "inout",
+      "dtype": "float64",
+      "rank": 2,
+      "dims": [3,3],
+      "dim_symbols": [],
+      "spaces": [],
+      "spaces_inferred": false,
+      "scope": "graph",
+      "init": "none",
+      "alloc": "materialized",
+      "aliases_input": null
+    },
+    {
+      "id": 2,
+      "name": "X",
+      "direction": "input",
+      "dtype": "float64",
+      "rank": 4,
+      "dims": [3,4,3,4],
+      "dim_symbols": [],
+      "spaces": [],
+      "spaces_inferred": false,
+      "scope": "graph",
+      "init": "none",
+      "alloc": "materialized",
+      "aliases_input": null
+    }
+  ],
+  "spaces": {"names":[],"symbol_ties":[]},
+  "approximations": [],
+  "params": [],
+  "gate_flags": [],
+  "tensors": [],
+  "slot_redirects": [],
+  "nodes": [
+    {
+      "id": 0,
+      "kind": "UnaryEinsum",
+      "label": "einsum: i,j <- i,j,i,j",
+      "inputs": [2],
+      "outputs": [0],
+      "dtype": "float64",
+      "rank": 2,
+      "descriptor": {"c_prefactor":{"dtype":"float64","re":0.0},"a_prefactor":{"dtype":"float64","re":1.0},"c_indices":["i","j"],"a_indices":["i","j","i","j"],"conj_a":false}
+    },
+    {
+      "id": 1,
+      "kind": "UnaryEinsum",
+      "label": "einsum: p,q <- p,i,q,i",
+      "inputs": [2,1],
+      "outputs": [1],
+      "dtype": "float64",
+      "rank": 2,
+      "descriptor": {"c_prefactor":{"dtype":"float64","re":1.0},"a_prefactor":{"dtype":"float64","re":0.5},"c_indices":["p","q"],"a_indices":["p","i","q","i"],"conj_a":false}
+    }
+  ]
+}

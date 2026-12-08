@@ -136,6 +136,35 @@ A letter that appears in only one input and not in the output is summed over, wh
 That input is summed over the letter first, and the smaller contraction left over takes the same routes, so ``"ikm;j->ij"`` is one pass over the first operand and a rank-1 update.
 Only an input whose letters are all summed this way, such as the ``k`` in ``"k;ij->ij"``, still runs on the generic loop.
 
+A diagonal, trace, or partial trace of a single tensor is an einsum with one operand and no ``;``.
+The same two rules apply: a repeated letter walks those axes together, and a letter missing from the output is summed.
+
+.. tab-set::
+
+    .. tab-item:: C++
+        :sync: cpp
+
+        .. code-block:: cpp
+
+            cg::einsum("i,j <- i,j,i,j", &D, X);  // D(i,j) = X(i,j,i,j)
+            cg::einsum("i,j <- i,j,j,i", &E, X);  // E(i,j) = X(i,j,j,i)
+            cg::einsum("p,q <- p,i,q,i", &J, G);  // J(p,q) = sum over i of G(p,i,q,i)
+            cg::einsum(" <- i,i", &t, M);         // t = trace of M
+
+    .. tab-item:: Python
+        :sync: python
+
+        .. code-block:: python
+
+            einsums.einsum("i,j <- i,j,i,j", D, X)
+            einsums.einsum("i,j <- i,j,j,i", E, X)
+            einsums.einsum("p,q <- p,i,q,i", J, G)
+            einsums.einsum(" <- i,i", t, M)
+
+Its prefactors are ``c_pf`` on the output and ``a_pf`` on the operand, and ``conj_a`` or a ``conj(...)`` wrapper conjugates the operand.
+A scalar output may be a rank-0 tensor or a one-element rank-1 one.
+The output may not overlap the operand unless the spec is the identity on the very same tensor, since each element is written only after its whole sum has been read.
+
 A generalized transpose is ``cg::permute`` rather than an einsum:
 
 .. tab-set::

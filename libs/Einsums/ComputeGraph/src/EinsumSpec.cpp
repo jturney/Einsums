@@ -519,6 +519,53 @@ expected<ParsedNaryEinsumSpec, GraphError> parse_nary_einsum_spec(std::string_vi
     return result;
 }
 
+expected<ParsedUnaryEinsumSpec, GraphError> parse_unary_einsum_spec(std::string_view spec) {
+    std::string const stripped = strip_whitespace(spec);
+    auto const        sides    = split_arrow(stripped, "einsum", spec);
+    if (!sides) {
+        return unexpected(sides.error());
+    }
+    if (stripped.find(';') != std::string::npos) {
+        return unexpected(GraphError::parse(
+            fmt::format("einsum spec '{}': a one-operand einsum has no ';'; two operands take the two-operand form", spec)));
+    }
+    std::string_view input_part = sides->inputs;
+    if (input_part.find("P(") != std::string_view::npos) {
+        return unexpected(
+            GraphError::parse(fmt::format("einsum spec '{}': permutation operators are not supported in a one-operand einsum", spec)));
+    }
+
+    ParsedUnaryEinsumSpec result;
+    result.raw       = std::string(spec);
+    input_part       = unwrap_conj(input_part, result.conj_a);
+    result.c_indices = parse_index_group(sides->output, has_commas(sides->output));
+    result.a_indices = parse_index_group(input_part, has_commas(input_part));
+
+    for (auto const &[group, which] :
+         {std::pair{std::cref(result.c_indices), "output"}, std::pair{std::cref(result.a_indices), "operand"}}) {
+        if (auto const bad = first_non_alphanumeric(group)) {
+            return unexpected(
+                GraphError::parse(fmt::format("einsum spec '{}': {} index '{}' has a non-letter character", spec, which, *bad)));
+        }
+    }
+    if (result.a_indices.empty()) {
+        return unexpected(GraphError::parse(fmt::format("einsum spec '{}': the operand has no indices", spec)));
+    }
+    for (std::size_t i = 0; i < result.c_indices.size(); ++i) {
+        auto const &letter = result.c_indices[i];
+        if (std::ranges::find(result.a_indices, letter) == result.a_indices.end()) {
+            return unexpected(
+                GraphError::parse(fmt::format("einsum spec '{}': output index '{}' does not appear in the operand", spec, letter)));
+        }
+        // A repeated output letter would mean writing a diagonal of C, which numpy refuses too.
+        if (std::find(result.c_indices.begin() + static_cast<std::ptrdiff_t>(i) + 1, result.c_indices.end(), letter) !=
+            result.c_indices.end()) {
+            return unexpected(GraphError::parse(fmt::format("einsum spec '{}': output index '{}' appears more than once", spec, letter)));
+        }
+    }
+    return result;
+}
+
 namespace {
 
 // The ``P(...) P(...) `` prefix a rendered term carries, empty when there is
@@ -538,6 +585,21 @@ std::string render_operators(std::vector<PermutationOperator> const &operators) 
 std::string ParsedEinsumSpec::render() const {
     return fmt::format("{} <- {}{} ; {}", fmt::join(c_indices, ","), render_operators(operators), fmt::join(a_indices, ","),
                        fmt::join(b_indices, ","));
+}
+
+std::string ParsedUnaryEinsumSpec::render() const {
+    auto const operand = fmt::format("{}", fmt::join(a_indices, ","));
+    return fmt::format("{} <- {}", fmt::join(c_indices, ","), conj_a ? fmt::format("conj({})", operand) : operand);
+}
+
+std::vector<std::string> ParsedUnaryEinsumSpec::summed_indices() const {
+    std::vector<std::string> summed;
+    for (auto const &letter : a_indices) {
+        if (std::ranges::find(c_indices, letter) == c_indices.end() && std::ranges::find(summed, letter) == summed.end()) {
+            summed.push_back(letter);
+        }
+    }
+    return summed;
 }
 
 std::string ParsedPermuteSpec::render() const {

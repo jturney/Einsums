@@ -40,6 +40,7 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph)
 
 class CaptureContext;
 struct ParsedPermuteSpec;
+struct ParsedUnaryEinsumSpec;
 struct TensorSlot;
 
 EINSUMS_NAMESPACE_END(compute_graph)
@@ -423,6 +424,19 @@ EINSUMS_EXPORT void eager_scan(ScanDescriptor const &desc, einsums::detail::Tens
 /// Record @ref OpKind::Scan, reading A and overwriting out.
 EINSUMS_EXPORT void capture_scan(CaptureContext &ctx, ScanDescriptor desc, TensorId a_id, TensorId out_id, packed_gemm::ScalarType dtype,
                                  std::size_t rank);
+
+// ── one-operand einsum ────────────────────────────────────────────────────────
+// The caller validates the spec against the shapes and refuses overlap; these take them as validated.
+
+/// ``C := c_pf*C + a_pf*einsum(A)`` for the one-operand spec, eagerly.
+template <typename T>
+EINSUMS_EXPORT void eager_unary_einsum(ParsedUnaryEinsumSpec const &parsed, T c_pf, einsums::detail::TensorImpl<T> &C, T a_pf,
+                                       einsums::detail::TensorImpl<T> const &A);
+
+/// Record @ref OpKind::UnaryEinsum, reading A, and C too when @p c_pf is nonzero.
+template <typename T>
+EINSUMS_EXPORT void capture_unary_einsum(CaptureContext &ctx, ParsedUnaryEinsumSpec const &parsed, T c_pf, T a_pf, TensorId a_id,
+                                         TensorId c_id, std::size_t rank);
 
 // ── block copy / gather / scatter ─────────────────────────────────────────────
 // The caller validates the arguments; these take them as validated.

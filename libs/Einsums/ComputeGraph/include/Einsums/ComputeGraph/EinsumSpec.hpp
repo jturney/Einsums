@@ -211,6 +211,39 @@ struct EINSUMS_EXPORT ParsedNaryEinsumSpec {
 [[nodiscard]] EINSUMS_EXPORT expected<ParsedNaryEinsumSpec, GraphError> parse_nary_einsum_spec(std::string_view spec);
 
 /**
+ * @brief An einsum over ONE operand: a diagonal, a trace, a partial trace, a sum over axes, or a
+ *        relabeling of axes, as ``"i,j <- i,j,i,j"`` or ``"p,q <- p,i,q,i"``.
+ *
+ * A letter may repeat in A, and its occurrences then walk together: ``"i <- i,i"`` reads the
+ * diagonal. A letter of A that is not in C is summed. Each letter of C is in A and appears in C
+ * once. C may have no letters at all, as in the full trace ``" <- i,i"``.
+ * @versionadded{2.0.0}
+ */
+struct EINSUMS_EXPORT ParsedUnaryEinsumSpec {
+    std::vector<std::string> c_indices; ///< The output's indices, each once.
+    std::vector<std::string> a_indices; ///< The operand's indices, repeats allowed.
+    bool                     conj_a{};  ///< Whether the operand is wrapped in conj(...).
+    std::string              raw;       ///< The spec as written.
+
+    /// The canonical ``"c <- a"`` spelling, with the ``conj(...)`` wrapper when there is one.
+    [[nodiscard]] std::string render() const;
+
+    /// The letters of A that are not in C, each once, in the order A first names them.
+    [[nodiscard]] std::vector<std::string> summed_indices() const;
+};
+
+/**
+ * @brief Parse an einsum spec with exactly one operand.
+ * @param[in] spec The spec, as ``"i,j <- i,j,i,j"`` or ``"conj(ij) -> ji"``.
+ * @return The index lists, or why the spec is malformed: a missing arrow, a ``;`` (that is the
+ *         two-operand form), an operand with no indices, an output index the operand does not
+ *         carry, an output index named twice, a permutation operator, or a letter that is not a
+ *         letter or digit.
+ * @versionadded{2.0.0}
+ */
+[[nodiscard]] EINSUMS_EXPORT expected<ParsedUnaryEinsumSpec, GraphError> parse_unary_einsum_spec(std::string_view spec);
+
+/**
  * @brief Where an operand's link (contracted) indices sit in its index list.
  *
  * A GEMM reads its operands as flat matrices, A as (M,K) and B as (K,N), so an
@@ -499,6 +532,45 @@ struct PermuteFormatString {
 
     explicit PermuteFormatString(std::string_view s) : str(s) {}
 
+    constexpr operator std::string_view() const { return str; }
+};
+
+/**
+ * @brief Validate a one-operand einsum spec at compile time.
+ *
+ * Checks structural validity only: exactly one arrow, no ``;``, and well-formed ``conj(...)``
+ * wrappers. Which letters may repeat or be summed is checked by @ref parse_unary_einsum_spec.
+ * @versionadded{2.0.0}
+ */
+constexpr bool validate_unary_einsum_spec(std::string_view spec) {
+    return detail::validate_spec_structure(spec, 0);
+}
+
+/**
+ * @brief Compile-time validated format string for a one-operand einsum.
+ *
+ * @code
+ * cg::einsum("i,j <- i,j,i,j", &D, X);  // Compile-time validated
+ * @endcode
+ * @versionadded{2.0.0}
+ */
+struct UnaryEinsumFormatString {
+    std::string_view str; ///< The spec.
+
+    /// @brief Construct from a string literal, validated at compile time.
+    /// @param[in] s The spec literal.
+    template <size_t N>
+    consteval UnaryEinsumFormatString(char const (&s)[N]) : str(s, N - 1) { // NOLINT
+        if (!validate_unary_einsum_spec(str)) {
+            throw "Invalid one-operand einsum format string: must contain exactly one '<-' or '->' and no ';'";
+        }
+    }
+
+    /// @brief Construct from a runtime string, validated when it is parsed.
+    /// @param[in] s The spec.
+    explicit UnaryEinsumFormatString(std::string_view s) : str(s) {}
+
+    /// The spec as a string view.
     constexpr operator std::string_view() const { return str; }
 };
 

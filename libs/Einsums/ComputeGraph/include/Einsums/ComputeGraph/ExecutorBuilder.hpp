@@ -429,6 +429,7 @@ EINSUMS_EXPORT void refresh_gemm_hint(Graph &graph, Node &node);
     case OpKind::Select:
     case OpKind::Scan:
     case OpKind::Einsum:
+    case OpKind::UnaryEinsum:
     case OpKind::Dot:
     case OpKind::Trace:
     case OpKind::WriteParam:

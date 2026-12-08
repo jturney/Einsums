@@ -166,6 +166,7 @@ set(ComputeGraphSources
     Operations/Scans.cpp
     Operations/Selection.cpp
     Operations/Shape.cpp
+    Operations/UnaryEinsum.cpp
     Operations/Unary.cpp
     BackingIoExecutors.cpp
     ExecutorBuilder.cpp

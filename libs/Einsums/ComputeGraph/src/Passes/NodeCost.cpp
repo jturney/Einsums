@@ -76,6 +76,7 @@ KindClass kind_class(OpKind kind) {
     case OpKind::Compare:
     case OpKind::Select:
     case OpKind::Scan:
+    case OpKind::UnaryEinsum:
         return KindClass::Other;
 
     default:

@@ -246,6 +246,29 @@ struct PermuteDescriptor {
 };
 
 /**
+ * @brief Metadata for @ref OpKind::UnaryEinsum: ``C = c_prefactor*C + a_prefactor*einsum(A)``.
+ *
+ * A one-operand einsum: a letter repeated in @ref a_indices walks those axes together (a
+ * diagonal), and a letter of A absent from @ref c_indices is summed (a trace or partial trace).
+ *
+ * Its own type rather than a @ref PermuteDescriptor with repeated letters: passes probe
+ * ``get_if<PermuteDescriptor>`` and treat what they find as a bijection on elements, which a
+ * diagonal or a trace is not.
+ * @versionadded{2.0.0}
+ */
+struct UnaryEinsumDescriptor {
+    /// The descriptor's name: its identity inside an @ref OpData and in a saved graph.
+    static constexpr std::string_view descriptor_name = "UnaryEinsumDescriptor";
+    PrefactorScalar                   c_prefactor{double{0}}; ///< Prefactor on the destination (0 = overwrite).
+    PrefactorScalar                   a_prefactor{double{1}}; ///< Prefactor on the reduced operand.
+    std::vector<std::string>          c_indices;              ///< Output index names, each once.
+    std::vector<std::string>          a_indices;              ///< Operand index names, repeats allowed.
+    bool                              conj_a{false};          ///< Whether to conjugate A (a no-op for real types).
+
+    bool operator==(UnaryEinsumDescriptor const &) const = default; ///< Field-wise.
+};
+
+/**
  * @brief Metadata for the DENSE element-wise binary kinds,
  *        @ref OpKind::DirectProduct and @ref OpKind::DirectDivision.
  *

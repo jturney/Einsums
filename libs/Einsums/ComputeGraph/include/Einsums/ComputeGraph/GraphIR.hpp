@@ -20,13 +20,13 @@
  * be, which is why it refuses a graph it cannot write instead of writing a
  * partial one.
  *
- * @par The schema: ``einsums_graph_ir``, semver, currently 1.22.0
+ * @par The schema: ``einsums_graph_ir``, semver, currently 1.24.0
  * One JSON object with a FIXED top-level key order, so a tool can validate the
  * interface before it parses a single node:
  *
  * @code{.json}
  * {
- *   "einsums_graph_ir": "1.22.0",
+ *   "einsums_graph_ir": "1.24.0",
  *   "provenance":       { ... },
  *   "name":             "ccsd_doubles",
  *   "manifest":         [ ... ],
@@ -178,6 +178,13 @@
  * ``prod``, ``max`` or ``min``), ``axis``, and the ``exclusive`` and ``reverse`` flags, all
  * required. A ``max`` or ``min`` scan with a complex dtype is refused, as is an axis the node's
  * rank does not have.
+ *
+ * Since 1.24.0 a file may hold @ref OpKind::UnaryEinsum nodes, a one-operand einsum. The
+ * descriptor carries ``c_prefactor``, ``a_prefactor``, ``c_indices``, ``a_indices`` (a letter
+ * may repeat there) and ``conj_a``, all required. An output index the operand does not carry, an
+ * output index named twice, or an output index count other than the node's rank is refused; a
+ * scalar output (no output indices) may sit on a rank-1 node, as a two-operand einsum's may.
+ * Version 1.23.0 is skipped on purpose, for the reason 1.16.0 through 1.19.0 were.
  * Gesv and Invert descriptors are written empty, since a solve and an inversion are fully
  * described by their kind, dtype and operands. A Norm node's ``dtype`` is its destination's, so
  * the norm of a complex operand records the REAL type, and the operand's own record says what it
@@ -321,7 +328,7 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph)
  * repurposed; a semantic change is a new field name and a minor bump.
  * @versionadded{2.0.0}
  */
-inline constexpr std::string_view graph_ir_schema_version = "1.22.0";
+inline constexpr std::string_view graph_ir_schema_version = "1.24.0";
 
 /// @brief Knobs for @ref save_graph.
 /// @versionadded{2.0.0}

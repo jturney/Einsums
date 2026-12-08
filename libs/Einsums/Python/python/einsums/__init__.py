@@ -1347,7 +1347,17 @@ _BINARY_EINSUM_KEYWORDS = frozenset(("c_pf", "ab_pf", "conj_a", "conj_b"))
 
 
 def einsum(spec, C, *operands, **kwargs):
-    """Graph-aware einsum over two or more operands.
+    """Graph-aware einsum over one or more operands.
+
+    With one operand the spec has no ``;``, a letter may repeat in the
+    operand, and a letter absent from the output is summed, so a diagonal, a
+    trace or a partial trace is one call::
+
+        einsums.einsum("i,j <- i,j,i,j", D, X)   # numpy "ijij->ij"
+        einsums.einsum("p,q <- p,i,q,i", J, G)   # numpy "piqi->pq"
+
+    Its prefactors are ``c_pf`` and ``a_pf``, and ``conj_a`` conjugates the
+    operand.
 
     With two operands this is the compiled ``einsums.einsum``, whose
     prefactors and ``conj_a``/``conj_b`` follow the operands::
@@ -1368,6 +1378,9 @@ def einsum(spec, C, *operands, **kwargs):
     outside, each is a temporary held to ``--einsums:max-memory``.
     """
     _bootstrap()
+    # One tensor, then at most its prefactors and conj_a: the one-operand einsum.
+    if len(operands) == 1 or (len(operands) > 1 and isinstance(operands[1], _numbers.Number)):
+        return _core.unary_einsum(spec, C, *operands, **kwargs)
     # Two tensors and only the binary einsum's keywords: pass them positionally. pybind11 matches
     # keywords against each overload it tries, and a call it reaches late in the overload set (a
     # tiled one comes after every dense one) spent about half its dispatch doing that.

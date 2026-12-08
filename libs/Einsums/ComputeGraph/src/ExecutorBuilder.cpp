@@ -54,6 +54,7 @@
 #include "Operations/ExtremaKernels.hpp"
 #include "Operations/MaskKernels.hpp"
 #include "Operations/ScanKernels.hpp"
+#include "Operations/UnaryEinsumKernels.hpp"
 #include "StridedBatchedEinsum.hpp"
 
 EINSUMS_NAMESPACE_BEGIN(compute_graph)
@@ -564,6 +565,19 @@ std::function<void()> build_select(packed_gemm::ScalarType dtype, OperandAccesso
                 detail::run_select<T>(*mask.impl<T>(), *a.impl<T>(), *b.impl<T>(), *out.impl<T>());
             };
         }
+    });
+}
+
+/// ``C = c_pf*C + a_pf*einsum(A)``, through the kernel the eager call runs. The index lists are
+/// structural: a pass that rewrites them rebuilds the executor.
+std::function<void()> build_unary_einsum(packed_gemm::ScalarType dtype, UnaryEinsumDescriptor const &desc, OperandAccessor const &a,
+                                         OperandAccessor const &c) {
+    return detail::dispatch_scalar_type(dtype, [&]<typename T>(T /*tag*/) -> std::function<void()> {
+        return [c_pf = desc.c_prefactor, a_pf = desc.a_prefactor, c_indices = desc.c_indices, a_indices = desc.a_indices,
+                conj_a = desc.conj_a, a, c]() {
+            WAGGLE_ZONE("unary einsum execute");
+            detail::run_unary_einsum<T>(c_indices, a_indices, conj_a, as<T>(c_pf), *c.impl<T>(), as<T>(a_pf), *a.impl<T>());
+        };
     });
 }
 
@@ -1768,6 +1782,10 @@ std::string reconstruction_blocker(Node const &node) {
         return node.op_data.holds<SelectDescriptor>()
                    ? std::string{}
                    : fmt::format("Select: expected a SelectDescriptor, found {}", descriptor_name(node.op_data));
+    case OpKind::UnaryEinsum:
+        return node.op_data.holds<UnaryEinsumDescriptor>()
+                   ? std::string{}
+                   : fmt::format("UnaryEinsum: expected a UnaryEinsumDescriptor, found {}", descriptor_name(node.op_data));
     case OpKind::Scan:
         return node.op_data.holds<ScanDescriptor>()
                    ? std::string{}
@@ -1968,16 +1986,17 @@ std::function<void()> build_executor(OpKind kind, packed_gemm::ScalarType dtype,
     }
 
     // Rank is keyed on the DESTINATION, and several kinds legitimately have a
-    // rank-0 one: an einsum whose spec has no C indices ("<- i ; i"), a dot, a
+    // rank-0 one: an einsum whose spec has no C indices ("<- i ; i", or the full trace "<- i,i"), a dot, a
     // trace and a norm writing a registered scalar, a max_axes or min_axes over every axis, a
     // write_param, whose destination is a
     // ParamTable entry that no tensor names at all, and the two control-flow
     // kinds, which have no tensor destination of any rank. Rank is not
     // dispatched on anyway; see the header. The lifecycle kinds name a tensor of any rank,
     // a registered scalar included, and do nothing that depends on it.
-    bool const scalar_destination_ok = kind == OpKind::Einsum || kind == OpKind::Dot || kind == OpKind::Trace || kind == OpKind::Norm ||
-                                       kind == OpKind::ReduceAxes || kind == OpKind::WriteParam || is_control_flow(kind) ||
-                                       is_lifecycle(kind) || kind == OpKind::DiskRead || kind == OpKind::DiskWrite;
+    bool const scalar_destination_ok = kind == OpKind::Einsum || kind == OpKind::UnaryEinsum || kind == OpKind::Dot ||
+                                       kind == OpKind::Trace || kind == OpKind::Norm || kind == OpKind::ReduceAxes ||
+                                       kind == OpKind::WriteParam || is_control_flow(kind) || is_lifecycle(kind) ||
+                                       kind == OpKind::DiskRead || kind == OpKind::DiskWrite;
     if (rank == 0 && !scalar_destination_ok) {
         EINSUMS_THROW_EXCEPTION(std::invalid_argument, "build_executor({}): rank must be at least 1", kind);
     }
@@ -2114,6 +2133,17 @@ std::function<void()> build_executor(OpKind kind, packed_gemm::ScalarType dtype,
         (void)expect<SelectDescriptor>(kind, desc, "SelectDescriptor");
         return build_select(dtype, resolve_operand(graph, inputs[0], kind, "mask"), resolve_operand(graph, inputs[1], kind, "A"),
                             resolve_operand(graph, inputs[2], kind, "B"), resolve_operand(graph, outputs[0], kind, "out"));
+    }
+    case OpKind::UnaryEinsum: {
+        need(kind, "inputs", inputs, 1);
+        need(kind, "outputs", outputs, 1);
+        auto const &d = expect<UnaryEinsumDescriptor>(kind, desc, "UnaryEinsumDescriptor");
+        // A scalar output may be a one-element rank-1 tensor, as for the two-operand einsum.
+        if (d.c_indices.size() != rank && !(d.c_indices.empty() && rank == 1)) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "build_executor(UnaryEinsum): {} output indices for a rank-{} node",
+                                    d.c_indices.size(), rank);
+        }
+        return build_unary_einsum(dtype, d, resolve_operand(graph, inputs[0], kind, "A"), resolve_operand(graph, outputs[0], kind, "C"));
     }
     case OpKind::Scan: {
         need(kind, "inputs", inputs, 1);

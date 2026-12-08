@@ -56,6 +56,9 @@ bool reads_destination(Node const &node) {
     if (auto const *p = node.op_data.get_if<PermuteDescriptor>()) {
         return !is_zero(p->beta);
     }
+    if (auto const *u = node.op_data.get_if<UnaryEinsumDescriptor>()) {
+        return !is_zero(u->c_prefactor);
+    }
     if (auto const *p = node.op_data.get_if<TiledPermuteDescriptor>()) {
         return !is_zero(p->beta);
     }
@@ -111,6 +114,7 @@ std::optional<std::size_t> destination_operand_count(Node const &node) {
     case OpKind::Select:
         return 3; // mask, A, B
     case OpKind::Scan:
+    case OpKind::UnaryEinsum:
         return 1; // A
     default:
         break;

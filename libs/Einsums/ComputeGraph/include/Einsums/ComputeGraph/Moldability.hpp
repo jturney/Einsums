@@ -101,13 +101,15 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph)
     case OpKind::GroupedDirectDivision:
         return true;
 
-    // The max/min, comparison, select and scan kernels are einsums' own strided walks, forking
-    // from the ICV. A scan divides lines, never one line, among the threads it is given.
+    // The max/min, comparison, select, scan and one-operand einsum kernels are einsums' own
+    // strided walks, forking from the ICV. A scan divides lines, never one line, among the threads
+    // it is given, and a one-operand einsum divides output elements.
     case OpKind::ElementwiseMaxMin:
     case OpKind::ReduceAxes:
     case OpKind::Compare:
     case OpKind::Select:
     case OpKind::Scan:
+    case OpKind::UnaryEinsum:
         return true;
 
     // Kernels that are a vendor call, or that lower to one often enough that

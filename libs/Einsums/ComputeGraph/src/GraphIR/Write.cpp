@@ -311,6 +311,15 @@ Value write_descriptor(Node const &node, Graph const &graph, Graph const &root, 
         out.set("kept", to_array(desc.kept));
         return Value{std::move(out)};
     }
+    case OpKind::UnaryEinsum: {
+        auto const &desc = node.op_data.get<UnaryEinsumDescriptor>();
+        out.set("c_prefactor", write_prefactor(desc.c_prefactor));
+        out.set("a_prefactor", write_prefactor(desc.a_prefactor));
+        out.set("c_indices", to_array(desc.c_indices));
+        out.set("a_indices", to_array(desc.a_indices));
+        out.set("conj_a", Value{desc.conj_a});
+        return Value{std::move(out)};
+    }
     case OpKind::Scan: {
         auto const &desc = node.op_data.get<ScanDescriptor>();
         out.set("op", Value{std::string{kScanOpNames.name(desc.op)}});
