@@ -63,6 +63,12 @@ template <typename X, typename Y>
     if (a.empty || b.empty) {
         return false;
     }
+    // A tensor declared on a graph has no storage until a replay gives it some, and two such
+    // tensors both start at no byte: nothing about their elements is provable yet but that one
+    // operand is the other. The check runs again where the storage exists.
+    if (a.lo == nullptr || b.lo == nullptr) {
+        return static_cast<void const *>(&x) == static_cast<void const *>(&y);
+    }
     if (!(a.lo < b.hi && b.lo < a.hi)) {
         return false;
     }

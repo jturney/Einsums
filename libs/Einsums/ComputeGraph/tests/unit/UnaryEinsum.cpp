@@ -303,6 +303,39 @@ TEST_CASE("UnaryEinsum - overlap with the operand", "[ComputeGraph][UnaryEinsum]
         M.zero();
         CHECK_THROWS_AS(cg::einsum("j,i <- i,j", &M, M), std::invalid_argument);
     }
+    SECTION("a relabeling between two tensors declared on a graph is captured and runs") {
+        // Declared tensors have no storage until a replay gives them some, so both started at no
+        // byte, which read as the same byte: every one-operand einsum between two of them was
+        // refused at capture as writing over its operand.
+        auto const X = create_random_tensor<double>("X", 3, 4);
+        cg::Graph  graph("declared_relabel");
+        auto      &T = graph.declare_runtime_tensor<double>("T", {3, 4}, /*intermediate=*/true);
+        auto      &R = graph.declare_runtime_tensor<double>("R", {4, 3});
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("i,j <- i,j", &T, X);
+            REQUIRE_NOTHROW(cg::einsum("j,i <- i,j", &R, T));
+        }
+        auto passes = cg::PassManager::create_default();
+        graph.apply(passes);
+        graph.execute();
+        testing::require_tensors_close(R, testing::reference_permute("j,i <- i,j", X));
+    }
+    SECTION("a relabeling onto a view of its own declared operand is refused when it runs") {
+        // Nothing about a declared tensor's elements is provable at capture, so the kernel checks
+        // the operands again once they have storage.
+        cg::Graph graph("declared_overlap");
+        auto     &M = graph.declare_runtime_tensor<double>("M", {3, 3});
+        {
+            cg::CaptureGuard const guard(graph);
+            auto const             whole = cg::ViewAxis::full();
+            auto                  &all   = cg::view_runtime(M, {whole, whole});
+            cg::einsum("j,i <- i,j", &all, M);
+        }
+        auto passes = cg::PassManager::create_default();
+        graph.apply(passes);
+        CHECK_THROWS_WITH(graph.execute(), Catch::Matchers::ContainsSubstring("overlaps the operand"));
+    }
 }
 
 // ── threads, recording, passes ───────────────────────────────────────────────

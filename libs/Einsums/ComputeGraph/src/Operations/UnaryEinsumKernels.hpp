@@ -8,11 +8,15 @@
 /// @file UnaryEinsumKernels.hpp
 /// @brief The one-operand einsum: a diagonal, trace, partial trace or axis sum of one tensor.
 
+#include <Einsums/ComputeGraph/Detail/OperandOverlap.hpp>
 #include <Einsums/Concepts/Complex.hpp>
 #include <Einsums/Config/Namespace.hpp>
 #include <Einsums/Errors/Error.hpp>
 #include <Einsums/Errors/ThrowException.hpp>
 #include <Einsums/TensorImpl/TensorImpl.hpp>
+
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <algorithm>
 #include <array>
@@ -122,6 +126,15 @@ template <typename T>
 template <typename T>
 void run_unary_einsum(std::vector<std::string> const &c_indices, std::vector<std::string> const &a_indices, bool conj_a, T c_pf,
                       ::einsums::detail::TensorImpl<T> &C, T a_pf, ::einsums::detail::TensorImpl<T> const &A) {
+    // Each output element is written once, after its whole sum is read, so only an identity on the
+    // very same layout may run in place. Checked here, where both operands have storage: a tensor
+    // declared on a graph has none when the statement is captured.
+    if (provably_overlap(C, A) && !(same_layout(C, A) && c_indices == a_indices)) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "einsum '{} <- {}': the output overlaps the operand; a one-operand einsum runs in place only as the "
+                                "identity on the very same tensor",
+                                fmt::join(c_indices, ","), fmt::join(a_indices, ","));
+    }
     UnaryEinsumWalk const walk = plan_unary_einsum<T>(c_indices, a_indices, C, A);
 
     T         *c_data = C.data();
