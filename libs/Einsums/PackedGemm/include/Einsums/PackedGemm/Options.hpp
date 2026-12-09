@@ -71,7 +71,7 @@ inline constinit cl::ConfigOption<std::int64_t> PackedGemmOuterGemmMax = cl::con
 /// Elements of the supplying operand below which a GEMV-shaped contraction whose axes do not form a
 /// matrix is not streamed: where the stream starts to beat the compiled generic loop.
 inline constinit cl::ConfigOption<std::int64_t> PackedGemmStreamMinElems = cl::config_opt<std::int64_t>(
-    "einsums:packed-gemm:stream-min-elems", "Supplying-operand elements below which a GEMV-shaped contraction is not streamed",
+    "einsums:packed-gemm:stream-min-elems", "Supplying-operand elements below which a GEMV-shaped or batch-dot contraction is not streamed",
     "PackedGemm", 4096, "ELEMENTS", cl::RangeBetween<std::int64_t>(0, std::int64_t{1} << 40));
 
 /// Elements of the streamed operand each thread must have before the stream forks another.

@@ -323,6 +323,46 @@ TEMPLATE_TEST_CASE("Stream route - the exchange contraction streams and matches 
     require_tensors_close(K, K_ref);
 }
 
+// A batch dot has no M and no N index: every index of C is a batch index of both operands and the
+// rest are summed. Packed, it was one 1 x 1 GEMM per batch element, each packing a K vector strided
+// by the whole batch block, and ran at a tenth of memory bandwidth (the F12 pair diagonals).
+TEMPLATE_TEST_CASE("Stream route - a batch dot streams and matches the reference", "[PackedGemm][Stream]", float, double,
+                   std::complex<float>, std::complex<double>) {
+    size_t const n = 5, m = 16; // 6400 elements in each operand, above the stream minimum
+    auto         A = create_random_tensor<TestType>("A", n, n, m, m);
+    auto         B = create_random_tensor<TestType>("B", n, n, m, m);
+
+    SECTION("batch axes in the same order") {
+        Tensor<TestType, 2> C("C", n, n);
+        C.set_all(TestType{1});
+        auto const C_ref             = reference_einsum("kl <- klpq ; klpq", TestType{0.5}, C, TestType{-2}, A, B);
+        pg::last_contraction_route() = "none";
+        einsum(0.5, Indices{k, l}, &C, -2.0, Indices{k, l, p, q}, A, Indices{k, l, p, q}, B);
+        REQUIRE(std::string(pg::last_contraction_route()) == "stream");
+        require_tensors_close(C, C_ref);
+    }
+    SECTION("batch axes transposed in one operand") {
+        Tensor<TestType, 2> C("C", n, n);
+        C.set_all(TestType{1});
+        auto const C_ref             = reference_einsum("kl <- klpq ; lkpq", TestType{0.5}, C, TestType{-2}, A, B);
+        pg::last_contraction_route() = "none";
+        einsum(0.5, Indices{k, l}, &C, -2.0, Indices{k, l, p, q}, A, Indices{l, k, p, q}, B);
+        REQUIRE(std::string(pg::last_contraction_route()) == "stream");
+        require_tensors_close(C, C_ref);
+    }
+    SECTION("summed axes fastest") {
+        auto                At = create_random_tensor<TestType>("At", m, m, n, n);
+        auto                Bt = create_random_tensor<TestType>("Bt", m, m, n, n);
+        Tensor<TestType, 2> C("C", n, n);
+        C.set_all(TestType{1});
+        auto const C_ref             = reference_einsum("kl <- pqkl ; pqlk", TestType{0.5}, C, TestType{-2}, At, Bt);
+        pg::last_contraction_route() = "none";
+        einsum(0.5, Indices{k, l}, &C, -2.0, Indices{p, q, k, l}, At, Indices{p, q, l, k}, Bt);
+        REQUIRE(std::string(pg::last_contraction_route()) == "stream");
+        require_tensors_close(C, C_ref);
+    }
+}
+
 TEST_CASE("Stream route - shapes it must leave alone", "[PackedGemm][Stream]") {
     SECTION("a contiguous GEMV stays on the direct gemv") {
         size_t const      n   = 16;

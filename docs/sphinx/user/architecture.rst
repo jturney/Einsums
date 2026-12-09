@@ -152,7 +152,7 @@ outcome so later identical calls turn away immediately. The cases:
 * an outer-product-shaped contraction below 768 ``M × N`` elements, where
   the generic loop measures faster;
 * on the compile-time ``Indices{}`` path only, a batch-dot or GEMV-shaped
-  contraction, and a scatter-layout shape where the caller has a TTGT
+  contraction the ``stream`` route below did not take, and a scatter-layout shape where the caller has a TTGT
   (Sort+GEMM) fallback and this CPU's kernel does not beat it, which
   includes every batched scatter shape.
 
@@ -161,7 +161,10 @@ Execution
 
 Before planning, a GEMV-shaped contraction whose operand interleaves its
 output and summed axes, so that no matrix view of it exists, takes the
-``stream`` route: one pass over that operand in storage order. Otherwise,
+``stream`` route: one pass over that operand in storage order. So does a
+batch dot, where every output index is a batch index of both operands and
+the rest are summed (``C(k,l) = A(k,l,p,q) B(l,k,p,q)``): packed, it would be
+one 1 × 1 GEMM per output element. Otherwise,
 once a plan is accepted, :code:`blis_contraction` runs it by one of the
 routes below, named by :code:`packed_gemm::last_contraction_route()`:
 

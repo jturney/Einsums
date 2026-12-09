@@ -858,6 +858,43 @@ TEMPLATE_TEST_CASE("String einsum - eager exchange contraction streams", "[Compu
     einsums::testing::require_tensors_close(K, K_r);
 }
 
+// A batch dot (every index of C a batch index of both operands, the rest summed) streams rather than
+// packing one 1 x 1 GEMM per batch element, which ran the F12 pair diagonals at a tenth of memory
+// bandwidth. The scalar output with the operands in different letter orders is the same shape with
+// no batch index.
+TEMPLATE_TEST_CASE("String einsum - eager batch dot streams", "[ComputeGraph][StringEinsum]", float, double, std::complex<float>,
+                   std::complex<double>) {
+    using T        = TestType;
+    size_t const n = 5, m = 16;
+    auto         A     = create_random_tensor<T>("A", n, n, m, m);
+    auto         B     = create_random_tensor<T>("B", n, n, m, m);
+    T const      c_pf  = testing::prefactor<T>(0.5, 0.1);
+    T const      ab_pf = testing::prefactor<T>(-1.25, 0.3);
+
+    for (auto const &[spec, ref_spec] :
+         {std::pair{"k,l <- k,l,p,q ; k,l,p,q", "kl <- klpq ; klpq"}, std::pair{"k,l <- k,l,p,q ; l,k,p,q", "kl <- klpq ; lkpq"}}) {
+        INFO(spec);
+        auto       C                          = create_random_tensor<T>("C", n, n);
+        auto const C_r                        = reference_einsum(ref_spec, c_pf, C, ab_pf, A, B);
+        packed_gemm::last_contraction_route() = "none";
+        // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
+        cg::einsum(std::string_view{spec}, c_pf, &C, ab_pf, A, B);
+        CHECK(std::string{cg::dispatch::last_dispatch_route()} == "packed_gemm");
+        CHECK(std::string{packed_gemm::last_contraction_route()} == "stream");
+        einsums::testing::require_tensors_close(C, C_r);
+    }
+
+    auto       S                          = create_random_tensor<T>("S", 80, 80);
+    auto       St                         = create_random_tensor<T>("St", 80, 80);
+    auto       s                          = create_random_tensor<T>("s", 1);
+    auto const s_r                        = reference_einsum(" <- jk ; kj", c_pf, s, ab_pf, S, St);
+    packed_gemm::last_contraction_route() = "none";
+    // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
+    cg::einsum(" <- j,k ; k,j", c_pf, &s, ab_pf, S, St);
+    CHECK(std::string{packed_gemm::last_contraction_route()} == "stream");
+    einsums::testing::require_tensors_close(s, s_r);
+}
+
 namespace {
 
 /// Run @p spec eagerly, captured, and captured after the default pipeline, against

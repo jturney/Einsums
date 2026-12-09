@@ -3224,7 +3224,11 @@ bool try_packed_gemm(ContractionSpec const &spec_in, einsums::ValueTypeT<CType> 
         // reuse it against. stream_contract reads it once in storage order, the least this
         // bandwidth-bound shape can cost. Below --einsums:packed-gemm:stream-min-elems the call is a
         // few microseconds whichever way it goes.
-        if (!spec.conj_a && !spec.conj_b && !link.empty() && (m_count == 0) != (n_count == 0)) {
+        //
+        // A batch dot (no M and no N: every index of C is a batch index of both operands, as in
+        // C(k,l) = A(k,l,p,q) B(l,k,p,q)) streams too, with A as S. Packed, it is one 1 x 1 GEMM per
+        // batch element, each packing a K vector strided by the whole batch block.
+        if (!spec.conj_a && !spec.conj_b && !link.empty() && (m_count == 0 || n_count == 0)) {
             auto try_stream = [&]<einsums::BasicTensorConcept SupT, einsums::BasicTensorConcept VecT>(
                                   SupT const &S, VecT const &V, std::vector<std::string> const &sup,
                                   std::vector<std::string> const &other) -> bool {
