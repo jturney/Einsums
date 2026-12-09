@@ -20,7 +20,10 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <random>
 #include <set>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <Einsums/Testing.hpp>
@@ -1097,4 +1100,325 @@ TEST_CASE("TiledRuntimeTensor - copies of a constant view are hoisted out of a c
     CHECK(hoisted > 0);
     graph.execute();
     REQUIRE(all_close(densify(R2), densify(R2_ref)));
+}
+
+// ── Permutation operators, full reductions, and a dense reduction output ──────────────────────────
+//
+// The data is blocked as point-group symmetry blocks it: four irreps with XOR as their product, as in
+// C2v, a tile stored only where the irreps of its coordinates multiply to the totally symmetric one,
+// and an irrep with no orbitals in a space left out of that space's grid, so a tile's position along
+// an axis is not its irrep.
+
+namespace {
+
+/// One axis of a symmetry-blocked tensor: the irrep of each tile along it, and the tile's extent.
+struct IrrepAxis {
+    std::vector<int> irreps;
+    std::vector<int> sizes;
+};
+
+IrrepAxis const kOcc{.irreps = {0, 2, 3}, .sizes = {2, 1, 1}};       // no occupied orbital in irrep 1
+IrrepAxis const kVir{.irreps = {0, 1, 2, 3}, .sizes = {3, 2, 1, 2}}; // every irrep has a virtual
+
+/// A tiled tensor over @p axes holding every totally symmetric tile, filled with values from @p seed.
+template <typename T>
+TiledRuntimeTensor<T> symmetric_tensor(std::string const &name, std::vector<IrrepAxis> const &axes, unsigned seed) {
+    Grid grid;
+    for (auto const &ax : axes) {
+        grid.push_back(ax.sizes);
+    }
+    TiledRuntimeTensor<T>                  out(name, grid);
+    std::mt19937                           rng(seed);
+    std::uniform_real_distribution<double> value(-1.0, 1.0);
+
+    std::vector<int> coord(axes.size(), 0);
+    while (true) {
+        int product = 0;
+        for (size_t ax = 0; ax < axes.size(); ++ax) {
+            product ^= axes[ax].irreps[static_cast<size_t>(coord[ax])];
+        }
+        if (product == 0) {
+            auto &tile = out.tile(coord);
+            tile.materialize();
+            T *data = tile.data();
+            for (size_t e = 0; e < tile.size(); ++e) {
+                double const re = value(rng);
+                data[e]         = testing::prefactor<T>(re, value(rng));
+            }
+        }
+        size_t ax = axes.size();
+        while (ax > 0) {
+            --ax;
+            if (++coord[ax] < static_cast<int>(axes[ax].sizes.size())) {
+                break;
+            }
+            coord[ax] = 0;
+            if (ax == 0) {
+                return out;
+            }
+        }
+    }
+}
+
+/// True when no node of @p graph is still an unlowered tiled einsum or permute: TiledExpansion
+/// expanded every one rather than declining.
+bool fully_expanded(cg::Graph const &graph) {
+    for (auto const &nd : graph.nodes()) {
+        if (nd.op_data.holds<cg::TiledEinsumDescriptor>() || nd.op_data.holds<cg::TiledPermuteDescriptor>()) {
+            UNSCOPED_INFO("left unexpanded: " << nd.label);
+            return false;
+        }
+    }
+    return true;
+}
+
+/// One term of an expanded permutation operator, spelled independently of the library's expansion:
+/// the term adds sign * base into C with C's letters taken in the order @p c.
+struct Term {
+    char const *c;
+    double      sign;
+};
+
+/// The dense expected value of ``C = c_pf C0 + ab_pf P(A B)``: the contraction without the operator,
+/// then each term's signed permute of it, the first carrying c_pf.
+template <typename T, typename C0, typename A, typename B>
+auto operator_reference(char const *base_spec, char const *c_letters, std::vector<Term> const &terms, T c_pf, C0 const &c0, T ab_pf,
+                        A const &a, B const &b) {
+    auto const base = testing::reference_einsum(base_spec, ab_pf, a, b);
+    auto       want = testing::reference_permute(fmt::format("{} <- {}", terms[0].c, c_letters), c_pf, c0,
+                                                 testing::prefactor<T>(terms[0].sign, 0.0), base);
+    for (size_t t = 1; t < terms.size(); ++t) {
+        want = testing::reference_permute(fmt::format("{} <- {}", terms[t].c, c_letters), T{1}, want,
+                                          testing::prefactor<T>(terms[t].sign, 0.0), base);
+    }
+    return want;
+}
+
+} // namespace
+
+// A permutation operator on a tiled einsum expands as the dense engine expands it: the contraction
+// once, then one signed permute per term, the output prefactor applied once. Each term writes the
+// output tile at the permuted coordinate. Eager, and captured under the default pipeline with every
+// piece lowered by TiledExpansion.
+TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - permutation operators on a tiled einsum", "[ComputeGraph][TiledRuntime]",
+                        testing::AllScalarTypes) {
+    using T          = TestType;
+    T const ab_pf    = testing::prefactor<T>(0.75, 0.25);
+    auto    c_pf_val = GENERATE(0.0, 1.0);
+    T const c_pf     = testing::prefactor<T>(c_pf_val, 0.0);
+    bool    captured = GENERATE(false, true);
+    INFO("c_pf " << c_pf_val << (captured ? ", captured" : ", eager"));
+
+    auto const check = [&](char const *spec, char const *base_spec, char const *c_letters, std::vector<Term> const &terms,
+                           TiledRuntimeTensor<T> const &A, TiledRuntimeTensor<T> const &B, TiledRuntimeTensor<T> &C) {
+        INFO(spec);
+        auto const c0   = densify(C);
+        auto const want = operator_reference<T>(base_spec, c_letters, terms, c_pf, c0, ab_pf, densify(A), densify(B));
+        if (captured) {
+            cg::Graph graph("operators");
+            {
+                cg::CaptureGuard const guard(graph);
+                cg::einsum(cg::EinsumFormatString(std::string_view{spec}), c_pf, &C, ab_pf, A, B);
+            }
+            graph.optimize();
+            CHECK(fully_expanded(graph));
+            graph.execute();
+        } else {
+            cg::einsum(cg::EinsumFormatString(std::string_view{spec}), c_pf, &C, ab_pf, A, B);
+        }
+        einsums::testing::require_tensors_close(densify(C), want);
+    };
+
+    SECTION("P(i/j)") {
+        auto A = symmetric_tensor<T>("A", {kOcc, kOcc, kVir, kVir}, 1);
+        auto B = symmetric_tensor<T>("B", {kOcc, kOcc}, 2);
+        auto C = symmetric_tensor<T>("C", {kOcc, kOcc, kVir, kVir}, 3);
+        check("i,j,a,b <- P(i/j) i,m,a,b ; m,j", "ijab <- imab ; mj", "ijab", {{"ijab", 1.0}, {"jiab", -1.0}}, A, B, C);
+    }
+    SECTION("P(i/j) P(a/b)") {
+        auto A = symmetric_tensor<T>("A", {kOcc, kOcc, kVir, kVir}, 4);
+        auto B = symmetric_tensor<T>("B", {kOcc, kOcc}, 5);
+        auto C = symmetric_tensor<T>("C", {kOcc, kOcc, kVir, kVir}, 6);
+        check("i,j,a,b <- P(i/j) P(a/b) i,m,a,b ; m,j", "ijab <- imab ; mj", "ijab",
+              {{"ijab", 1.0}, {"jiab", -1.0}, {"ijba", -1.0}, {"jiba", 1.0}}, A, B, C);
+    }
+    SECTION("P(i/jk)") {
+        // P(i/jk) = 1 - (ij) - (ik).
+        auto A = symmetric_tensor<T>("A", {kOcc, kOcc, kOcc, kVir}, 7);
+        auto B = symmetric_tensor<T>("B", {kOcc, kOcc}, 8);
+        auto C = symmetric_tensor<T>("C", {kOcc, kOcc, kOcc, kVir}, 9);
+        check("i,j,k,a <- P(i/jk) i,j,m,a ; m,k", "ijka <- ijma ; mk", "ijka", {{"ijka", 1.0}, {"jika", -1.0}, {"kjia", -1.0}}, A, B, C);
+    }
+}
+
+// The same expansion on a tiled permute: every term reads the input, so the terms add into the
+// output directly, the first carrying beta.
+TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - a permutation operator on a tiled permute", "[ComputeGraph][TiledRuntime]",
+                        testing::AllScalarTypes) {
+    using T          = TestType;
+    T const alpha    = testing::prefactor<T>(-0.5, 0.25);
+    T const beta     = testing::prefactor<T>(GENERATE(0.0, 1.0), 0.0);
+    bool    captured = GENERATE(false, true);
+
+    auto       A    = symmetric_tensor<T>("A", {kVir, kOcc, kVir, kOcc}, 10); // a i b j
+    auto       C    = symmetric_tensor<T>("C", {kOcc, kOcc, kVir, kVir}, 11); // i j a b
+    auto const c0   = densify(C);
+    auto const a    = densify(A);
+    auto       want = testing::reference_permute("ijab <- aibj", beta, c0, alpha, a);
+    want            = testing::reference_permute("jiab <- aibj", T{1}, want, -alpha, a);
+
+    if (captured) {
+        cg::Graph graph("permute operator");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::permute("i,j,a,b <- P(i/j) a,i,b,j", beta, &C, alpha, A);
+        }
+        graph.optimize();
+        CHECK(fully_expanded(graph));
+        graph.execute();
+    } else {
+        cg::permute("i,j,a,b <- P(i/j) a,i,b,j", beta, &C, alpha, A);
+    }
+    einsums::testing::require_tensors_close(densify(C), want);
+}
+
+// A full reduction of tiled operands writes a dense one-element output: the sum over pairs of tiles
+// that meet on every shared letter, so the operands may list their letters in different orders, and
+// the output prefactor applied once. A poisoned output shows that c_pf = 0 overwrites it.
+TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - a full reduction into a dense scalar", "[ComputeGraph][TiledRuntime]",
+                        testing::AllScalarTypes) {
+    using T          = TestType;
+    T const ab_pf    = testing::prefactor<T>(0.5, -0.25);
+    auto    c_pf_val = GENERATE(0.0, 1.0);
+    T const c_pf     = testing::prefactor<T>(c_pf_val, 0.0);
+    bool    captured = GENERATE(false, true);
+    INFO("c_pf " << c_pf_val << (captured ? ", captured" : ", eager"));
+
+    auto const T2  = symmetric_tensor<T>("T2", {kOcc, kOcc, kVir, kVir}, 12); // i j a b
+    auto const ERI = symmetric_tensor<T>("ERI", {kOcc, kOcc, kVir, kVir}, 13);
+    auto const L   = symmetric_tensor<T>("L", {kVir, kVir, kOcc, kOcc}, 14); // a b i j
+
+    // a_dense and b_dense are the operands as dense tensors, for the reference.
+    auto const run = [&](char const *spec, char const *ref_spec, auto &E, auto const &A, auto const &B, RuntimeTensor<T> const &a_dense,
+                         RuntimeTensor<T> const &b_dense) {
+        INFO(spec);
+        // Poison: a reduction that scaled the output by zero instead of overwriting it would keep it.
+        E.data()[0]     = c_pf_val == 0.0 ? testing::prefactor<T>(1e30, 0.0) : testing::prefactor<T>(0.25, 0.5);
+        auto const want = testing::reference_einsum(ref_spec, c_pf, E, ab_pf, a_dense, b_dense);
+        if (captured) {
+            cg::Graph graph("reduction");
+            {
+                cg::CaptureGuard const guard(graph);
+                cg::einsum(cg::EinsumFormatString(std::string_view{spec}), c_pf, &E, ab_pf, A, B);
+            }
+            graph.optimize();
+            CHECK(fully_expanded(graph));
+            graph.execute();
+        } else {
+            cg::einsum(cg::EinsumFormatString(std::string_view{spec}), c_pf, &E, ab_pf, A, B);
+        }
+        CHECK_THAT(E, einsums::testing::close_to(want));
+    };
+
+    SECTION("matching letter orders, rank-0 output") {
+        RuntimeTensor<T> E("E", std::vector<size_t>{});
+        run("<- i,j,a,b ; i,j,a,b", "<- ijab ; ijab", E, T2, ERI, densify(T2), densify(ERI));
+    }
+    SECTION("different letter orders, rank-0 output") {
+        RuntimeTensor<T> E("E", std::vector<size_t>{});
+        run("<- a,b,i,j ; i,j,a,b", "<- abij ; ijab", E, L, ERI, densify(L), densify(ERI));
+    }
+    SECTION("different letter orders, one-element rank-1 output") {
+        RuntimeTensor<T> E("E", std::vector<size_t>{1});
+        run("<- a,b,i,j ; i,j,a,b", "<- abij ; ijab", E, L, ERI, densify(L), densify(ERI));
+    }
+    SECTION("a view operand, as an energy reads ERI[o, o, v, v]") {
+        std::vector<int> const nmo{5, 2, 3, 4};
+        std::vector<int> const nocc{2, 0, 1, 1};
+        std::vector<int>       vir;
+        for (size_t h = 0; h < nmo.size(); ++h) {
+            vir.push_back(nmo[h] - nocc[h]);
+        }
+        auto const [o, v] = occ_vir(nmo, nocc);
+        TiledRuntimeTensor<T> big("ERI", Grid{nmo, nmo, nmo, nmo}), t2("t2", Grid{nocc, nocc, vir, vir});
+        fill_symmetric(big, 4, 0.3);
+        fill_symmetric(t2, 4, -0.2);
+        auto             oovv  = big.view({o, o, v, v});
+        auto const       block = densify(copy_of(oovv));
+        RuntimeTensor<T> E("E", std::vector<size_t>{});
+        run("<- i,j,a,b ; i,j,a,b", "<- ijab ; ijab", E, t2, oovv, densify(t2), block);
+    }
+}
+
+// What stays refused, and why each refusal is still right.
+TEST_CASE("TiledRuntimeTensor - the tiled forms that stay refused", "[ComputeGraph][TiledRuntime]") {
+    auto const A = symmetric_tensor<double>("A", {kOcc, kVir}, 20);
+    auto const B = symmetric_tensor<double>("B", {kOcc, kVir}, 21);
+
+    SECTION("a full reduction has no tiles to write into a tiled output") {
+        TiledRuntimeTensor<double> E("E", Grid{{1}});
+        CHECK_THROWS_AS(cg::einsum("<- i,a ; i,a", 0.0, &E, 1.0, A, B), std::invalid_argument);
+    }
+    SECTION("a dense output only for a full reduction") {
+        RuntimeTensor<double> C("C", std::vector<size_t>{4, 4});
+        CHECK_THROWS_AS(cg::einsum("i,j <- i,a ; j,a", 0.0, &C, 1.0, A, B), std::invalid_argument);
+    }
+    SECTION("a reduction's output holds one element") {
+        RuntimeTensor<double> E("E", std::vector<size_t>{2});
+        CHECK_THROWS_AS(cg::einsum("<- i,a ; i,a", 0.0, &E, 1.0, A, B), std::invalid_argument);
+    }
+    SECTION("a letter must carry one tile partition in both operands") {
+        auto const            Bt = symmetric_tensor<double>("Bt", {kVir, kOcc}, 22);
+        RuntimeTensor<double> E("E", std::vector<size_t>{});
+        CHECK_THROWS_AS(cg::einsum("<- i,a ; i,a", 0.0, &E, 1.0, A, Bt), std::invalid_argument);
+    }
+    SECTION("a permute with an operator may not write its own input") {
+        auto X = symmetric_tensor<double>("X", {kOcc, kOcc}, 23);
+        CHECK_THROWS_AS(cg::permute("i,j <- P(i/j) i,j", 0.0, &X, 1.0, X), std::invalid_argument);
+    }
+}
+
+// A view output with c_pf = 0 is overwritten wherever its parent stores a tile, also in the tiles no
+// pair of input tiles reaches, which are zeroed: the eager call scales every stored tile's slice by
+// c_pf. The captured call contracts into a copy of the view and copies it back, and it skipped
+// copying the view in when c_pf was 0, so the copy lacked those tiles, nothing zeroed them, and they
+// kept their old values.
+TEST_CASE("TiledRuntimeTensor - a captured view output with c_pf 0 zeroes the tiles no pair reaches", "[ComputeGraph][TiledRuntime]") {
+    IndexSpace const           whole(std::vector<std::pair<int, int>>{{0, 2}, {0, 2}});
+    TiledRuntimeTensor<double> A("A", Grid{{2, 2}, {2, 2}}), B("B", Grid{{2, 2}, {2, 2}});
+    A.tile({0, 0}).materialize();
+    B.tile({0, 0}).materialize();
+    A.tile({0, 0}).data()[0] = 1.0;
+    B.tile({0, 0}).data()[0] = 1.0;
+
+    auto const stale_parent = [] {
+        TiledRuntimeTensor<double> P("P", Grid{{2, 2}, {2, 2}});
+        for (auto const &coord : std::vector<std::vector<int>>{{0, 0}, {0, 1}, {1, 0}, {1, 1}}) {
+            auto &tile = P.tile(coord);
+            tile.materialize();
+            for (size_t e = 0; e < tile.size(); ++e) {
+                tile.data()[e] = 5.0;
+            }
+        }
+        return P;
+    };
+
+    auto eager = stale_parent();
+    {
+        auto view = eager.view({whole, whole});
+        cg::einsum("i,j <- i,k ; k,j", 0.0, &view, 1.0, A, B);
+    }
+
+    auto      captured = stale_parent();
+    cg::Graph graph("view output");
+    {
+        cg::CaptureGuard const guard(graph);
+        auto                   view = captured.view({whole, whole});
+        cg::einsum("i,j <- i,k ; k,j", 0.0, &view, 1.0, A, B);
+    }
+    graph.execute();
+
+    RuntimeTensor<double> const want = densify(eager);
+    CHECK(want(std::vector<size_t>{3, 3}) == 0.0);
+    REQUIRE(all_close(densify(captured), want));
 }

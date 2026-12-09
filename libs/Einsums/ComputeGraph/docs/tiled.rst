@@ -124,6 +124,9 @@ and ``heev``.
 Mixing tiled and dense operands in one call is rejected at compile time: a
 tiled ``einsum``, ``permute``, ``axpy`` or ``axpby`` requires **every** operand
 to be tiled.
+The one exception is a full reduction, an ``einsum`` with no output letters,
+whose output is a dense tensor holding one element (rank 0, or rank 1 of
+extent 1); see `Full reductions`_ below.
 For ``einsum`` each operand may be a ``TiledRuntimeTensor`` or a
 ``TiledRuntimeTensorView`` of one, such as ``ERI[v, v, v, v]`` over irrep-blocked
 integrals.
@@ -163,9 +166,39 @@ optimizer performs must reproduce it exactly:
     The matching Y tile is created when absent, starting zeroed. A tile absent
     from X contributes nothing, and a Y tile with no X counterpart is left alone.
 
-Scalar-output (full-reduction) einsum over tiled operands is not supported.
-Reductions go through ``dot``/``dotc``/``norm``/``trace`` instead, which write
-into a one-element dense result tensor.
+**Permutation operators.**
+    A spec with operators, such as ``"i,j,a,b <- P(i/j) P(a/b) i,m,a,b ; m,j"``,
+    is accepted on tiled operands and means what it means on dense ones: the
+    contraction without the operators, written into a tiled temporary shaped
+    like C, then one signed permute of that temporary into C per term of the
+    expansion, the first carrying ``c_pf``.
+    Each permute creates C's tile at the permuted coordinate, so C ends with the
+    tiles some term reaches.
+    A tiled ``permute`` with operators adds one signed permute of its input per
+    term, the first carrying ``beta``; its output may not be its input.
+    Captured, these pieces are recorded as separate nodes, which TiledExpansion
+    lowers like any other tiled contraction and permute.
+
+Full reductions
+---------------
+
+An ``einsum`` with no output letters sums its operands' product to a scalar:
+
+.. code-block:: cpp
+
+   RuntimeTensor<double> E("E", std::vector<size_t>{});   // rank 0
+   cg::einsum("<- a,b,i,j ; i,j,a,b", 0.0, &E, 1.0, L, ERI);
+
+A and B are tiled (or views of tiled tensors) and E is dense.
+A tile of A pairs with every tile of B at the same grid position on the letters
+the two share, so the operands may list their letters in different orders and
+neither is permuted; each pair is one dense full contraction.
+Every letter must carry one tile partition wherever it appears.
+``c_pf`` applies to E once, also when no pair of tiles exists.
+Captured, TiledExpansion lowers the node to one reduction over the pairs' tiles,
+so the operands stay free to expand for the other nodes that use them.
+A tiled output for a full reduction is refused: it would have no tiles to write.
+``dot``, ``dotc``, ``norm`` and ``trace`` remain the dedicated reductions.
 
 Views of tiles
 ==============

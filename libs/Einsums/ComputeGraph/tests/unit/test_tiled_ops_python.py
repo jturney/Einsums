@@ -984,3 +984,56 @@ def test_tiled_view_operands_inside_a_capture_match_eager(dtype):
         g.execute()
         assert_close(_dense_of(t["R2"], [_NOCC, _NOCC, vir, vir]), _dense_of(ref["R2"], [_NOCC, _NOCC, vir, vir]), dtype=dtype)
         assert_close(_dense_of(t["F"], [_NMO, _NMO]), _dense_of(ref["F"], [_NMO, _NMO]), dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+@pytest.mark.parametrize("captured", [False, True])
+@pytest.mark.parametrize(
+    "spec, np_spec, a_axes",
+    [
+        ("<- i,j,a,b ; i,j,a,b", "ijab,ijab->", "ijab"),
+        # The operands list their letters in different orders; neither is permuted.
+        ("<- a,b,i,j ; i,j,a,b", "abij,ijab->", "abij"),
+    ],
+)
+def test_tiled_full_reduction_into_a_dense_scalar(dtype, captured, spec, np_spec, a_axes):
+    rng = np.random.default_rng(7)
+    part = {"i": [2, 1], "j": [2, 1], "a": [3, 2], "b": [3, 2]}
+    extent = {k: sum(v) for k, v in part.items()}
+    a_ref = _normal(rng, tuple(extent[c] for c in a_axes), dtype)
+    b_ref = _normal(rng, tuple(extent[c] for c in "ijab"), dtype)
+    A = _make_nd(dtype, "A", [part[c] for c in a_axes], a_ref)
+    B = _make_nd(dtype, "B", [part[c] for c in "ijab"], b_ref)
+    E = einsums.zeros((), dtype=dtype)
+    np.asarray(E)[...] = 0.5
+
+    if captured:
+        g = cg.Graph("reduction")
+        with cg.capture(g):
+            einsums.einsum(spec, E, A, B, c_pf=1.0, ab_pf=2.0)
+        g.apply(cg.default_pass_manager())
+        # TiledExpansion lowered the reduction rather than leaving it opaque.
+        assert not any(label.startswith("tiled reduction") for label in _node_labels(g))
+        g.execute()
+    else:
+        einsums.einsum(spec, E, A, B, c_pf=1.0, ab_pf=2.0)
+
+    assert_close(np.asarray(E).reshape(()), np.asarray(0.5 + 2.0 * np.einsum(np_spec, a_ref, b_ref), dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_tiled_einsum_with_a_permutation_operator(dtype):
+    rng = np.random.default_rng(8)
+    o, v = [2, 1], [3, 2]
+    a_ref = _normal(rng, (3, 3, 5, 5), dtype)  # i m a b
+    b_ref = _normal(rng, (3, 3), dtype)  # m j
+    c_ref = _normal(rng, (3, 3, 5, 5), dtype)  # i j a b
+    A = _make_nd(dtype, "A", [o, o, v, v], a_ref)
+    B = _make_nd(dtype, "B", [o, o], b_ref)
+    C = _make_nd(dtype, "C", [o, o, v, v], c_ref)
+
+    einsums.einsum("i,j,a,b <- P(i/j) i,m,a,b ; m,j", C, A, B, c_pf=0.5, ab_pf=1.0)
+
+    base = np.einsum("imab,mj->ijab", a_ref, b_ref)
+    want = 0.5 * c_ref + base - base.transpose(1, 0, 2, 3)
+    assert_close(_gather_nd(C, (3, 3, 5, 5), dtype), want.astype(dtype))

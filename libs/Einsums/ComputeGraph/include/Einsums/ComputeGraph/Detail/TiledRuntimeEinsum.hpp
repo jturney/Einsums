@@ -361,7 +361,8 @@ std::vector<TiledPlan<T>> &tiled_plans() {
  *   absent C tile is created whole in the parent.
  * - Indices shared across operands must share an identical tile partition; a
  *   mismatch throws (general re-tiling is out of scope).
- * - Scalar (full-reduction) output is not yet supported.
+ * - A full reduction (no output letters) needs a dense one-element output and runs through
+ *   @ref tiled_runtime_reduction; here it throws.
  * - Input (A, B) tiles must already be materialized; output tiles are
  *   materialized here on demand. Serial over tiles (each dense tile contraction
  *   is itself BLAS/threaded).
@@ -374,8 +375,10 @@ void tiled_runtime_einsum(ParsedEinsumSpec const &parsed, T c_pf, CType *C, T ab
     auto const &bidx = parsed.b_indices;
 
     if (cidx.empty()) {
-        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum (tiled): scalar-output / full-reduction over tiled tensors is not "
-                                                       "supported yet");
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "cg::einsum (tiled) '{}': a full reduction has no tiles to write; pass a dense one-element tensor as the "
+                                "output",
+                                parsed.raw);
     }
 
     // Unique index letters in a stable order (C, then new from A, then new from B).
@@ -774,6 +777,151 @@ void tiled_runtime_einsum(ParsedEinsumSpec const &parsed, T c_pf, CType *C, T ab
         contribute(ucoord, *pair.a_coord, *pair.a, *pair.b_coord, *pair.b);
     }
     last_tiled_lowering() = "per_tile";
+}
+
+/**
+ * @brief Whether a full reduction's operands can be paired tile by tile: every letter carries one tile
+ *        partition wherever it appears, in A, in B, or twice in one operand.
+ *
+ * @param aidx,bidx The operands' index letters.
+ * @param a_sizes,b_sizes Their tile partitions, one list of tile extents per axis.
+ * @return The first letter whose partitions disagree, or an empty string when all agree.
+ */
+inline std::string misaligned_reduction_letter(std::vector<std::string> const &aidx, std::vector<std::vector<int>> const &a_sizes,
+                                               std::vector<std::string> const &bidx, std::vector<std::vector<int>> const &b_sizes) {
+    std::vector<std::pair<std::string, std::vector<int> const *>> seen;
+    auto const absorb = [&](std::vector<std::string> const &idx, std::vector<std::vector<int>> const &sizes) -> std::string {
+        for (std::size_t ax = 0; ax < idx.size(); ++ax) {
+            auto const it = std::ranges::find_if(seen, [&](auto const &s) { return s.first == idx[ax]; });
+            if (it == seen.end()) {
+                seen.emplace_back(idx[ax], &sizes[ax]);
+            } else if (*it->second != sizes[ax]) {
+                return idx[ax];
+            }
+        }
+        return {};
+    };
+    if (auto bad = absorb(aidx, a_sizes); !bad.empty()) {
+        return bad;
+    }
+    return absorb(bidx, b_sizes);
+}
+
+/**
+ * @brief The pairs of tiles a full reduction sums over, in the order it sums them.
+ *
+ * A tile of A and a tile of B pair when they sit at the same grid position on every letter they share.
+ * A letter repeated within one operand selects only the tiles on that diagonal, as the dense engine
+ * selects only the diagonal elements. The pairs come in ascending order of A's coordinate, and for one
+ * A tile in ascending order of B's, so the eager call and the lowering TiledExpansion emits add the
+ * same terms in the same order.
+ *
+ * @param aidx,bidx The operands' index letters.
+ * @param a_coords,b_coords The coordinates of the tiles each operand holds, in any order.
+ */
+template <typename ACoords, typename BCoords>
+std::vector<std::pair<std::vector<int>, std::vector<int>>> reduction_pairs(std::vector<std::string> const &aidx,
+                                                                           std::vector<std::string> const &bidx, ACoords const &a_coords,
+                                                                           BCoords const &b_coords) {
+    std::vector<std::vector<int>> as(a_coords.begin(), a_coords.end());
+    std::vector<std::vector<int>> bs(b_coords.begin(), b_coords.end());
+    std::ranges::sort(as);
+    std::ranges::sort(bs);
+
+    // The grid position of each letter on one tile, or nothing when the tile is off a repeated
+    // letter's diagonal.
+    using Positions      = std::vector<std::pair<std::string, int>>;
+    auto const positions = [](std::vector<std::string> const &idx, std::vector<int> const &coord, Positions &out) {
+        out.clear();
+        for (std::size_t ax = 0; ax < idx.size(); ++ax) {
+            auto const it = std::ranges::find_if(out, [&](auto const &p) { return p.first == idx[ax]; });
+            if (it == out.end()) {
+                out.emplace_back(idx[ax], coord[ax]);
+            } else if (it->second != coord[ax]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::pair<std::vector<int>, std::vector<int>>> pairs;
+    Positions                                                  a_pos, b_pos;
+    for (auto const &a : as) {
+        if (!positions(aidx, a, a_pos)) {
+            continue;
+        }
+        for (auto const &b : bs) {
+            if (!positions(bidx, b, b_pos)) {
+                continue;
+            }
+            bool const agree = std::ranges::all_of(b_pos, [&](auto const &bp) {
+                auto const it = std::ranges::find_if(a_pos, [&](auto const &ap) { return ap.first == bp.first; });
+                return it == a_pos.end() || it->second == bp.second;
+            });
+            if (agree) {
+                pairs.emplace_back(a, b);
+            }
+        }
+    }
+    return pairs;
+}
+
+/**
+ * @brief Tiled full reduction: ``C = c_pf C + ab_pf sum over pairs of tiles of contract(A tile, B tile)``,
+ *        into a dense one-element C.
+ *
+ * Pairs of stored tiles are matched by letter (see @ref reduction_pairs), so the operands may list
+ * their letters in different orders and neither is permuted. Each pair is a dense full contraction
+ * through the string engine. @p c_pf is applied once, before any pair adds, also when no pair exists.
+ * A pair holding a tile with no elements adds nothing.
+ *
+ * @throws std::invalid_argument If C has output letters, C does not hold exactly one element, or a
+ * letter's tile partition differs between the places it appears.
+ */
+template <typename T, typename CType, typename AType, typename BType>
+void tiled_runtime_reduction(ParsedEinsumSpec const &parsed, T c_pf, CType *C, T ab_pf, AType const &A, BType const &B) {
+    if (!parsed.c_indices.empty()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "cg::einsum '{}': a dense output for tiled operands is supported only for a full reduction (no output "
+                                "letters)",
+                                parsed.raw);
+    }
+    if (C->impl().size() != 1) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum '{}': the output of a full reduction must hold one element, not {}",
+                                parsed.raw, C->impl().size());
+    }
+    if (auto const bad = misaligned_reduction_letter(parsed.a_indices, tiled_access::sizes(A), parsed.b_indices, tiled_access::sizes(B));
+        !bad.empty()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "cg::einsum (tiled) '{}': index '{}' does not carry one tile partition everywhere it appears; aligned "
+                                "tile partitions are required",
+                                parsed.raw, bad);
+    }
+
+    T &e = C->impl().data()[0];
+    e    = c_pf == T{0} ? T{0} : c_pf * e;
+
+    auto const keys = [](auto const &stored) {
+        std::vector<std::vector<int>> out;
+        out.reserve(stored.size());
+        for (auto const &[coord, tile] : stored) {
+            out.push_back(coord);
+        }
+        return out;
+    };
+    auto const &a_stored = tiled_access::stored(A);
+    auto const &b_stored = tiled_access::stored(B);
+    for (auto const &[a_coord, b_coord] : reduction_pairs(parsed.a_indices, parsed.b_indices, keys(a_stored), keys(b_stored))) {
+        tiled_access::read(A, a_coord, a_stored.at(a_coord), [&](auto const &a_tile) {
+            tiled_access::read(B, b_coord, b_stored.at(b_coord), [&](auto const &b_tile) {
+                if (a_tile.size() == 0 || b_tile.size() == 0) {
+                    return;
+                }
+                dispatch::erased_string_einsum<T>(parsed, T{1}, C->impl(), ab_pf, a_tile.impl(), b_tile.impl(), false, false);
+            });
+        });
+    }
+    last_tiled_lowering() = "reduction";
 }
 
 EINSUMS_NAMESPACE_END(compute_graph::detail)

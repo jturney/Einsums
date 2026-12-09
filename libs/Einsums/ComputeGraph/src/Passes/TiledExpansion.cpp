@@ -427,6 +427,45 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         return nd;
     };
 
+    // A tiled full reduction over its pairs of tiles: e = c_pf e + ab_pf sum_i contract(a_i, b_i), each
+    // pair a dense full contraction through the string engine, in the order the pairs are listed. As
+    // with the tiled dot, one node whose inputs are the PER-TILE ids keeps the whole-tensor ids out of
+    // the stranding fixpoint. The destination is listed last exactly when c_pf reads it. Every operand
+    // is reached through its handle's rank-erased impl, so the dense output may be any tensor type.
+    auto emit_tiled_reduction = [&graph](std::vector<TensorId> as_, std::vector<TensorId> bs, TensorId r, ParsedEinsumSpec spec,
+                                         PrefactorScalar c_pf, PrefactorScalar ab_pf, packed_gemm::ScalarType dt, std::string label) {
+        Node nd;
+        nd.id    = graph.reserve_node_id();
+        nd.kind  = OpKind::Custom;
+        nd.label = std::move(label);
+        nd.inputs.reserve(as_.size() * 2 + 1);
+        nd.inputs.insert(nd.inputs.end(), as_.begin(), as_.end());
+        nd.inputs.insert(nd.inputs.end(), bs.begin(), bs.end());
+        if (!is_zero(c_pf)) {
+            nd.inputs.push_back(r);
+        }
+        nd.outputs        = {r};
+        auto const anchor = graph.anchor();
+        use_custom_executor(nd, [anchor, as_ = std::move(as_), bs = std::move(bs), r, spec = std::move(spec), c_pf, ab_pf, dt]() {
+            detail::dispatch_scalar_type(dt, [&]<typename T>(T /*tag*/) {
+                using Impl   = einsums::detail::TensorImpl<T>;
+                Graph &g     = anchor->graph();
+                auto  *e     = static_cast<Impl *>(g.tensor(r).impl());
+                T     &value = e->data()[0];
+                value        = is_zero(c_pf) ? T{0} : as<T>(c_pf) * value;
+                for (size_t i = 0; i < as_.size(); ++i) {
+                    auto const *a = static_cast<Impl const *>(g.tensor(as_[i]).impl());
+                    auto const *b = static_cast<Impl const *>(g.tensor(bs[i]).impl());
+                    if (a->size() == 0 || b->size() == 0) {
+                        continue;
+                    }
+                    dispatch::erased_string_einsum<T>(spec, T{1}, *e, as<T>(ab_pf), *a, *b, false, false);
+                }
+            });
+        });
+        return nd;
+    };
+
     // One dense `c_tile = alpha*(a_tile/b_tile) + beta*c_tile`.
     auto emit_tile_divide = [&graph](TensorId at, TensorId bt, TensorId ct, PrefactorScalar alpha, PrefactorScalar beta,
                                      packed_gemm::ScalarType dt, std::string label) {
@@ -563,7 +602,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     // planned. Deciding first and creating second keeps a rejected candidate from
     // leaving new tiles behind, which would change how the runtime applies c_pf.
     struct Plan {
-        enum class Kind : std::uint8_t { Einsum, Scale, Axpy, Divide, Permute, Dot, Producer, ViewCopy };
+        enum class Kind : std::uint8_t { Einsum, Scale, Axpy, Divide, Permute, Dot, Reduction, Producer, ViewCopy };
 
         size_t                  index{0};
         Kind                    kind{Kind::Scale};
@@ -599,7 +638,9 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         // target coordinates ride in a_coords / c_coords (bijective pairing).
         ParsedPermuteSpec pspec;
         // Dot: shared coordinates ride in a_coords; the dense scalar result and
-        // whether the reduction conjugates its first operand.
+        // whether the reduction conjugates its first operand. Reduction: the pairs
+        // ride in a_coords / b_coords, the spec and ab_pf in the Einsum fields, and
+        // the output prefactor in beta; it writes result_id too.
         TensorId result_id{0};
         bool     conj{false};
         // Producer: one descriptor per tile in `coords`, and the dense tensors every tile node reads.
@@ -1179,8 +1220,52 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             auto const &a_h = graph.tensor(a_id);
             auto const &b_h = graph.tensor(b_id);
             auto const &c_h = graph.tensor(c_id);
+
+            // ── Full reduction: tiled A and B into a dense one-element C ─────────
+            // The one mix capture records. It lowers to one reduction over the pairs of tiles the
+            // runtime would visit, found by the same rule from the final tile sets.
+            if (a_h.is_tiled && b_h.is_tiled && !c_h.is_tiled && tdesc->indices.spec.c_indices.empty()) {
+                if (a_h.dtype != c_h.dtype || b_h.dtype != c_h.dtype) {
+                    continue;
+                }
+                if (!c_h.has_impl()) {
+                    decline("the reduction's dense output has no rank-erased storage to write");
+                    continue;
+                }
+                TiledView av, bv;
+                if (!bind_tiled(a_h, a_id, av) || !bind_tiled(b_h, b_id, bv)) {
+                    decline("an operand has no backing tiled object");
+                    continue;
+                }
+                auto const &spec = tdesc->indices.spec;
+                if (!detail::misaligned_reduction_letter(spec.a_indices, *av.sizes, spec.b_indices, *bv.sizes).empty()) {
+                    decline("tile partitions for a shared index disagree across operands"); // the runtime throws
+                    continue;
+                }
+                Plan p;
+                p.index     = ni;
+                p.kind      = Plan::Kind::Reduction;
+                p.touched   = {a_id, b_id};
+                p.dtype     = a_h.dtype;
+                p.elem_size = a_h.element_size;
+                p.src_a     = av;
+                p.src_b     = bv;
+                p.result_id = c_id;
+                p.spec      = spec;
+                p.ab_pf     = tdesc->params.ab_pf;
+                p.beta      = tdesc->params.c_pf;
+                for (auto &[a_co, b_co] : detail::reduction_pairs(spec.a_indices, spec.b_indices, tiles_of(a_id, av), tiles_of(b_id, bv))) {
+                    p.a_coords.push_back(std::move(a_co));
+                    p.b_coords.push_back(std::move(b_co));
+                }
+                if (planning) {
+                    plans.push_back(std::move(p));
+                }
+                continue;
+            }
+
             if (!a_h.is_tiled || !b_h.is_tiled || !c_h.is_tiled) {
-                continue; // mixed operands are rejected at capture; nothing to do here
+                continue; // no other mix is recorded; nothing to do here
             }
             if (a_h.dtype != c_h.dtype || b_h.dtype != c_h.dtype) {
                 continue;
@@ -1190,7 +1275,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             auto const &aidx = tdesc->indices.spec.a_indices;
             auto const &bidx = tdesc->indices.spec.b_indices;
             if (cidx.empty()) {
-                decline("scalar output (full reduction) over tiled operands is unsupported");
+                decline("a full reduction into a tiled output, which the runtime refuses");
                 continue;
             }
 
@@ -1965,6 +2050,18 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             }
             emitted.push_back(emit_tiled_dot(std::move(as_), std::move(bs), pl.result_id, pl.conj, pl.dtype,
                                              fmt::format("tile_dot(x{})", pl.a_coords.size())));
+            break;
+        }
+        case Plan::Kind::Reduction: {
+            std::vector<TensorId> as_, bs;
+            as_.reserve(pl.a_coords.size());
+            bs.reserve(pl.b_coords.size());
+            for (size_t i = 0; i < pl.a_coords.size(); ++i) {
+                as_.push_back(pl.src_a.tile_id(pl.a_coords[i]));
+                bs.push_back(pl.src_b.tile_id(pl.b_coords[i]));
+            }
+            emitted.push_back(emit_tiled_reduction(std::move(as_), std::move(bs), pl.result_id, pl.spec, pl.beta, pl.ab_pf, pl.dtype,
+                                                   fmt::format("tile_reduction(x{})", pl.a_coords.size())));
             break;
         }
         case Plan::Kind::Producer:

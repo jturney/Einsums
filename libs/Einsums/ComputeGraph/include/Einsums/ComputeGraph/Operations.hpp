@@ -530,13 +530,25 @@ void permute_parsed(ParsedPermuteSpec parsed, typename CType::ValueType beta, CT
     if constexpr (TiledTensorConcept<AType> || TiledTensorConcept<CType>) {
         static_assert(TiledTensorConcept<AType> && TiledTensorConcept<CType>,
                       "cg::permute with a tiled operand requires both A and C to be TiledRuntimeTensor");
-        // The tiled kernel and TiledPermuteDescriptor carry no operator, so a
-        // spec that names one would be silently DROPPED and the permute would
-        // compute a single unsigned term. Refuse instead: a missing
-        // antisymmetrizer in a residual is a converged, wrong answer.
+        // A permutation operator is split here into one signed tiled permute per term of its
+        // expansion, as the dense engine expands it: every term reads A, which the operation never
+        // writes, so the terms accumulate into C directly, and beta belongs to the first term only.
+        // Each recorded permute is one TiledExpansion lowers. With C and A one tensor, a later term
+        // would read what an earlier one wrote, so that is refused.
         if (!parsed.operators.empty()) {
-            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                    "cg::permute: a permutation operator is not supported on tiled operands (spec '{}')", parsed.raw);
+            if (static_cast<void const *>(C) == static_cast<void const *>(&A)) {
+                EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                        "cg::permute '{}': with a permutation operator the output must not be the input", parsed.raw);
+            }
+            auto const        terms = expand_permutation_operators(parsed.c_indices, parsed.operators);
+            ParsedPermuteSpec term_spec;
+            term_spec.a_indices = parsed.a_indices;
+            term_spec.raw       = parsed.raw;
+            for (std::size_t t = 0; t < terms.size(); ++t) {
+                term_spec.c_indices = terms[t].c_indices;
+                permute_parsed(term_spec, t == 0 ? beta : T{1}, C, static_cast<T>(terms[t].sign) * alpha, A);
+            }
+            return;
         }
         auto &tctx = CaptureContext::current();
         if (detail::runs_eagerly(tctx, "cg::permute", C, A)) {
@@ -6483,48 +6495,83 @@ TiledRuntimeTensor<T> const &capture_tiled_view_input(CaptureContext &ctx, Graph
 
 } // namespace detail
 
-/**
- * @brief Tiled einsum (Tier B1): einsum over TiledRuntimeTensor operands, or views of them.
- *
- * Selected when any operand is tiled. Composes dense per-tile contractions over the
- * stored tile pairs (see detail::tiled_runtime_einsum). All three operands must be
- * tiled. Each may be a TiledRuntimeTensorView, such as ``ERI[v, v, v, v]`` over
- * irrep-blocked integrals. Captured, a view operand is recorded as a copy of its
- * slices into a graph-owned tiled tensor and a view output as a contraction into
- * one copied back into its parent (see TiledViewCopyDescriptor). A captured
- * contraction is recorded as a single opaque
- * ``Custom`` node so the einsum-rewriting passes don't try to synthesize dense
- * intermediates for it.
- */
-template <TiledTensorConcept AType, TiledTensorConcept BType, TiledTensorConcept CType>
-    requires std::is_same_v<typename AType::ValueType, typename BType::ValueType> &&
-             std::is_same_v<typename AType::ValueType, typename CType::ValueType>
-void einsum(EinsumFormatString spec, typename AType::ValueType c_pf, CType *C, typename AType::ValueType ab_pf, AType const &A,
-            BType const &B, bool conj_a = false, bool conj_b = false) {
-    using T = typename AType::ValueType;
-    if (conj_a || conj_b) {
-        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum: conjugation (conj_a/conj_b) is not yet supported for tiled operands");
-    }
-    static_assert(TiledTensorConcept<AType> && TiledTensorConcept<BType> && TiledTensorConcept<CType>,
-                  "cg::einsum with a tiled operand currently requires all of A, B, C to be TiledRuntimeTensor or "
-                  "TiledRuntimeTensorView (mixed tiled/dense is not supported yet)");
-    constexpr bool any_view = std::is_same_v<AType, TiledRuntimeTensorView<T>> || std::is_same_v<BType, TiledRuntimeTensorView<T>> ||
-                              std::is_same_v<CType, TiledRuntimeTensorView<T>>;
+namespace detail {
 
-    auto const  parsed_ptr = detail::parse_einsum_cached(static_cast<std::string_view>(spec));
-    auto const &parsed     = *parsed_ptr;
-    if (parsed.conj_a || parsed.conj_b) {
+/**
+ * @brief The all-tiled einsum on a parsed spec: what cg::einsum runs once it has parsed and checked
+ *        its spec, and what it calls again for the pieces it splits a call into.
+ *
+ * A spec with permutation operators is split here, eager or captured, into the contraction without
+ * them, written into a tiled temporary shaped like C, and one signed tiled permute per term of the
+ * expansion from that temporary into C, the first carrying @p c_pf. That is the dense engine's
+ * expansion, and every piece it records is one TiledExpansion already lowers. Each permute creates
+ * C's tile at the permuted coordinate, so C ends with the tiles every term reaches.
+ */
+template <typename T, typename AType, typename BType, typename CType>
+void tiled_einsum_parsed(ParsedEinsumSpec const &parsed, T c_pf, CType *C, T ab_pf, AType const &A, BType const &B) {
+    constexpr bool c_view = std::is_same_v<CType, TiledRuntimeTensorView<T>>;
+    constexpr bool any_view =
+        std::is_same_v<AType, TiledRuntimeTensorView<T>> || std::is_same_v<BType, TiledRuntimeTensorView<T>> || c_view;
+
+    if (parsed.c_indices.empty()) {
         EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                "cg::einsum: conjugation (conj(...) in the spec) is not yet supported for tiled operands");
-    }
-    // As in cg::permute: the tiled path carries no operator, so accepting one
-    // would silently drop it and leave a residual short of its other terms.
-    if (!parsed.operators.empty()) {
-        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum: a permutation operator is not supported for tiled operands (spec '{}')",
+                                "cg::einsum (tiled) '{}': a full reduction has no tiles to write; pass a dense one-element tensor as the "
+                                "output",
                                 parsed.raw);
     }
 
     auto &ctx = CaptureContext::current();
+
+    if (!parsed.operators.empty()) {
+        if constexpr (c_view) {
+            // The permutes write whole tiled tensors, so a view output gets a whole stand-in: its
+            // slices copied in, the operator applied to the stand-in, and the stand-in copied back.
+            // Copied in whatever c_pf is, so a tile no term reaches is still scaled, as the view's
+            // own slices are by a call without an operator.
+            if (!ctx.is_capturing()) {
+                TiledRuntimeTensor<T> c(fmt::format("{} [view copy, C]", C->parent().name()), C->tile_sizes());
+                tiled_view_copy_in(*C, c);
+                tiled_einsum_parsed(parsed, c_pf, &c, ab_pf, A, B);
+                tiled_view_copy_out(c, *C);
+                return;
+            }
+            Graph &graph = *ctx.graph();
+            auto  &c     = graph.declare_zero_tiled_tensor<T>(fmt::format("{} [view copy, C]", C->parent().name()), C->tile_sizes(),
+                                                              /*intermediate=*/true);
+            capture_tiled_view_copy<T>(ctx, *C, c, /*into_parent=*/false);
+            tiled_einsum_parsed(parsed, c_pf, &c, ab_pf, A, B);
+            capture_tiled_view_copy<T>(ctx, *C, c, /*into_parent=*/true);
+            return;
+        } else {
+            ParsedEinsumSpec base = parsed;
+            base.operators.clear();
+
+            // c_pf = 0: the contraction is the temporary's whole content, so the permutes below are
+            // the only writes to C.
+            auto const run = [&](TiledRuntimeTensor<T> &temp) {
+                tiled_einsum_parsed(base, T{0}, &temp, ab_pf, A, B);
+
+                auto const        terms = expand_permutation_operators(parsed.c_indices, parsed.operators);
+                ParsedPermuteSpec term_spec;
+                term_spec.a_indices = parsed.c_indices; // the temporary carries C's letters in C's order
+                term_spec.raw       = parsed.raw;
+                // ab_pf was applied by the contraction, so a term carries only its sign.
+                for (std::size_t t = 0; t < terms.size(); ++t) {
+                    term_spec.c_indices = terms[t].c_indices;
+                    permute_parsed(term_spec, t == 0 ? c_pf : T{1}, C, static_cast<T>(terms[t].sign), temp);
+                }
+            };
+            auto const name = fmt::format("{} [permutation operator temporary]", C->name());
+            if (ctx.is_capturing()) {
+                run(ctx.graph()->declare_zero_tiled_tensor<T>(name, C->tile_sizes(), /*intermediate=*/true));
+            } else {
+                TiledRuntimeTensor<T> temp(name, C->tile_sizes());
+                run(temp);
+            }
+            return;
+        }
+    }
+
     if constexpr (any_view) {
         if (!ctx.is_capturing()) {
             WAGGLE_ZONE("einsum eager");
@@ -6548,15 +6595,16 @@ void einsum(EinsumFormatString spec, typename AType::ValueType c_pf, CType *C, t
         };
         TiledRuntimeTensor<T> const &a = as_tensor(A, "A");
         TiledRuntimeTensor<T> const &b = as_tensor(B, "B");
-        if constexpr (std::is_same_v<CType, TiledRuntimeTensorView<T>>) {
+        if constexpr (c_view) {
+            // Copied in whatever c_pf is: the eager call scales the view's slice of every tile its
+            // parent stores, zeroing it when c_pf is 0, and the copy must hold those tiles for the
+            // contraction to scale them and the copy back to write them.
             auto &c = copy_of(*C, "C");
-            if (c_pf != T{0}) {
-                detail::capture_tiled_view_copy<T>(ctx, *C, c, /*into_parent=*/false);
-            }
-            einsum(spec, c_pf, &c, ab_pf, a, b);
+            detail::capture_tiled_view_copy<T>(ctx, *C, c, /*into_parent=*/false);
+            tiled_einsum_parsed(parsed, c_pf, &c, ab_pf, a, b);
             detail::capture_tiled_view_copy<T>(ctx, *C, c, /*into_parent=*/true);
         } else {
-            einsum(spec, c_pf, C, ab_pf, a, b);
+            tiled_einsum_parsed(parsed, c_pf, C, ab_pf, a, b);
         }
         return;
     } else {
@@ -6603,6 +6651,148 @@ void einsum(EinsumFormatString spec, typename AType::ValueType c_pf, CType *C, t
     }
 }
 
+} // namespace detail
+
+/**
+ * @brief Tiled einsum: einsum over TiledRuntimeTensor operands, or views of them.
+ *
+ * Selected when every operand is tiled. Composes dense per-tile contractions over the
+ * stored tile pairs (see detail::tiled_runtime_einsum). A full reduction, with no output
+ * letters, takes the overload with a dense one-element output instead. Permutation
+ * operators in the spec expand as on dense operands (see detail::tiled_einsum_parsed).
+ * Each operand may be a TiledRuntimeTensorView, such as ``ERI[v, v, v, v]`` over
+ * irrep-blocked integrals. Captured, a view operand is recorded as a copy of its
+ * slices into a graph-owned tiled tensor and a view output as a contraction into
+ * one copied back into its parent (see TiledViewCopyDescriptor). A captured
+ * contraction is recorded as a single opaque
+ * ``Custom`` node so the einsum-rewriting passes don't try to synthesize dense
+ * intermediates for it.
+ */
+template <TiledTensorConcept AType, TiledTensorConcept BType, TiledTensorConcept CType>
+    requires std::is_same_v<typename AType::ValueType, typename BType::ValueType> &&
+             std::is_same_v<typename AType::ValueType, typename CType::ValueType>
+void einsum(EinsumFormatString spec, typename AType::ValueType c_pf, CType *C, typename AType::ValueType ab_pf, AType const &A,
+            BType const &B, bool conj_a = false, bool conj_b = false) {
+    using T = typename AType::ValueType;
+    if (conj_a || conj_b) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum: conjugation (conj_a/conj_b) is not yet supported for tiled operands");
+    }
+    static_assert(TiledTensorConcept<AType> && TiledTensorConcept<BType> && TiledTensorConcept<CType>,
+                  "cg::einsum with a tiled operand requires all of A, B, C to be TiledRuntimeTensor or "
+                  "TiledRuntimeTensorView, except a full reduction, which writes a dense one-element C");
+
+    auto const  parsed_ptr = detail::parse_einsum_cached(static_cast<std::string_view>(spec));
+    auto const &parsed     = *parsed_ptr;
+    if (parsed.conj_a || parsed.conj_b) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "cg::einsum: conjugation (conj(...) in the spec) is not yet supported for tiled operands");
+    }
+    detail::tiled_einsum_parsed<T>(parsed, c_pf, C, ab_pf, A, B);
+}
+
+/**
+ * @brief Tiled full reduction into a dense one-element output.
+ *
+ * @code
+ * cg::einsum("<- a,b,i,j ; i,j,a,b", 0.0, &E, 1.0, T2, ERI);  // E a one-element dense tensor
+ * @endcode
+ *
+ * The one mix of tiled and dense operands einsum accepts: A and B tiled (or views of tiled tensors),
+ * no output letters, and C a dense tensor of one element. It computes
+ * ``C = c_pf C + ab_pf sum over pairs of tiles of contract(A tile, B tile)``, pairing a tile of A with
+ * every tile of B at the same grid position on the letters they share, so the operands may list their
+ * letters in different orders and neither is permuted. @p c_pf applies once, also when no pair of
+ * tiles exists. See detail::tiled_runtime_reduction.
+ *
+ * Captured, it is recorded as one ``Custom`` node carrying a @ref TiledEinsumDescriptor, which
+ * TiledExpansion lowers into a single reduction over the pairs' tile ids; a view operand is first
+ * copied into a graph-owned tiled tensor, as for the all-tiled einsum.
+ *
+ * @throws std::invalid_argument If the spec has output letters, conjugates an operand, or C does not
+ * hold one element, or if a letter's tile partition differs between the places it appears.
+ *
+ * @versionadded{2.0.0}
+ */
+template <TiledTensorConcept AType, TiledTensorConcept BType, BasicTensorConcept CType>
+    requires std::is_same_v<typename AType::ValueType, typename BType::ValueType> &&
+             std::is_same_v<typename AType::ValueType, typename CType::ValueType> && (!TiledTensorConcept<CType>)
+void einsum(EinsumFormatString spec, typename AType::ValueType c_pf, CType *C, typename AType::ValueType ab_pf, AType const &A,
+            BType const &B, bool conj_a = false, bool conj_b = false) {
+    using T = typename AType::ValueType;
+
+    auto const  parsed_ptr = detail::parse_einsum_cached(static_cast<std::string_view>(spec));
+    auto const &parsed     = *parsed_ptr;
+    if (conj_a || conj_b || parsed.conj_a || parsed.conj_b) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum: conjugation is not yet supported for tiled operands");
+    }
+    if (!parsed.c_indices.empty()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "cg::einsum '{}': tiled operands take a dense output only for a full reduction (no output letters); "
+                                "make the output tiled",
+                                parsed.raw);
+    }
+
+    auto &ctx = CaptureContext::current();
+    if (detail::runs_eagerly(ctx, "cg::einsum", C, A, B)) {
+        WAGGLE_ZONE("einsum eager");
+        detail::tiled_runtime_reduction<T>(parsed, c_pf, C, ab_pf, A, B);
+        return;
+    }
+
+    constexpr bool any_view = std::is_same_v<AType, TiledRuntimeTensorView<T>> || std::is_same_v<BType, TiledRuntimeTensorView<T>>;
+    if constexpr (any_view) {
+        // As in the all-tiled einsum: a view input becomes a copy of its slices into a graph-owned
+        // tiled tensor, so the graph holds only whole tiled tensors.
+        Graph     &graph     = *ctx.graph();
+        auto const as_tensor = [&](auto const &X, char const *role) -> TiledRuntimeTensor<T> const & {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(X)>, TiledRuntimeTensorView<T>>) {
+                return detail::capture_tiled_view_input<T>(ctx, graph, X, role);
+            } else {
+                return X;
+            }
+        };
+        einsum(spec, c_pf, C, ab_pf, as_tensor(A, "A"), as_tensor(B, "B"));
+        return;
+    } else {
+        if (C->impl().size() != 1) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum '{}': the output of a full reduction must hold one element, not {}",
+                                    parsed.raw, C->impl().size());
+        }
+        if (auto const bad = detail::misaligned_reduction_letter(parsed.a_indices, A.tile_sizes(), parsed.b_indices, B.tile_sizes());
+            !bad.empty()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "cg::einsum (tiled) '{}': index '{}' does not carry one tile partition everywhere it appears; aligned "
+                                    "tile partitions are required",
+                                    parsed.raw, bad);
+        }
+
+        WAGGLE_ZONE("einsum capture");
+        auto [a_id, a_slot] = ctx.get_slot(A);
+        auto [b_id, b_slot] = ctx.get_slot(B);
+        auto [c_id, c_slot] = ctx.get_slot(*C);
+
+        EinsumParams const  params{.c_pf = c_pf, .ab_pf = ab_pf};
+        EinsumIndices const indices{.spec = parsed, .link_indices = {}};
+
+        auto label = fmt::format("tiled reduction: C = A[{}] * B[{}]", fmt::join(parsed.a_indices, ","), fmt::join(parsed.b_indices, ","));
+
+        // The reference TiledExpansion's lowering reproduces, and what runs when it declines.
+        auto executor = [indices, params, a_slot, b_slot, c_slot]() {
+            WAGGLE_ZONE("einsum execute");
+            detail::tiled_runtime_reduction<T>(indices.spec, as<T>(params.c_pf), static_cast<CType *>(c_slot->ptr), as<T>(params.ab_pf),
+                                               *static_cast<AType const *>(a_slot->ptr), *static_cast<BType const *>(b_slot->ptr));
+        };
+
+        // Custom with a TiledEinsumDescriptor for the reason the all-tiled einsum gives: no dense
+        // einsum pass may read it as a contraction of single buffers, and TiledExpansion needs the
+        // spec and the prefactors. The empty output index list is what marks it a reduction.
+        TiledEinsumDescriptor tdesc;
+        tdesc.indices = indices;
+        tdesc.params  = params;
+        ctx.record(OpKind::Custom, std::move(label), {a_id, b_id}, {c_id}, std::move(executor), std::move(tdesc));
+    }
+}
+
 /**
  * @brief String-based einsum with default prefactors (c_pf=0, ab_pf=1).
  *
@@ -6628,6 +6818,15 @@ void einsum(EinsumFormatString spec, CType *C, AType const &A, BType const &B) {
 template <TiledTensorConcept AType, TiledTensorConcept BType, TiledTensorConcept CType>
     requires std::is_same_v<typename AType::ValueType, typename BType::ValueType> &&
              std::is_same_v<typename AType::ValueType, typename CType::ValueType>
+void einsum(EinsumFormatString spec, CType *C, AType const &A, BType const &B) {
+    using T = typename AType::ValueType;
+    einsum(spec, T{0}, C, T{1}, A, B);
+}
+
+/// Default-prefactor tiled full reduction into a dense one-element output (delegates to the prefactor overload).
+template <TiledTensorConcept AType, TiledTensorConcept BType, BasicTensorConcept CType>
+    requires std::is_same_v<typename AType::ValueType, typename BType::ValueType> &&
+             std::is_same_v<typename AType::ValueType, typename CType::ValueType> && (!TiledTensorConcept<CType>)
 void einsum(EinsumFormatString spec, CType *C, AType const &A, BType const &B) {
     using T = typename AType::ValueType;
     einsum(spec, T{0}, C, T{1}, A, B);
@@ -6743,12 +6942,12 @@ template <TensorConcept AType, TensorConcept BType, TensorConcept CType>
              std::is_same_v<typename AType::ValueType, typename CType::ValueType>)
 // clang-format off
 APIARY_EXPOSE
-// All 8 combinations of (C, A, B) x (owning, view), per dtype. Same-dtype
+// All 8 combinations of (A, B, C) x (owning, view), per dtype. Same-dtype
 // across operands is enforced by the requires clause above. Plus the all-tiled
 // case (TiledRuntimeTensor), TensorConcept (not BasicTensorConcept) so a tiled
 // operand is admitted; the body's einsum() dispatches to the tiled tile-walk.
 //
-// float: OOO/OOV/OVO/OVV/VOO/VOV/VVO/VVV in (C, A, B) order
+// float: OOO/OOV/OVO/OVV/VOO/VOV/VVO/VVV in (A, B, C) order, the template parameters' order
 APIARY_INSTANTIATE_AS("einsum", einsums::GeneralRuntimeTensor<float, std::allocator<float>>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
 APIARY_INSTANTIATE_AS("einsum", einsums::GeneralRuntimeTensor<float, std::allocator<float>>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>, einsums::RuntimeTensorView<float>)
 APIARY_INSTANTIATE_AS("einsum", einsums::GeneralRuntimeTensor<float, std::allocator<float>>, einsums::RuntimeTensorView<float>,                          einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
@@ -6790,7 +6989,7 @@ APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<double>, einsums::Ti
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<std::complex<float>>, einsums::TiledRuntimeTensor<std::complex<float>>, einsums::TiledRuntimeTensor<std::complex<float>>)
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<std::complex<double>>, einsums::TiledRuntimeTensor<std::complex<double>>, einsums::TiledRuntimeTensor<std::complex<double>>)
 // tiled with views (TiledRuntimeTensorView, e.g. ERI[v, v, v, v]): the other 7 of the 8
-// (C, A, B) x (tensor, view) combinations, per dtype. Eager only for now.
+// (A, B, C) x (tensor, view) combinations, per dtype. Eager only for now.
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<float>, einsums::TiledRuntimeTensor<float>, einsums::TiledRuntimeTensorView<float>)
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<float>, einsums::TiledRuntimeTensorView<float>, einsums::TiledRuntimeTensor<float>)
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<float>, einsums::TiledRuntimeTensorView<float>, einsums::TiledRuntimeTensorView<float>)
@@ -6819,6 +7018,11 @@ APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensorView<std::complex<dou
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::TiledRuntimeTensor<std::complex<double>>, einsums::TiledRuntimeTensorView<std::complex<double>>)
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::TiledRuntimeTensor<std::complex<double>>)
 APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::TiledRuntimeTensorView<std::complex<double>>)
+// a full reduction of tiled A and B into a dense one-element C, per dtype (A, B, C order)
+APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<float>, einsums::TiledRuntimeTensor<float>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
+APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<double>, einsums::TiledRuntimeTensor<double>, einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
+APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<std::complex<float>>, einsums::TiledRuntimeTensor<std::complex<float>>, einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
+APIARY_INSTANTIATE_AS("einsum", einsums::TiledRuntimeTensor<std::complex<double>>, einsums::TiledRuntimeTensor<std::complex<double>>, einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
 // clang-format on
 void einsum_python(std::string const &spec, CType *C, AType const &A, BType const &B,
                    typename CType::ValueType c_pf  = typename CType::ValueType{0},
