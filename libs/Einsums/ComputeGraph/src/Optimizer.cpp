@@ -342,6 +342,12 @@ std::unordered_map<NodeId, std::unordered_map<TensorId, bool>> observed_writes(G
         for (auto const tid : node.inputs) {
             seen[node.id][tid] = written.contains(graph.buffer_of(tid));
         }
+        // A View node's output aliases its parent and writes no element of it: counted as a write,
+        // a view a pass replaced (SlabStreaming reading its box from storage) left every later
+        // view of a read-only tensor looking as if its writer had been removed.
+        if (node.kind == OpKind::View) {
+            continue;
+        }
         for (auto const tid : graph.effective_io(node).second) {
             written.insert(graph.buffer_of(tid));
         }

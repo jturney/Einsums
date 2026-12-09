@@ -30,6 +30,8 @@
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 
+#include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -71,6 +73,27 @@ class NoOpButReports : public cg::OptimizerPass {
     [[nodiscard]] std::string name() const override { return "NoOpButReports"; }
     [[nodiscard]] bool        recurse_into_subgraphs() const override { return true; }
     bool                      transform(cg::Graph                      &/*graph*/) override { return false; }
+};
+
+/// Removes the first View node, as a pass does when it replaces a view's reads with something
+/// else (SlabStreaming reading the view's box from storage).
+class DropFirstView : public cg::OptimizerPass {
+  public:
+    [[nodiscard]] std::string                     name() const override { return "DropFirstView"; }
+    [[nodiscard]] std::optional<cg::NodeFeatures> understood_features() const override { return cg::NodeFeatures::all(); }
+
+    bool transform(cg::Graph &graph) override {
+        auto const &nodes = graph.nodes();
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            if (nodes[i].kind == cg::OpKind::View) {
+                std::vector<bool> remove(nodes.size(), false);
+                remove[i] = true;
+                graph.replace_nodes(remove, {});
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// C = A * B, then D = C * B. The second node READS what the first wrote, so
@@ -133,4 +156,25 @@ TEST_CASE("KNOWN GAP: the guard does not see inside a loop body", "[ComputeGraph
     // header for why the sub-graph sweep was withdrawn and what has to change
     // before this becomes REQUIRE_THROWS_WITH("iter/body").
     REQUIRE_NOTHROW(graph.apply(pm));
+}
+
+TEST_CASE("Program-order guard does not take a view for a write of its parent", "[ComputeGraph][Passes][ProgramOrder]") {
+    // A View node aliases its parent and writes none of it. Counted as a writer, a pass that removed
+    // one view of a read-only tensor left every later view of it looking as if its writer had been
+    // removed: SlabStreaming streaming two boxes of a read-backed G before a third statement copied
+    // another box of it threw "broke program order".
+    Fixture               f;
+    RuntimeTensor<double> E{"E", std::vector<size_t>{2, 4}};
+    cg::Graph             graph("views");
+    {
+        cg::CaptureGuard const guard(graph);
+        auto const             whole = cg::ViewAxis::full();
+        (void)cg::view_runtime(f.A_rt, {cg::ViewAxis::range(0, 2), whole});
+        auto &second = cg::view_runtime(f.A_rt, {cg::ViewAxis::range(2, 4), whole});
+        cg::einsum("i,j <- i,k ; k,j", 0.0, &E, 1.0, second, f.B_rt);
+    }
+    cg::PassManager pm;
+    pm.add(std::make_shared<DropFirstView>());
+    REQUIRE_NOTHROW(graph.apply(pm));
+    REQUIRE(std::ranges::count_if(graph.nodes(), [](cg::Node const &n) { return n.kind == cg::OpKind::View; }) == 1);
 }
