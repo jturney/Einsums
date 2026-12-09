@@ -100,7 +100,8 @@ std::function<void()> build_box(bool store, TensorHandle const &handle, std::sha
                 }
                 bool const fits_buffer =
                     axis.kind == ViewAxis::Kind::Drop || static_cast<std::size_t>(hi - lo) == impl->dim(static_cast<int>(kept_axis));
-                if (lo < 0 || hi < lo || hi > extent || !fits_buffer) {
+                bool const leaves = axis.within.has_value() && (lo < axis.within->first || hi > axis.within->second);
+                if (lo < 0 || hi < lo || hi > extent || !fits_buffer || leaves) {
                     EINSUMS_THROW_EXCEPTION(std::logic_error, "SlabStreaming: the box of '{}' on axis {} is [{}, {}), which does not fit",
                                             name, p, lo, hi);
                 }

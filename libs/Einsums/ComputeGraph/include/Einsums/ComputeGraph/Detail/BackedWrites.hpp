@@ -22,6 +22,8 @@
 
 #include <cstddef>
 #include <string>
+#include <utility>
+#include <vector>
 
 EINSUMS_NAMESPACE_BEGIN(compute_graph)
 
@@ -44,6 +46,10 @@ namespace detail {
  */
 [[nodiscard]] EINSUMS_EXPORT bool written_in_memory(Graph const &graph, void const *object, Graph const *skip_subtree = nullptr,
                                                     Node const *skip_node = nullptr);
+
+/// @brief Every node in @p graph or below it that writes @p object in memory, by the rule
+/// @ref written_in_memory counts them: the graph that holds each, and its position there.
+[[nodiscard]] EINSUMS_EXPORT std::vector<std::pair<Graph *, std::size_t>> memory_writers(Graph &graph, void const *object);
 
 /// @brief Whether a node writing storage in @p graph or below it writes @p backing's storage.
 [[nodiscard]] EINSUMS_EXPORT bool written_to_storage(Graph const &graph, TensorBacking const &backing);

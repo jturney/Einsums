@@ -169,6 +169,9 @@ std::ptrdiff_t resolve_view_axes(std::span<ViewAxis const> axes, std::span<size_
             std::int64_t const hi = ax.hi.resolve(params);
             if (lo < 0 || hi < lo || hi > static_cast<std::int64_t>(parent.dim(p)))
                 EINSUMS_THROW_EXCEPTION(std::out_of_range, "{}: range out of parent dim", who);
+            if (ax.within && (lo < ax.within->first || hi > ax.within->second))
+                EINSUMS_THROW_EXCEPTION(std::logic_error, "{}: range [{}, {}) leaves the [{}, {}) its axis declares it stays within", who,
+                                        lo, hi, ax.within->first, ax.within->second);
             offset += lo * static_cast<std::ptrdiff_t>(stride);
             emit(static_cast<size_t>(hi - lo), stride);
             break;
@@ -177,6 +180,9 @@ std::ptrdiff_t resolve_view_axes(std::span<ViewAxis const> axes, std::span<size_
             std::int64_t const idx = ax.lo.resolve(params);
             if (idx < 0 || idx >= static_cast<std::int64_t>(parent.dim(p)))
                 EINSUMS_THROW_EXCEPTION(std::out_of_range, "{}: drop index out of parent dim", who);
+            if (ax.within && (idx < ax.within->first || idx >= ax.within->second))
+                EINSUMS_THROW_EXCEPTION(std::logic_error, "{}: index {} leaves the [{}, {}) its axis declares it stays within", who, idx,
+                                        ax.within->first, ax.within->second);
             offset += idx * static_cast<std::ptrdiff_t>(stride);
             break; // offset only, no result axis
         }

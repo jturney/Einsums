@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -49,6 +50,12 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
  * Materialization stores it whole after its last writer. Its readers are streamed as any backed
  * tensor's are, but only once nothing writes it in memory, and they run after the writes: every
  * read and write of a storage carries the storage's key.
+ *
+ * Several statements may write one tensor through views of blocks of their own, each of which is
+ * then written into the storage as it is finished, in a loop that slices it or whole. They are
+ * decided together, before the walk: streamed only when every one writes a block this pass can
+ * move and no two blocks can meet, which a constant bound or an axis's declared @c within range
+ * shows. One left in memory would be stored with the whole tensor over the others' blocks.
  *
  * It acts only under a memory budget, the same one AxisTiling plans against: a backed tensor is
  * streamed when it is larger than its share of @c --einsums:max-memory
@@ -167,6 +174,8 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
     static constexpr Reason StreamedRead{"slab-streaming.streamed-read", "reads a backed tensor a block of its last axis at a time"};
     static constexpr Reason StreamedWrite{"slab-streaming.streamed-write", "writes a backed tensor a block of its last axis at a time"};
     static constexpr Reason StreamedBox{"slab-streaming.streamed-box", "moves the box a loop's view names in place of the whole tensor"};
+    static constexpr Reason WritersTogether{"slab-streaming.writers-together",
+                                            "streams every writer of a write-backed tensor, each its own block, as no two blocks meet"};
     static constexpr Reason OrderChosen{"slab-streaming.order-chosen",
                                         "stores a new entry in the order that makes the boxes moved of it fewest runs"};
     static constexpr Reason OrderAdvised{"slab-streaming.order-advised",
@@ -336,9 +345,17 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
     bool stream_write(Graph &graph, Backed const &backed, std::size_t index, std::size_t cap);
     /// Replace the View node @p view_node, a slice of the backed tensor @p name, with a buffer of the
     /// slice's shape and a transfer of the box the view names: a read where the view stood, or,
-    /// when @p writer is the node that produces the slice, a write after it.
+    /// when @p writer is the node that produces the slice, a write after it. @p grouped: the
+    /// tensor's writers were decided together (see @ref plan_box_groups), so the other boxes of it
+    /// written here are theirs. @p dry_run: only say whether it would, noting nothing.
     bool stream_box(Graph &graph, std::size_t view_node, std::string const &name, std::shared_ptr<TensorBacking const> const &backing,
-                    std::string const &label, std::optional<std::size_t> writer);
+                    std::string const &label, std::optional<std::size_t> writer, bool grouped = false, bool dry_run = false);
+    /// Decide together the writers of each write-backed tensor that several statements write in
+    /// memory, before the walk. Streaming one box while another writer still writes the tensor in
+    /// memory would let the store after its last writer overwrite the box, so they are streamed
+    /// only all at once: when each writes a box of the tensor that stream_box would move, and no
+    /// two boxes can meet. Fills @c _grouped; after the walk, none of those is written in memory.
+    void plan_box_groups(Graph &root);
 
     std::int64_t _budget_override{-1};
     /// What one run found, which reset_stats starts afresh.
@@ -351,11 +368,14 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
         std::vector<BoxUse>                             box_uses;
         std::map<std::string, std::vector<std::size_t>> orders;
         std::vector<Decision>                           order_lines;
+        std::vector<std::pair<std::string, Decision>>   group_lines;
         std::vector<std::pair<NodeId, TensorId>>        compensated;
         std::vector<std::string>                        streamed;
         std::vector<std::int64_t>                       blocks;
     };
     Stats _stats{};
+    /// The write-backed tensors whose writers plan_box_groups decided together, by object.
+    std::unordered_set<void const *> _grouped;
     /// The backed tensors each loop body this pass built holds whole, by the body.
     std::unordered_map<Graph const *, std::vector<void const *>> _held_in;
     double _replays{1.0}; ///< How often the graph being streamed runs per replay of the root.

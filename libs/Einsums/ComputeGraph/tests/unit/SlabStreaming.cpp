@@ -1053,18 +1053,14 @@ TEST_CASE("AxisTiling slices a write-backed tensor's box through the constant vi
     check_close(got, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", t, c));
 }
 
-TEST_CASE("AxisTiling slices two boxes of one write-backed tensor as two regions", "[ComputeGraph][Pass][SlabStreaming]") {
+TEST_CASE("SlabStreaming streams two boxes of one write-backed tensor, each from its own loop", "[ComputeGraph][Pass][SlabStreaming]") {
     FreeRuns const free_runs;
     // The integral stage writes several blocks of F, each through a view of its own. A box is its
     // own region: the statement writing the other box does not touch it, so each statement is
-    // sliced in a loop of its own.
-    //
-    // Placeholder for what SlabStreaming does next. Each loop writes F in memory where the other
-    // can see it, and storing one loop's blocks while the other's stay in memory would let the
-    // store of F after its last writer overwrite them, so F is computed whole and stored once.
-    // Once SlabStreaming decides the writers of one tensor together (every writer a box, the boxes
-    // disjoint, each one streamable), this becomes: no write covers F whole, the writes cover
-    // both boxes once and nothing else, and the elements outside them keep the store's NaN.
+    // sliced in a loop of its own. Each loop's slices stay inside its box, so the two loops'
+    // writes cannot meet, and SlabStreaming streams both. Deciding one alone used to see the other
+    // loop write F in memory and compute F whole, since storing one box while the other stays in
+    // memory would let the store of F after its last writer overwrite it.
     constexpr std::size_t o    = 2;
     constexpr std::size_t nobs = 3;
     constexpr std::size_t nri  = 7;
@@ -1101,12 +1097,16 @@ TEST_CASE("AxisTiling slices two boxes of one write-backed tensor as two regions
     INFO(fmt::format("tiling: {}", fmt::join(tiling->explain(), " | ")));
     CHECK(tiling->num_tiled() == 2);
     CHECK(graph.verify().empty());
-    CHECK(std::ranges::any_of(slabs->skip_reasons(),
-                              [](auto const &entry) { return entry.first == cg::passes::SlabStreaming::WrittenElsewhere.text; }));
+    CHECK(slabs->num_boxes() >= 2);
 
     graph.execute();
-    REQUIRE(store.writes.size() == 1);
-    // Each box holds its own contraction.
+    // No write covers F whole, and together the writes cover both boxes once and nothing else.
+    std::vector<int> covered(o * o * nri * nri, 0);
+    for (auto const &ranges : store.writes) {
+        REQUIRE(ranges.size() == 4);
+        CHECK_FALSE((ranges[2] == std::pair<std::size_t, std::size_t>{0, nri} && ranges[3] == std::pair<std::size_t, std::size_t>{0, nri}));
+        store.walk(ranges, [&](std::size_t, std::size_t offset) { ++covered[offset]; });
+    }
     auto const stored = store.stored();
     auto const at     = [&](std::size_t a, std::size_t b, std::size_t p, std::size_t q) {
         return stored.data()[a + (b * o) + (p * o * o) + (q * o * o * nri)];
@@ -1119,10 +1119,13 @@ TEST_CASE("AxisTiling slices two boxes of one write-backed tensor as two regions
                 for (std::size_t q = 0; q < nri; ++q) {
                     bool const in_oc = p < nobs && q >= nobs;
                     bool const in_co = p >= nobs && q < nobs;
+                    CHECK(covered[a + (b * o) + (p * o * o) + (q * o * o * nri)] == ((in_oc || in_co) ? 1 : 0));
                     if (in_oc) {
                         got_oc.data()[a + (b * o) + (p * o * o) + ((q - nobs) * o * o * nobs)] = at(a, b, p, q);
                     } else if (in_co) {
                         got_co.data()[a + (b * o) + ((p - nobs) * o * o) + (q * o * o * ncab)] = at(a, b, p, q);
+                    } else {
+                        CHECK(std::isnan(at(a, b, p, q)));
                     }
                 }
             }
@@ -1130,6 +1133,51 @@ TEST_CASE("AxisTiling slices two boxes of one write-backed tensor as two regions
     }
     check_close(got_oc, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", t, c));
     check_close(got_co, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", u, d));
+}
+
+TEST_CASE("A reader outside the loop that writes a box reads the tensor back from its storage", "[ComputeGraph][Pass][SlabStreaming]") {
+    FreeRuns const free_runs;
+    // F[i,j] (a box of it) = A[i,k] B[k,j], then r[i] = sum_j F[i,j] W[i,j] reads F whole. AxisTiling
+    // slices the box's writer into a loop the reader is not part of, since the reader names F and
+    // not the box. SlabStreaming walks the top-level graph before the loop's body, so the reader is
+    // left reading F in memory; the body's box writes then go to the storage, and nothing writes F
+    // in memory any more. The program-order check rejected the pass for the reader that lost its
+    // writer, which a fill of F from the storage, ordered after every write, stands in for.
+    constexpr std::size_t ni = 3;
+    constexpr std::size_t nj = 4;
+    constexpr std::size_t nk = 2;
+    WriteStore            store("F");
+    auto const            a = filled("A", {ni, nk}, 3U);
+    auto const            b = filled("B", {nk, nj}, 7U);
+    auto const            w = filled("W", {ni, nj}, 9U);
+    auto                  r = filled("r", {ni}, 5U);
+
+    cg::Graph graph("read after box writes");
+    {
+        auto &f = graph.declare_runtime_tensor<double>("F", {ni, nj});
+        graph.annotate_backing(f, store.backing());
+        cg::CaptureGuard const guard(graph);
+        auto                  &box = cg::view_runtime(f, {cg::ViewAxis::range(0, ni), cg::ViewAxis::range(0, nj)});
+        cg::einsum("i,j <- i,k ; k,j", 0.0, &box, 1.0, a, b);
+        cg::einsum("i <- i,j ; i,j", 0.0, &r, 1.0, f, w);
+    }
+    auto tiling = std::make_shared<cg::passes::AxisTiling>();
+    tiling->set_memory_cap(static_cast<std::int64_t>(ni * 2 * sizeof(double)));
+    auto slabs = std::make_shared<cg::passes::SlabStreaming>();
+    slabs->set_slab_budget(static_cast<std::int64_t>(ni * 2 * sizeof(double)));
+    cg::PassManager manager;
+    manager.add(tiling);
+    manager.add(slabs);
+    manager.add(std::make_shared<cg::passes::Materialization>());
+    graph.apply(manager);
+    INFO(fmt::format("tiling: {}", fmt::join(tiling->explain(), " | ")));
+    REQUIRE(tiling->num_tiled() == 1);
+    CHECK(graph.verify().empty());
+
+    graph.execute();
+    auto const want_f = testing::reference_einsum("i,j <- i,k ; k,j", a, b);
+    check_close(store.stored(), want_f);
+    check_close(r, testing::reference_einsum("i <- i,j ; i,j", want_f, w));
 }
 
 TEST_CASE("AxisTiling declines a statement that names a view of a view", "[ComputeGraph][Pass][AxisTiling]") {

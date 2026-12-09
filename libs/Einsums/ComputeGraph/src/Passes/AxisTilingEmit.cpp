@@ -249,8 +249,14 @@ void emit_body(Graph &parent, Graph &body, Plan const &plan, std::vector<AxisWal
                 auto const        k      = static_cast<std::size_t>(labels[p]);
                 std::size_t const offset = axis.kind == ViewAxis::Kind::Range ? static_cast<std::size_t>(axis.lo.const_value()) : 0;
                 auto const       &at     = bounds_at(k, offset);
-                recipe.push_back(walks[k].range ? ViewAxis::range(BoundExpr(at.start[member][k]), BoundExpr(at.end[member][k]))
-                                                : ViewAxis::drop(BoundExpr(at.start[member][k])));
+                ViewAxis          slice  = walks[k].range ? ViewAxis::range(BoundExpr(at.start[member][k]), BoundExpr(at.end[member][k]))
+                                                          : ViewAxis::drop(BoundExpr(at.start[member][k]));
+                // Every slice stays inside the box, which is what lets SlabStreaming tell this box's
+                // writes apart from another box's of the same tensor.
+                auto const extent = static_cast<std::int64_t>(base.dims[p]);
+                slice.within      = axis.kind == ViewAxis::Kind::Range ? std::pair{axis.lo.const_value(), axis.hi.const_value()}
+                                                                       : std::pair{std::int64_t{0}, extent};
+                recipe.push_back(std::move(slice));
             }
             made = &view_runtime(*static_cast<RuntimeTensor<T> *>(base.live_ptr()), std::move(recipe));
         } else {

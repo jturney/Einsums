@@ -15,6 +15,7 @@
 #include <Einsums/ComputeGraph/Prefactor.hpp>
 #include <Einsums/ComputeGraph/View.hpp>
 #include <Einsums/Config/Namespace.hpp>
+#include <Einsums/Errors/ThrowException.hpp>
 #include <Einsums/Options/Get.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 
@@ -29,8 +30,10 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -541,10 +544,117 @@ std::size_t SlabStreaming::budget() const {
 bool SlabStreaming::transform(Graph &graph) {
     _stats.root = &graph;
     _held_in.clear();
+    plan_box_groups(graph);
     bool const moved = walk(graph, Backed{}, 1.0);
+    // A write-backed tensor its writers now produce only into its storage, in this graph or in a
+    // body below it, leaves its readers here without an in-graph writer. They read it filled from
+    // the storage, which the storage's key orders after every write. The program-order check looks
+    // at the top-level graph only, whose ids these are.
+    for (auto const &[tid, handle] : graph.tensors_map()) {
+        if (!handle.backing || !handle.backing->write || handle.backing->update || handle.tensor_ptr == nullptr ||
+            compute_graph::detail::written_in_memory(graph, handle.tensor_ptr) ||
+            !compute_graph::detail::written_to_storage(graph, *handle.backing)) {
+            continue;
+        }
+        for (auto const &reader : graph.nodes()) {
+            for (TensorId const input : reader.inputs) {
+                TensorHandle const *owner = graph.find_tensor(graph.buffer_of(input));
+                if (owner != nullptr && owner->tensor_ptr == handle.tensor_ptr &&
+                    std::ranges::find(_stats.compensated, std::pair{reader.id, input}) == _stats.compensated.end()) {
+                    _stats.compensated.emplace_back(reader.id, input);
+                }
+            }
+        }
+    }
+    for (void const *object : _grouped) {
+        if (compute_graph::detail::written_in_memory(graph, object)) {
+            TensorHandle const *handle = graph.find_tensor_by_ptr(object);
+            EINSUMS_THROW_EXCEPTION(std::logic_error,
+                                    "SlabStreaming decided the writers of '{}' together, but one of them still writes it in memory, and "
+                                    "storing it after that writer would overwrite the boxes the others streamed",
+                                    handle != nullptr ? handle->name : std::string{"?"});
+        }
+    }
     choose_orders();
     record_decisions();
     return moved;
+}
+
+void SlabStreaming::plan_box_groups(Graph &root) {
+    _grouped.clear();
+    std::size_t const cap = budget();
+    if (cap == 0) {
+        return;
+    }
+    using Interval = std::pair<std::int64_t, std::int64_t>;
+    for (auto const &[tid, handle] : root.tensors_map()) {
+        if (!handle.backing || !handle.backing->write || handle.backing->update || handle.tensor_ptr == nullptr) {
+            continue;
+        }
+        TensorBacking const &backing = *handle.backing;
+        std::size_t const    element = compute_graph::detail::dispatch_scalar_type(backing.dtype, []<typename T>(T) { return sizeof(T); });
+        std::size_t          whole   = element;
+        for (std::size_t const extent : backing.dims) {
+            whole *= extent;
+        }
+        auto const writers = compute_graph::detail::memory_writers(root, handle.tensor_ptr);
+        // One writer needs no partner's consent, and a tensor that fits is held whole anyway.
+        if (writers.size() < 2 || whole <= cap) {
+            continue;
+        }
+        // Each writer: a contraction writing a box straight over the tensor that stream_box would
+        // move, and the interval each axis of that box stays in.
+        std::vector<std::vector<Interval>> boxes;
+        bool                               together = true;
+        for (auto const &[graph, index] : writers) {
+            Node const &node = graph->nodes()[index];
+            auto const *desc = node.op_data.get_if<EinsumDescriptor>();
+            if (node.kind != OpKind::Einsum || desc == nullptr || node.outputs.size() != 1 || node.inputs.size() < 2) {
+                together = false;
+                break;
+            }
+            auto const          view_node = producing_view(*graph, node.outputs[0]);
+            auto const         *view      = view_node ? graph->nodes()[*view_node].op_data.get_if<ViewDescriptor>() : nullptr;
+            TensorHandle const *parent    = view != nullptr ? graph->find_tensor(view->parent_id) : nullptr;
+            if (view == nullptr || parent == nullptr || parent->is_tensor_view || parent->tensor_ptr != handle.tensor_ptr ||
+                !view->permutation.empty() || view->axes.size() != backing.dims.size() ||
+                !stream_box(*graph, *view_node, handle.name, handle.backing, node.label, index, /*grouped=*/true, /*dry_run=*/true)) {
+                together = false;
+                break;
+            }
+            std::vector<Interval> box;
+            for (std::size_t p = 0; p < view->axes.size(); ++p) {
+                auto const        &axis   = view->axes[p];
+                std::int64_t const extent = static_cast<std::int64_t>(backing.dims[p]);
+                if (axis.kind == ViewAxis::Kind::Range && axis.lo.is_const() && axis.hi.is_const()) {
+                    box.emplace_back(axis.lo.const_value(), axis.hi.const_value());
+                } else if (axis.kind == ViewAxis::Kind::Drop && axis.lo.is_const()) {
+                    box.emplace_back(axis.lo.const_value(), axis.lo.const_value() + 1);
+                } else if (axis.kind != ViewAxis::Kind::Full && axis.within) {
+                    box.push_back(*axis.within);
+                } else {
+                    box.emplace_back(0, extent);
+                }
+            }
+            boxes.push_back(std::move(box));
+        }
+        // Two boxes cannot meet when some axis keeps them apart.
+        for (std::size_t a = 0; together && a < boxes.size(); ++a) {
+            for (std::size_t b = a + 1; together && b < boxes.size(); ++b) {
+                together = std::ranges::any_of(std::views::iota(std::size_t{0}, boxes[a].size()), [&](std::size_t p) {
+                    return boxes[a][p].second <= boxes[b][p].first || boxes[b][p].second <= boxes[a][p].first;
+                });
+            }
+        }
+        if (together) {
+            _grouped.insert(handle.tensor_ptr);
+            _stats.group_lines.emplace_back(
+                fmt::format("SlabStreaming: '{}' is written by {} statements in boxes that cannot meet, so each streams its own into "
+                            "the storage",
+                            handle.name, writers.size()),
+                Decision{.tensors = {handle.name}, .facts = {Fact{.name = "writers", .value = static_cast<double>(writers.size())}}});
+        }
+    }
 }
 
 // NOLINTNEXTLINE(misc-no-recursion): sub-graphs nest.
@@ -1007,7 +1117,8 @@ bool SlabStreaming::stream_write(Graph &graph, Backed const &backed, std::size_t
                   Decision{.tensors = {out->name}});
         return false;
     }
-    if (out->written_outside) {
+    bool const grouped = _grouped.contains(out->object);
+    if (out->written_outside && !grouped) {
         note_skip(WrittenElsewhere, where, Decision{.tensors = {out->name}});
         return false;
     }
@@ -1019,7 +1130,7 @@ bool SlabStreaming::stream_write(Graph &graph, Backed const &backed, std::size_t
             note_skip(WriteUnseenView, where, Decision{.tensors = {out->name}});
             return false;
         }
-        return stream_box(graph, *out->view_node, out->name, out->backing, describe(node, *desc), index);
+        return stream_box(graph, *out->view_node, out->name, out->backing, describe(node, *desc), index, grouped);
     }
     // The storage then holds the tensor only if this contraction is all that produces it: it
     // overwrites every element, and nothing else writes the tensor in memory.
@@ -1132,18 +1243,6 @@ bool SlabStreaming::stream_write(Graph &graph, Backed const &backed, std::size_t
                                     .bytes  = whole,
                                     .flops  = flops,
                                     .writes = true});
-    // What still reads the tensor whole now reads it from the storage, filled after the writes.
-    // The program-order check looks at the top-level graph only, whose ids these are.
-    if (&graph == _stats.root) {
-        for (auto const &reader : graph.nodes()) {
-            for (TensorId const tid : reader.inputs) {
-                TensorHandle const *owner = graph.find_tensor(graph.buffer_of(tid));
-                if (owner != nullptr && owner->tensor_ptr == out->object) {
-                    _stats.compensated.emplace_back(reader.id, tid);
-                }
-            }
-        }
-    }
     note_box(out->backing, out->name, last_axis_block(backing.dims, rw.block), last_axis_whole(backing.dims, rw.block),
              _replays * std::ceil(static_cast<double>(backing.dims.back()) / static_cast<double>(rw.block)));
     _stats.streamed.push_back(out->name);
@@ -1157,7 +1256,12 @@ bool SlabStreaming::stream_write(Graph &graph, Backed const &backed, std::size_t
 
 bool SlabStreaming::stream_box(Graph &graph, std::size_t view_node, std::string const &name,
                                std::shared_ptr<TensorBacking const> const &backing, std::string const &label,
-                               std::optional<std::size_t> writer) {
+                               std::optional<std::size_t> writer, bool grouped, bool dry_run) {
+    auto const note_skip = [&](Reason const &reason, std::string const &detail, Decision decision) {
+        if (!dry_run) {
+            this->note_skip(reason, detail, std::move(decision));
+        }
+    };
     auto const        where   = fmt::format("node '{}'", label);
     std::string const decline = writer ? "so it is computed in memory and stored after its last writer" : "so it is loaded whole";
     auto const       &nodes   = graph.nodes();
@@ -1218,7 +1322,10 @@ bool SlabStreaming::stream_box(Graph &graph, std::size_t view_node, std::string 
             writers.push_back(j);
             continue;
         }
-        bool const writes_around = std::ranges::any_of(writes, [&](TensorId out) { return graph.buffer_of(out) == parent_buffer; });
+        // Decided together, every other writer of the tensor writes a box of its own that this one
+        // cannot meet, and is streamed as well.
+        bool const writes_around =
+            !grouped && std::ranges::any_of(writes, [&](TensorId out) { return graph.buffer_of(out) == parent_buffer; });
         if (reads_view || writes_around) {
             note_skip(
                 Reason{BoxReadElsewhere.code, fmt::format("the box of the backed tensor is read by an operation that does not write it, "
@@ -1239,6 +1346,10 @@ bool SlabStreaming::stream_box(Graph &graph, std::size_t view_node, std::string 
                             decline)},
             where, Decision{.tensors = {name}});
         return false;
+    }
+
+    if (dry_run) {
+        return true;
     }
 
     // The box over the stored tensor's axes: a dropped axis is one index, which the buffer leaves out
@@ -1334,6 +1445,10 @@ bool SlabStreaming::stream_box(Graph &graph, std::size_t view_node, std::string 
 
 void SlabStreaming::record_decisions() {
     // The report's lines, as decisions: explain() renders them, so the two say the same thing.
+    for (auto &[text, about] : _stats.group_lines) {
+        applied(WritersTogether, std::move(text), std::move(about));
+    }
+    _stats.group_lines.clear();
     for (auto &line : _stats.order_lines) {
         Reason const reason = line.code == OrderChosen.code ? OrderChosen : OrderAdvised;
         std::string  text   = line.text;

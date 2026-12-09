@@ -13,6 +13,11 @@ through a box of its own. The output tensor is held in memory, where the element
 must keep their values, or backed by a write-only file, where SlabStreaming then writes the slices
 the loop computes. The cap is under the box, so the pass has to slice it to fit.
 
+A second statement may write another box of the same tensor, either kept apart from the first along
+a drawn axis or placed anywhere, where it may overlap it; SlabStreaming streams the two together only
+when their boxes cannot meet. A reader of the whole tensor may follow the writes, and then reads
+what the storage holds once both are done.
+
 A slice that ignores the box's offset lands on the wrong elements, which the comparison with numpy
 over the box and the check of the elements around it both see.
 """
@@ -30,7 +35,7 @@ from hypothesis import strategies as st
 import einsums
 import einsums._core.graph as _G
 import einsums.graph as cg
-from einsums.testing import ALL_DTYPES, assert_close
+from einsums.testing import ALL_DTYPES, assert_close, tolerance_for
 
 from _sanitizer_scaling import sanitizer_examples
 
@@ -69,6 +74,21 @@ def _case(draw):
 
     pad_c = pads(len(c_idx))
     box_c = box(pad_c)
+    # A second box of the same tensor: none, one kept apart from the first along axis k, or one
+    # placed anywhere, which may overlap it.
+    second = draw(st.sampled_from(["none", "apart", "anywhere"]))
+    box_c2 = None
+    if second == "apart":
+        k = draw(st.integers(0, len(c_idx) - 1))
+        n, room = extent[c_idx[k]], draw(st.integers(0, 2))
+        pad_c[k] = n + room
+        box_c = [min(o, p) for o, p in zip(box_c, pad_c)]
+        box_c2 = box(pad_c)
+        first = draw(st.integers(0, room))
+        later = draw(st.integers(first + n, n + room))
+        box_c[k], box_c2[k] = (first, later) if draw(st.booleans()) else (later, first)
+    elif second == "anywhere":
+        box_c2 = box(pad_c)
     pad_a = pads(len(a_idx)) if draw(st.booleans()) else None
     box_a = box(pad_a) if pad_a is not None else None
     pad_b = pads(len(b_idx)) if draw(st.booleans()) else None
@@ -77,12 +97,16 @@ def _case(draw):
     backed = draw(st.booleans())
     # A write-backed tensor is produced, not updated: its box is overwritten.
     c_pf = 0.0 if backed else draw(st.sampled_from([0.0, 0.5]))
+    c_pf2 = 0.0 if backed else draw(st.sampled_from([0.0, 0.5]))
     ab_pf = draw(st.sampled_from([1.0, -2.0]))
+    ab_pf2 = draw(st.sampled_from([0.5, -1.0]))
+    read_after = draw(st.booleans())
     # The cap is a fraction of the box, so the box does not fit it whole.
     divide = draw(st.integers(2, 6))
     seed = draw(st.integers(0, 2**31 - 1))
     return dict(dtype=dtype, a_idx=list(a_idx), b_idx=list(b_idx), c_idx=list(c_idx), extent=extent, pad_a=pad_a, box_a=box_a,
-                pad_b=pad_b, box_b=box_b, pad_c=pad_c, box_c=box_c, backed=backed, c_pf=c_pf, ab_pf=ab_pf, divide=divide, seed=seed)
+                pad_b=pad_b, box_b=box_b, pad_c=pad_c, box_c=box_c, second=second, box_c2=box_c2, backed=backed, c_pf=c_pf,
+                c_pf2=c_pf2, ab_pf=ab_pf, ab_pf2=ab_pf2, read_after=read_after, divide=divide, seed=seed)
 
 
 def _random(rng, shape, dtype):
@@ -118,6 +142,7 @@ def test_tiling_through_constant_views_matches_numpy(case):
     a_parent = _random(rng, padded(a_idx, case["pad_a"]), dtype)
     b_parent = _random(rng, padded(b_idx, case["pad_b"]), dtype)
     a_ranges, b_ranges, c_ranges = ranges(a_idx, case["box_a"]), ranges(b_idx, case["box_b"]), ranges(c_idx, case["box_c"])
+    c2_ranges = ranges(c_idx, case["box_c2"])
     a_np = a_parent if a_ranges is None else a_parent[window(a_ranges)]
     b_np = b_parent if b_ranges is None else b_parent[window(b_ranges)]
     c_dims = padded(c_idx, case["pad_c"])
@@ -132,11 +157,19 @@ def test_tiling_through_constant_views_matches_numpy(case):
         c0 = _random(rng, c_dims, dtype)
         c_t = _tensor("F", c0, dtype)
 
+    ones = _tensor("ONES", np.ones(c_dims, dtype=dtype), dtype)
+    r_t = einsums.create_zero_tensor("R", [c_dims[0]], dtype=dtype)
+
     spec = f"{','.join(c_idx)} <- {','.join(a_idx)} ; {','.join(b_idx)}"
+    read_spec = f"{c_idx[0]} <- {','.join(c_idx)} ; {','.join(c_idx)}"
     with cg.capture(g):
         a = a_t if a_ranges is None else cg.view(a_t, a_ranges)
         b = b_t if b_ranges is None else cg.view(b_t, b_ranges)
         einsums.einsum(spec, cg.view(c_t, c_ranges), a, b, c_pf=case["c_pf"], ab_pf=case["ab_pf"])
+        if c2_ranges is not None:
+            einsums.einsum(spec, cg.view(c_t, c2_ranges), a, b, c_pf=case["c_pf2"], ab_pf=case["ab_pf2"])
+        if case["read_after"]:
+            einsums.einsum(read_spec, r_t, c_t, ones)
 
     item = _ITEMSIZE[dtype]
     box_bytes = int(np.prod(shape(c_idx), dtype=np.int64)) * item
@@ -160,6 +193,13 @@ def test_tiling_through_constant_views_matches_numpy(case):
         event(f"tiled, output {where}, {viewed_inputs} input(s) viewed")
     else:
         event(f"declined: {tiling.skip_reasons[0][0] if tiling.skip_reasons else 'no reason'}")
+    # Two boxes are streamed together only when they cannot meet.
+    together = "in boxes that cannot meet" in pm.explain()
+    if c2_ranges is not None:
+        meet = all(max(l1, l2) < min(h1, h2) for (l1, h1), (l2, h2) in zip(c_ranges, c2_ranges))
+        assert not (together and meet), pm.explain()
+        if case["backed"]:
+            event(f"two boxes {'streamed together' if together else 'held whole'}, {'overlapping' if meet else 'apart'}")
 
     if case["backed"]:
         got = einsums.create_zero_tensor("chk", c_dims, dtype=dtype)
@@ -168,6 +208,19 @@ def test_tiling_through_constant_views_matches_numpy(case):
     else:
         got = np.asarray(c_t)
     np_spec = f"{''.join(a_idx)},{''.join(b_idx)}->{''.join(c_idx)}"
+    product = np.einsum(np_spec, a_np, b_np)
     want = c0.copy()
-    want[window(c_ranges)] = case["c_pf"] * c0[window(c_ranges)] + case["ab_pf"] * np.einsum(np_spec, a_np, b_np)
+    want[window(c_ranges)] = case["c_pf"] * want[window(c_ranges)] + case["ab_pf"] * product
+    if c2_ranges is not None:
+        want[window(c2_ranges)] = case["c_pf2"] * want[window(c2_ranges)] + case["ab_pf2"] * product
     assert_close(got, want, dtype=dtype)
+    if case["read_after"]:
+        # A sum over the tensor, whose two boxes may cancel (the second box can be the first one's
+        # negative), so it is held to the size of what it adds rather than to its own.
+        letters = "".join(c_idx)
+        read = f"{letters},{letters}->{c_idx[0]}"
+        ones_np = np.ones(c_dims, dtype=dtype)
+        rtol, atol = tolerance_for(dtype)
+        scale = np.einsum(read, np.abs(want).astype(np.float64), ones_np.real.astype(np.float64))
+        gap = np.abs(np.asarray(r_t).astype(np.complex128) - np.einsum(read, want.astype(np.complex128), ones_np))
+        assert np.all(gap <= atol + rtol * scale), (gap, scale)

@@ -719,6 +719,14 @@ default pipeline. A backed tensor larger than its share of
   each box is finished in memory and stored once, after the last of them. The
   first of them must overwrite the box, since the storage, only ever written,
   does not hold the value the tensor had before.
+* A write-backed tensor whose blocks several statements write, each through a
+  view of its own block, as the integral stage of an explicitly correlated
+  method writes ``F[act, act, obs, cabs]`` and ``F[act, act, cabs, obs]``,
+  has each block written into the storage by its own statement, whether a
+  loop slices it or not. The pass decides these writers together: it streams
+  them only when every one writes a block it can move and no two blocks can
+  meet, since a block left in memory would be stored with the whole tensor
+  after its last writer, over the blocks the others wrote.
 
 A backed tensor that fits, or one the pass declines, is loaded whole before its
 first reader or stored whole after its last writer, once per replay. That is

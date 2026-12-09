@@ -1160,6 +1160,10 @@ struct ViewAxis {
     Kind      kind{Kind::Full};
     BoundExpr lo; ///< Range/Drop start (Drop reads only this).
     BoundExpr hi; ///< Range exclusive end. Unused for Full / Drop.
+    /// Where the axis stays whatever its bounds resolve to: `[first, second)` of the parent axis.
+    /// Set by a pass that knows it, such as AxisTiling for a slice of a box, so another pass can
+    /// tell two views apart without their parameters' values. Resolving bounds outside it throws.
+    std::optional<std::pair<std::int64_t, std::int64_t>> within;
 
     static ViewAxis full() { return ViewAxis{.kind = Kind::Full}; }
     static ViewAxis range(BoundExpr lo, BoundExpr hi) { return ViewAxis{.kind = Kind::Range, .lo = std::move(lo), .hi = std::move(hi)}; }
