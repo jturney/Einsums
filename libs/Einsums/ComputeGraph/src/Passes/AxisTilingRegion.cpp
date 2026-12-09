@@ -588,6 +588,28 @@ void RegionAnalysis::cost(Labelling const &labelling, std::vector<std::size_t> c
             }
         }
     }
+    // A read-backed operand a statement of the loop reads through sliced axes is read a slice at a
+    // time by SlabStreaming, and that slice is held beside the loop's own for each iteration.
+    std::map<TensorId, std::size_t> read_slices;
+    for (std::size_t const i : _members) {
+        if (!node_is_sliced(labelling, i)) {
+            continue;
+        }
+        auto const &slots = slots_at(i);
+        for (std::size_t s = 0; s < slots.size(); ++s) {
+            auto const *labels = slot_labels(labelling, i, s);
+            if (labels == nullptr || !read_backed(slots[s].tid)) {
+                continue;
+            }
+            auto &bytes = read_slices[_graph.buffer_of(slots[s].tid)];
+            bytes       = std::max(bytes, static_cast<std::size_t>(sliced_bytes(slots[s].tid, *labels)));
+        }
+    }
+    // Not an intermediate, so not the largest one a fixed cap bounds.
+    for (auto const &[tid, bytes] : read_slices) {
+        held += bytes;
+    }
+
     long double slices = 1.0L;
     for (std::size_t const extent : extents) {
         slices *= static_cast<long double>(extent);
@@ -804,7 +826,10 @@ void RegionAnalysis::range_cost(Labelling const &labelling, std::vector<std::siz
         held += static_cast<std::size_t>(m.every_loop);
     }
 
-    // A statement carrying no sliced axis stays outside the loop and runs once.
+    // A statement carrying no sliced axis stays outside the loop and runs once. A read-backed
+    // operand a statement inside reads through sliced axes is read a block at a time by
+    // SlabStreaming, and that block is held beside the loop's own buffers.
+    std::map<TensorId, std::size_t> read_blocks;
     traffic    = 0.0L;
     contracted = 0.0L;
     for (std::size_t const i : _members) {
@@ -813,6 +838,10 @@ void RegionAnalysis::range_cost(Labelling const &labelling, std::vector<std::siz
         for (std::size_t s = 0; s < slots.size(); ++s) {
             std::vector<int> const *labels = inside ? slot_labels(labelling, i, s) : nullptr;
             Measure const           m      = measure(slots[s].tid, labels);
+            if (labels != nullptr && read_backed(slots[s].tid)) {
+                auto &slice = read_blocks[_graph.buffer_of(slots[s].tid)];
+                slice       = std::max(slice, static_cast<std::size_t>(m.every_loop));
+            }
             traffic += inside ? m.streamed : m.block;
             if (inside && _graph.nodes()[i].kind == OpKind::Einsum) {
                 contracted += m.streamed;
@@ -834,6 +863,9 @@ void RegionAnalysis::range_cost(Labelling const &labelling, std::vector<std::siz
             }
             traffic += storage_surcharge(slots[s].tid, box, whole, m.block, inside ? m.streamed / m.block : 1.0L);
         }
+    }
+    for (auto const &[tid, slice] : read_blocks) {
+        held += slice;
     }
 }
 

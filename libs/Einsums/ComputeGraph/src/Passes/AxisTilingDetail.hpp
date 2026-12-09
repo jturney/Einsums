@@ -439,6 +439,13 @@ class RegionAnalysis {
         return _scope.intermediate(tid) || (backing != nullptr && backing->write && !backing->update);
     }
 
+    /// Whether @p tid, or the tensor it views, is read from storage: SlabStreaming reads the slice a
+    /// statement of the loop reads of it, and holds that slice for the iteration.
+    [[nodiscard]] bool read_backed(TensorId tid) const {
+        auto const backing = _scope.backing_of(_graph.buffer_of(tid));
+        return backing != nullptr && !backing->write;
+    }
+
     [[nodiscard]] std::size_t streamed_whole_bytes(Labelling const &labelling) const;
 
     /// The sliced axes a block would reward: those some contraction of the loop carries while one

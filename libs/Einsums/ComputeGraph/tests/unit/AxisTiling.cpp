@@ -1550,6 +1550,58 @@ TEST_CASE("AxisTiling leaves a program that fits the memory budget as captured",
     CHECK(labels_of(graph) == before);
 }
 
+TEST_CASE("AxisTiling counts the block of a backed operand it reads beside its own buffers", "[ComputeGraph][Pass][AxisTiling]") {
+    //   Fk[k,l,p,q] = sum_r F[k,l,p,r] K[r,q]      F read from storage
+    //   out[k,l,p]  = sum_q Fk[k,l,p,q] y[q]
+    // Each iteration reads the block of F its p block needs, all of r, beside its block of Fk.
+    // The block cost counted only the loop's own buffers, so blocks of p and q whose Fk block fit
+    // the budget read a block of F that did not: with G read from storage too, the F12 energy step
+    // chose 5.8 MB blocks of F k and read 11.6 MB of F for each under an 8 MB budget.
+    std::size_t const o = 2;
+    std::size_t const n = 12;
+    auto const        k = filled("K", {n, n}, 3U);
+    auto const        y = filled("y", {n}, 5U);
+
+    cg::TensorBacking backing;
+    backing.kind      = "test.memory";
+    backing.location  = {{"name", "F"}};
+    backing.dims      = {o, o, n, n};
+    backing.dtype     = packed_gemm::ScalarType::Float64;
+    backing.read_slab = [](void *, std::vector<std::pair<std::size_t, std::size_t>> const &) {};
+
+    RuntimeTensor<double> out("out", std::vector<std::size_t>{o, o, n});
+    cg::Graph             graph("backed producer");
+    auto                 &f = graph.declare_runtime_tensor<double>("F", std::vector<std::size_t>{o, o, n, n});
+    graph.annotate_backing(f, backing);
+    auto &fk = graph.declare_runtime_tensor<double>("Fk", std::vector<std::size_t>{o, o, n, n}, /*intermediate=*/true);
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("k,l,p,q <- k,l,p,r ; r,q", &fk, f, k);
+        cg::einsum("k,l,p <- k,l,p,q ; q", &out, fk, y);
+    }
+
+    std::size_t const element = sizeof(double);
+    std::size_t const outside = (k.size() + y.size() + out.size()) * element;
+    std::size_t const room    = o * o * n * n * element / 2; // half of Fk, or of F
+    Budget const      budget(outside + room);
+    auto const        tiling = decide_by_default(graph);
+    REQUIRE(tiling->num_tiled() == 1);
+
+    // The block of each axis of Fk, the whole of an axis the plan does not slice.
+    std::size_t bp     = n;
+    std::size_t bq     = n;
+    auto const  names  = tiling->axis_names();
+    auto const  blocks = tiling->block_extents();
+    for (std::size_t a = 0; a < names.size(); ++a) {
+        std::size_t const block         = blocks.empty() ? std::size_t{1} : static_cast<std::size_t>(blocks[a]);
+        (names[a] == "Fk[2]" ? bp : bq) = block;
+    }
+    INFO(fmt::format("{} in blocks of {}", fmt::join(names, " x "), fmt::join(blocks, " x ")));
+    std::size_t const fk_block = o * o * bp * bq * element;
+    std::size_t const f_block  = o * o * bp * n * element;
+    CHECK(fk_block + f_block <= room);
+}
+
 TEST_CASE("AxisTiling says when the tensors besides an intermediate already exceed the budget", "[ComputeGraph][Pass][AxisTiling]") {
     Problem   problem;
     cg::Graph graph("mp2 full axis");
