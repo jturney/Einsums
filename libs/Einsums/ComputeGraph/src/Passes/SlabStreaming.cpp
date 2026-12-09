@@ -967,8 +967,12 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
             }
             // A view that slices the tensor names the box this contraction needs, and a loop around
             // it (AxisTiling's, typically) has already chosen that box. It is read as it stands,
-            // every time the view would have been made, rather than a loop of this pass's own.
-            if (!use.full && !paired) {
+            // every time the view would have been made, rather than a loop of this pass's own. A
+            // fixed box over the budget is one no loop chose, as a block of an integral read by a
+            // contraction whose result is small, which nothing slices: it is read in blocks of its
+            // last axis, as the whole tensor would be.
+            bool const box_over = !use.full && !use.box.empty() && operand_bytes(use) > cap;
+            if (!use.full && !paired && !box_over) {
                 if (!use.view_node) {
                     note_skip(UnseenView, where, Decision{.tensors = {use.name}});
                 } else if (stream_box(graph, *use.view_node, use.name, use.backing, describe(node, *desc), std::nullopt)) {
@@ -1018,6 +1022,22 @@ bool SlabStreaming::stream_graph(Graph &graph, Backed const &backed) {
             auto const destination_view =
                 other_view ? underlying(graph, node.outputs[0], positions_of(lists.c, letter), why) : std::nullopt;
             if (!other_view || !destination_view) {
+                // Read in blocks it cannot be, but a box of the tensor can still be read as the box,
+                // which holds the box rather than the whole tensor: a pair dot of two blocks of F, or
+                // a contraction whose other operand is itself a block of the letter, loaded all of F.
+                bool boxed = false;
+                for (BackedOperand const *box : {&use, paired ? &*in_b : nullptr}) {
+                    if (box != nullptr && !box->full && box->view_node && readable(*box, /*quiet=*/true) &&
+                        stream_box(graph, *box->view_node, box->name, box->backing, describe(node, *desc), std::nullopt)) {
+                        boxed = true; // the graph changed under the indices: the walk comes back for the other
+                        break;
+                    }
+                }
+                if (boxed) {
+                    moved = true;
+                    again = true;
+                    continue;
+                }
                 note_skip(Reason{OperandNotViewable.code, why + ", so the backed operand is loaded whole"}, where,
                           Decision{.tensors = {use.name}});
                 continue;

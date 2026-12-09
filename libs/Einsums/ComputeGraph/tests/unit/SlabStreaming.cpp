@@ -366,6 +366,108 @@ TEST_CASE("SlabStreaming reads a backed operand whose last letter the output kee
     }
 }
 
+TEST_CASE("SlabStreaming reads a box over the budget in blocks of its last axis", "[ComputeGraph][Pass][SlabStreaming]") {
+    // R[k,l,p,j] = F[k,l,p,I] f[j,I], F read through the box of its cabs rows, all of its ri
+    // columns. The result is small, so no loop chose a box of F, and the box was read whole as the
+    // box its view names: 16 MB under an 8 MB budget in the F12 energy step. A box over the budget
+    // is read in blocks of its last axis, here the summed I, whose blocks add.
+    constexpr std::size_t o    = 2;
+    constexpr std::size_t nobs = 3;
+    constexpr std::size_t nri  = 7;
+    constexpr std::size_t ncab = nri - nobs;
+    constexpr std::size_t nj   = 2;
+    MemoryStore           store(filled("F", {o, o, nri, nri}, 11U));
+    auto const            f  = filled("f", {nj, nri}, 3U);
+    auto                  r  = filled("R", {o, o, ncab, nj}, 5U);
+    auto const            r0 = r;
+
+    cg::Graph graph("box over the budget");
+    auto     &big = graph.declare_runtime_tensor<double>("F", {o, o, nri, nri});
+    graph.annotate_backing(big, store.backing());
+    {
+        cg::CaptureGuard const guard(graph);
+        auto const             whole = cg::ViewAxis::full();
+        auto                  &cabs  = cg::view_runtime(big, {whole, whole, cg::ViewAxis::range(nobs, nri), whole});
+        cg::einsum("k,l,p,j <- k,l,p,I ; j,I", 0.5, &r, 2.0, cabs, f);
+    }
+
+    // Two columns of the box fit.
+    auto const pass = stream(graph, static_cast<std::int64_t>(2 * o * o * ncab * sizeof(double)));
+    REQUIRE(pass->num_streamed() == 1);
+    CHECK(pass->blocks() == std::vector<std::int64_t>{2});
+    graph.execute();
+    CHECK_FALSE(big.is_materialized());
+    for (auto const &ranges : store.reads) {
+        CHECK(ranges[2] == std::pair<std::size_t, std::size_t>{nobs, nri});
+        CHECK(ranges[3].second - ranges[3].first <= 2);
+    }
+    CHECK(store.reads.size() == 4);
+
+    RuntimeTensor<double> box("box", std::vector<std::size_t>{o, o, ncab, nri});
+    for (std::size_t q = 0; q < nri; ++q) {
+        for (std::size_t p = 0; p < ncab; ++p) {
+            for (std::size_t l = 0; l < o; ++l) {
+                for (std::size_t k = 0; k < o; ++k) {
+                    box.data()[k + (l * o) + (p * o * o) + (q * o * o * ncab)] =
+                        store.source.data()[k + (l * o) + ((p + nobs) * o * o) + (q * o * o * nri)];
+                }
+            }
+        }
+    }
+    check_close(r, testing::reference_einsum("k,l,p,j <- k,l,p,I ; j,I", 0.5, r0, 2.0, box, f));
+}
+
+TEST_CASE("SlabStreaming reads a box it cannot read in blocks as the box and not the whole tensor", "[ComputeGraph][Pass][SlabStreaming]") {
+    // C[k,l,b,p] = F[k,l,b,r] f[r,p], F read through its (vir, obs) box and f through the rows of
+    // its obs block: the other operand already slices r, the letter the blocks would walk, so the
+    // box cannot be read in blocks. That decline loaded all of F, where reading the box as the box
+    // holds the box.
+    constexpr std::size_t o  = 2;
+    constexpr std::size_t n  = 6;
+    constexpr std::size_t lo = 1;
+    constexpr std::size_t hi = 4;
+    MemoryStore           store(filled("F", {o, o, n, n}, 11U));
+    auto const            f = filled("f", {n, n}, 3U);
+    RuntimeTensor<double> c("C", std::vector<std::size_t>{o, o, hi - lo, n});
+    c.zero();
+
+    cg::Graph graph("box, not blocks");
+    auto     &big = graph.declare_runtime_tensor<double>("F", {o, o, n, n});
+    graph.annotate_backing(big, store.backing());
+    {
+        cg::CaptureGuard const guard(graph);
+        auto const             whole = cg::ViewAxis::full();
+        auto                  &box   = cg::view_runtime(big, {whole, whole, cg::ViewAxis::range(lo, hi), cg::ViewAxis::range(0, hi - lo)});
+        auto                  &rows  = cg::view_runtime(f, {cg::ViewAxis::range(0, hi - lo), whole});
+        cg::einsum("k,l,b,p <- k,l,b,r ; r,p", 0.0, &c, 1.0, box, rows);
+    }
+    // Under one column of the box, so the box is over the budget.
+    auto const        pass = stream(graph, static_cast<std::int64_t>(o * o * (hi - lo) * sizeof(double)));
+    std::string const said = fmt::format("{}", fmt::join(pass->explain(), " | "));
+    INFO(said);
+    CHECK(said.find("a box at a time") != std::string::npos);
+    graph.execute();
+    CHECK_FALSE(big.is_materialized());
+    CHECK_FALSE(store.read_whole());
+
+    RuntimeTensor<double> fbox("fbox", std::vector<std::size_t>{o, o, hi - lo, hi - lo});
+    RuntimeTensor<double> frows("frows", std::vector<std::size_t>{hi - lo, n});
+    for (std::size_t r = 0; r < hi - lo; ++r) {
+        for (std::size_t b = 0; b < hi - lo; ++b) {
+            for (std::size_t l = 0; l < o; ++l) {
+                for (std::size_t k = 0; k < o; ++k) {
+                    fbox.data()[k + (l * o) + (b * o * o) + (r * o * o * (hi - lo))] =
+                        store.source.data()[k + (l * o) + ((b + lo) * o * o) + (r * o * o * n)];
+                }
+            }
+        }
+        for (std::size_t p = 0; p < n; ++p) {
+            frows.data()[r + (p * (hi - lo))] = f.data()[r + (p * n)];
+        }
+    }
+    check_close(c, testing::reference_einsum("k,l,b,p <- k,l,b,r ; r,p", fbox, frows));
+}
+
 TEST_CASE("SlabStreaming adds the blocks of a summed last letter, the destination scaled once", "[ComputeGraph][Pass][SlabStreaming]") {
     // C[i,j] = 0.5 C + A[i,k] B[j,k]: B's last axis is k, which is summed. The first block applies
     // the 0.5 and the rest add, so a destination scaled once per block would show.
