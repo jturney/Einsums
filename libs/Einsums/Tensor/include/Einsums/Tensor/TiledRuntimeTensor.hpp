@@ -271,8 +271,8 @@ APIARY_INSTANTIATE_AS("TiledRuntimeTensorZ", TiledRuntimeTensor<std::complex<dou
     /**
      * @brief Declare a tile at @p coord. The declaration is deferred, with no storage allocated.
      *
-     * Creates a shell @ref RuntimeTensor with the right dims for that grid cell
-     * but no backing data. The tile is allocated later by @ref materialize (or
+     * Creates a shell @ref RuntimeTensor with the right dims for that grid cell,
+     * laid out as the tensor's layout says (@ref is_row_major), but no backing data. The tile is allocated later by @ref materialize (or
      * by the ComputeGraph MaterializationPass). No-op if the tile already
      * exists.
      *
@@ -293,7 +293,8 @@ APIARY_INSTANTIATE_AS("TiledRuntimeTensorZ", TiledRuntimeTensor<std::complex<dou
             }
         }
         tile_name += ")";
-        auto [it, inserted] = _tiles.emplace(key, StoredType(typename StoredType::DeferredAlloc{}, std::move(tile_name), tile_dims));
+        auto [it, inserted] =
+            _tiles.emplace(key, StoredType(typename StoredType::DeferredAlloc{}, std::move(tile_name), tile_dims, _row_major));
         // Restore the deferred sentinel the copy dropped, or dim() reports 0 until materialized.
         it->second.set_data(reinterpret_cast<T *>(0x1));
     }

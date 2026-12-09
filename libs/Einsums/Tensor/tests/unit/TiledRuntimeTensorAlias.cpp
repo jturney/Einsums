@@ -60,3 +60,25 @@ TEST_CASE("TiledRuntimeTensor aliases external buffers (zero-copy)", "[tensor][t
         REQUIRE(T.num_filled_tiles() == 2);
     }
 }
+
+// A tile is laid out as its tensor says. add_tile built every tile in the library's default layout
+// whatever layout the tensor was constructed with, so a row-major tiled tensor held column-major
+// tiles (or the reverse) while reporting the layout it was given.
+TEST_CASE("TiledRuntimeTensor tiles follow the tensor's layout", "[tensor][tiled]") {
+    for (bool const row_major : {true, false}) {
+        INFO("row_major " << row_major);
+        einsums::TiledRuntimeTensor<double> T("T", {{2, 3}, {4, 1}}, row_major);
+        REQUIRE(T.is_row_major() == row_major);
+
+        T.add_tile({1, 0});
+        auto &declared = T.tile({1, 0});
+        CHECK(declared.impl().is_row_major() == row_major);
+
+        auto &created = T.tile({0, 0}); // created on first access
+        created.materialize();
+        CHECK(created.impl().is_row_major() == row_major);
+        // A 2 x 4 tile: row-major steps 4 elements along the first axis, column-major 1.
+        CHECK(created.stride(0) == (row_major ? 4U : 1U));
+        CHECK(created.stride(1) == (row_major ? 1U : 2U));
+    }
+}

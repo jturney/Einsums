@@ -238,7 +238,12 @@ APIARY_INSTANTIATE_AS("RuntimeTensorZ", GeneralRuntimeTensor<std::complex<double
      */
     template <Container Dim>
     GeneralRuntimeTensor(DeferredAlloc, std::string name, Dim const &dims)
-        : _name{std::move(name)}, _impl(reinterpret_cast<T *>(0x1), dims, default_row_major()) {}
+        : GeneralRuntimeTensor(DeferredAlloc{}, std::move(name), dims, default_row_major()) {}
+
+    /// A deferred tensor laid out row-major when @p row_major is true, column-major otherwise.
+    template <Container Dim>
+    GeneralRuntimeTensor(DeferredAlloc, std::string name, Dim const &dims, bool row_major)
+        : _name{std::move(name)}, _impl(reinterpret_cast<T *>(0x1), dims, row_major) {}
 
     GeneralRuntimeTensor(DeferredAlloc, std::string name, std::initializer_list<size_t> dims)
         : GeneralRuntimeTensor(DeferredAlloc{}, std::move(name), std::vector<size_t>(dims)) {}
