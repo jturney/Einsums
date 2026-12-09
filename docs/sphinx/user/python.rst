@@ -112,6 +112,24 @@ so ``np.asarray(t)`` is zero-copy. These are documented on the
    NumPy, so they compose inside a captured :ref:`ComputeGraph
    <modules_Einsums_ComputeGraph>` workflow.
 
+The other direction, a NumPy array read as an Einsums tensor, copies through
+``einsums.asarray``. For an array too large to hold twice, borrow its memory
+instead: ``RuntimeTensorD.borrow(name, array)`` (and ``RuntimeTensorF``,
+``RuntimeTensorC``, ``RuntimeTensorZ`` for the other element types) makes a tensor
+over the array's own buffer. Einsums tensors are column-major, so an array of
+shape ``(m, n, l)`` is the tensor of dims ``(l, n, m)``, and einsum specs name its
+axes in that reversed order:
+
+.. code-block:: python
+
+    a = np.ascontiguousarray(eri)                  # shape (m, n, l)
+    A = einsums.RuntimeTensorD.borrow("eri", a)    # dims (l, n, m), no copy
+
+The tensor keeps the array alive, as does any graph that captured it, and an
+operation that writes the tensor writes the array. A borrow never copies or
+converts: it refuses an array of another element type, one that is not
+C-contiguous, and one that is read-only.
+
 Capturing and optimizing
 ------------------------
 

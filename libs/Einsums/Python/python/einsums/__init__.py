@@ -433,6 +433,47 @@ def _make_setitem(orig_setitem):
     return wrapper
 
 
+_BORROW_DTYPES = {
+    "RuntimeTensorF": "float32",
+    "RuntimeTensorD": "float64",
+    "RuntimeTensorC": "complex64",
+    "RuntimeTensorZ": "complex128",
+}
+
+
+def _make_borrow(core, dtype):
+    def borrow(cls, name, source):
+        """Return a tensor over ``source``'s memory, with no copy.
+
+        ``source`` is anything with the buffer protocol (a numpy array, a psi4
+        Matrix's array) holding this class's element type, C-contiguous and
+        writable. Einsums tensors are column-major, so an array of shape
+        ``(m, n, ..., s)`` is read in place as the tensor of dims
+        ``(s, ..., n, m)``: index it, and write einsum specs, with the axes
+        reversed.
+
+        The tensor does not own its memory. It keeps ``source`` alive, and so
+        does any graph that captured it, for as long as either exists; an
+        operation that writes the tensor writes ``source``.
+
+        Raises ``TypeError`` when ``source`` exports no buffer or holds
+        another element type, and ``ValueError`` when the buffer is
+        read-only or not C-contiguous: a borrow never copies or converts.
+        Use :func:`einsums.asarray` for a copy.
+        """
+        return core._borrow_tensor(str(name), source, dtype)
+
+    return classmethod(borrow)
+
+
+def _patch_runtime_tensor_borrow(core):
+    """Install ``borrow`` on each RuntimeTensor class (idempotent)."""
+    for cls_name, dtype in _BORROW_DTYPES.items():
+        cls = getattr(core, cls_name, None)
+        if cls is not None and "borrow" not in cls.__dict__:
+            cls.borrow = _make_borrow(core, dtype)
+
+
 def _patch_runtime_tensor_setitem(core):
     """Install sub-view-aware ``__setitem__`` on each RuntimeTensor class.
 
@@ -1190,6 +1231,7 @@ def _bootstrap():
     _ensure_initialized()
     _patch_runtime_tensor_getitem(_core)
     _patch_runtime_tensor_setitem(_core)
+    _patch_runtime_tensor_borrow(_core)
     _patch_tiled_tensor_getitem(_core)
     _patch_numpy_ergonomics(_core)
     _patch_memory_pool(_core)
