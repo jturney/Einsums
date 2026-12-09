@@ -273,6 +273,17 @@ with ``cg.index_space``, and annotation takes names rather than ids:
     pm = cg.PassManager()
     pm.add(scaling)
     pm.run(g)
+    print(scaling.report_string())
+
+Cost polynomials reach Python as their renderings - ``scaling.total_flops_str()``
+and ``scaling.node_flops()`` - rather than as objects to compute with.
+
+Annotating a program buys more than a report. A space carries a dim symbol, and
+an axis annotated with one is an axis a later bind may resize, which is what
+lets a saved graph be replayed on a different molecule; and a rewrite whose
+value depends on how the spaces compare is judged for the declared family rather
+than for the geometry the capture happened to hold.
+:ref:`tutorial-optimizer` covers both.
 
 Direct sums
 -----------
@@ -301,17 +312,6 @@ with the part, so contractions over the view bind their letters to ``obs`` and
 sum's declared total; a layout that does not describe the tensor is refused when
 the view is captured rather than read at the wrong offset. From C++ the same view
 is ``cg::view_subspaces(K, {"obs", "cabs"})``.
-    print(scaling.report_string())
-
-Cost polynomials reach Python as their renderings - ``scaling.total_flops_str()``
-and ``scaling.node_flops()`` - rather than as objects to compute with.
-
-Annotating a program buys more than a report. A space carries a dim symbol, and
-an axis annotated with one is an axis a later bind may resize, which is what
-lets a saved graph be replayed on a different molecule; and a rewrite whose
-value depends on how the spaces compare is judged for the declared family rather
-than for the geometry the capture happened to hold.
-:ref:`tutorial-optimizer` covers both.
 
 Pipeline: Multi-Stage Workflows
 ================================
