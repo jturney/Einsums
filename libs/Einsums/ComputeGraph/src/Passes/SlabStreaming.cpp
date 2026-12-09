@@ -603,9 +603,12 @@ void SlabStreaming::plan_box_groups(Graph &root) {
             continue;
         }
         // Each writer: a contraction writing a box straight over the tensor that stream_box would
-        // move, and the interval each axis of that box stays in.
-        std::vector<std::vector<Interval>> boxes;
-        bool                               together = true;
+        // move, and the interval each axis of that box stays in. Statements that write one view in
+        // turn, as the terms of a robust fit add into one block, fill one box: stream_box gathers
+        // them, so their box is counted once.
+        std::vector<std::vector<Interval>>                 boxes;
+        std::vector<std::pair<Graph const *, std::size_t>> made_by;
+        bool                                               together = true;
         for (auto const &[graph, index] : writers) {
             Node const &node = graph->nodes()[index];
             auto const *desc = node.op_data.get_if<EinsumDescriptor>();
@@ -622,6 +625,10 @@ void SlabStreaming::plan_box_groups(Graph &root) {
                 together = false;
                 break;
             }
+            if (std::ranges::find(made_by, std::pair<Graph const *, std::size_t>{graph, *view_node}) != made_by.end()) {
+                continue;
+            }
+            made_by.emplace_back(graph, *view_node);
             std::vector<Interval> box;
             for (std::size_t p = 0; p < view->axes.size(); ++p) {
                 auto const        &axis   = view->axes[p];
@@ -649,10 +656,12 @@ void SlabStreaming::plan_box_groups(Graph &root) {
         if (together) {
             _grouped.insert(handle.tensor_ptr);
             _stats.group_lines.emplace_back(
-                fmt::format("SlabStreaming: '{}' is written by {} statements in boxes that cannot meet, so each streams its own into "
-                            "the storage",
-                            handle.name, writers.size()),
-                Decision{.tensors = {handle.name}, .facts = {Fact{.name = "writers", .value = static_cast<double>(writers.size())}}});
+                fmt::format("SlabStreaming: '{}' is written by {} statements in {} boxes that cannot meet, so each box streams into "
+                            "the storage once its writers are done",
+                            handle.name, writers.size(), boxes.size()),
+                Decision{.tensors = {handle.name},
+                         .facts   = {Fact{.name = "writers", .value = static_cast<double>(writers.size())},
+                                     Fact{.name = "boxes", .value = static_cast<double>(boxes.size())}}});
         }
     }
 }

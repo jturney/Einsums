@@ -251,11 +251,21 @@ void emit_body(Graph &parent, Graph &body, Plan const &plan, std::vector<AxisWal
                 auto const       &at     = bounds_at(k, offset);
                 ViewAxis          slice  = walks[k].range ? ViewAxis::range(BoundExpr(at.start[member][k]), BoundExpr(at.end[member][k]))
                                                           : ViewAxis::drop(BoundExpr(at.start[member][k]));
-                // Every slice stays inside the box, which is what lets SlabStreaming tell this box's
-                // writes apart from another box's of the same tensor.
-                auto const extent = static_cast<std::int64_t>(base.dims[p]);
-                slice.within      = axis.kind == ViewAxis::Kind::Range ? std::pair{axis.lo.const_value(), axis.hi.const_value()}
-                                                                       : std::pair{std::int64_t{0}, extent};
+                // Every slice stays inside what this loop walks of the box, which is what lets
+                // SlabStreaming tell this loop's writes apart from another box's of the same tensor,
+                // or from the loop that walks the rest of this box. A loop over a table of tiles
+                // declares the box.
+                auto const start = static_cast<std::int64_t>(offset);
+                if (table == nullptr) {
+                    auto const &walk  = walks[k];
+                    auto const  first = start + static_cast<std::int64_t>(walk.offset);
+                    auto const  span  = walk.count == 0 ? std::size_t{0} : ((walk.count - 1) * walk.step) + walk.length;
+                    slice.within      = std::pair{first, first + static_cast<std::int64_t>(span)};
+                } else {
+                    auto const extent = axis.kind == ViewAxis::Kind::Range ? axis.hi.const_value() - axis.lo.const_value()
+                                                                           : static_cast<std::int64_t>(base.dims[p]);
+                    slice.within      = std::pair{start, start + extent};
+                }
                 recipe.push_back(std::move(slice));
             }
             made = &view_runtime(*static_cast<RuntimeTensor<T> *>(base.live_ptr()), std::move(recipe));

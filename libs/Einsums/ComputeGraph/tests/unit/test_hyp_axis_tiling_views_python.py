@@ -15,7 +15,8 @@ the loop computes. The cap is under the box, so the pass has to slice it to fit.
 
 A second statement may write another box of the same tensor, either kept apart from the first along
 a drawn axis or placed anywhere, where it may overlap it; SlabStreaming streams the two together only
-when their boxes cannot meet. A reader of the whole tensor may follow the writes, and then reads
+when their boxes cannot meet. Or it adds into the same view the first one wrote, as the terms of a
+robust density fit add into one block, which fills one box. A reader of the whole tensor may follow the writes, and then reads
 what the storage holds once both are done.
 
 A slice that ignores the box's offset lands on the wrong elements, which the comparison with numpy
@@ -76,7 +77,7 @@ def _case(draw):
     box_c = box(pad_c)
     # A second box of the same tensor: none, one kept apart from the first along axis k, or one
     # placed anywhere, which may overlap it.
-    second = draw(st.sampled_from(["none", "apart", "anywhere"]))
+    second = draw(st.sampled_from(["none", "apart", "anywhere", "same"]))
     box_c2 = None
     if second == "apart":
         k = draw(st.integers(0, len(c_idx) - 1))
@@ -89,6 +90,8 @@ def _case(draw):
         box_c[k], box_c2[k] = (first, later) if draw(st.booleans()) else (later, first)
     elif second == "anywhere":
         box_c2 = box(pad_c)
+    elif second == "same":
+        box_c2 = list(box_c)
     pad_a = pads(len(a_idx)) if draw(st.booleans()) else None
     box_a = box(pad_a) if pad_a is not None else None
     pad_b = pads(len(b_idx)) if draw(st.booleans()) else None
@@ -97,7 +100,8 @@ def _case(draw):
     backed = draw(st.booleans())
     # A write-backed tensor is produced, not updated: its box is overwritten.
     c_pf = 0.0 if backed else draw(st.sampled_from([0.0, 0.5]))
-    c_pf2 = 0.0 if backed else draw(st.sampled_from([0.0, 0.5]))
+    # Into the same view, the second statement adds to what the first wrote.
+    c_pf2 = 1.0 if second == "same" else (0.0 if backed else draw(st.sampled_from([0.0, 0.5])))
     ab_pf = draw(st.sampled_from([1.0, -2.0]))
     ab_pf2 = draw(st.sampled_from([0.5, -1.0]))
     read_after = draw(st.booleans())
@@ -165,9 +169,11 @@ def test_tiling_through_constant_views_matches_numpy(case):
     with cg.capture(g):
         a = a_t if a_ranges is None else cg.view(a_t, a_ranges)
         b = b_t if b_ranges is None else cg.view(b_t, b_ranges)
-        einsums.einsum(spec, cg.view(c_t, c_ranges), a, b, c_pf=case["c_pf"], ab_pf=case["ab_pf"])
+        first = cg.view(c_t, c_ranges)
+        einsums.einsum(spec, first, a, b, c_pf=case["c_pf"], ab_pf=case["ab_pf"])
         if c2_ranges is not None:
-            einsums.einsum(spec, cg.view(c_t, c2_ranges), a, b, c_pf=case["c_pf2"], ab_pf=case["ab_pf2"])
+            target = first if case["second"] == "same" else cg.view(c_t, c2_ranges)
+            einsums.einsum(spec, target, a, b, c_pf=case["c_pf2"], ab_pf=case["ab_pf2"])
         if case["read_after"]:
             einsums.einsum(read_spec, r_t, c_t, ones)
 
@@ -194,12 +200,16 @@ def test_tiling_through_constant_views_matches_numpy(case):
     else:
         event(f"declined: {tiling.skip_reasons[0][0] if tiling.skip_reasons else 'no reason'}")
     # Two boxes are streamed together only when they cannot meet.
-    together = "in boxes that cannot meet" in pm.explain()
+    together = "boxes that cannot meet" in pm.explain()
     if c2_ranges is not None:
         meet = all(max(l1, l2) < min(h1, h2) for (l1, h1), (l2, h2) in zip(c_ranges, c2_ranges))
-        assert not (together and meet), pm.explain()
+        same = case["second"] == "same"
+        # Two views whose boxes meet are never streamed together; one view two statements add
+        # into is one box, and may be.
+        assert same or not (together and meet), pm.explain()
         if case["backed"]:
-            event(f"two boxes {'streamed together' if together else 'held whole'}, {'overlapping' if meet else 'apart'}")
+            shape = "one view added into" if same else ("overlapping" if meet else "apart")
+            event(f"two writers {'streamed together' if together else 'held whole'}, {shape}")
 
     if case["backed"]:
         got = einsums.create_zero_tensor("chk", c_dims, dtype=dtype)

@@ -1135,6 +1135,96 @@ TEST_CASE("SlabStreaming streams two boxes of one write-backed tensor, each from
     check_close(got_co, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", u, d));
 }
 
+TEST_CASE("SlabStreaming streams a box several statements fill in turn beside another box of the tensor",
+          "[ComputeGraph][Pass][SlabStreaming]") {
+    FreeRuns const free_runs;
+    // The robust density fit writes each block of F with three statements into one view: the fit
+    // overwrites it, and two corrections add into it. Their box is one box, filled in turn; counted
+    // as three boxes that meet, it held F whole. A block AxisTiling cuts into a loop and a remainder
+    // is walked by two loops, whose slices declare the part each walks rather than the whole box;
+    // declaring the box, the two loops looked like two writers of one box and held F whole too.
+    constexpr std::size_t o    = 2;
+    constexpr std::size_t nobs = 1;
+    constexpr std::size_t nri  = 8;
+    constexpr std::size_t ncab = nri - nobs;
+    constexpr std::size_t ns   = 3;
+    WriteStore            store("F");
+    auto const            t  = filled("T", {o, nobs, o, ns}, 3U);
+    auto const            c1 = filled("C1", {ns, ncab}, 7U);
+    auto const            c2 = filled("C2", {ns, ncab}, 9U);
+    auto const            c3 = filled("C3", {ns, ncab}, 11U);
+    auto const            u  = filled("U", {o, ncab, o, ns}, 5U);
+    auto const            d  = filled("D", {ns, nobs}, 13U);
+
+    cg::Graph graph("filled in turn");
+    {
+        auto &f = graph.declare_runtime_tensor<double>("F", {o, o, nri, nri});
+        graph.annotate_backing(f, store.backing());
+        auto const             whole = cg::ViewAxis::full();
+        cg::CaptureGuard const guard(graph);
+        auto                  &oc = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(0, nobs), cg::ViewAxis::range(nobs, nri)});
+        auto                  &co = cg::view_runtime(f, {whole, whole, cg::ViewAxis::range(nobs, nri), cg::ViewAxis::range(0, nobs)});
+        cg::einsum("a,c,b,d <- a,b,c,s ; s,d", 0.0, &oc, 1.0, t, c1);
+        cg::einsum("a,c,b,d <- a,b,c,s ; s,d", 1.0, &oc, 1.0, t, c2);
+        cg::einsum("a,c,b,d <- a,b,c,s ; s,d", 1.0, &oc, -1.0, t, c3);
+        cg::einsum("a,c,b,d <- a,b,c,s ; s,d", 0.0, &co, 1.0, u, d);
+    }
+    REQUIRE(graph.verify().empty());
+
+    // Two of the seven cabs columns at a time: a loop of three blocks and a remainder of one.
+    auto tiling = std::make_shared<cg::passes::AxisTiling>();
+    tiling->set_memory_cap(static_cast<std::int64_t>(o * o * nobs * 2 * sizeof(double)));
+    auto slabs = std::make_shared<cg::passes::SlabStreaming>();
+    slabs->set_slab_budget(static_cast<std::int64_t>(o * o * nobs * 2 * sizeof(double)));
+    cg::PassManager manager;
+    manager.add(tiling);
+    manager.add(slabs);
+    manager.add(std::make_shared<cg::passes::Materialization>());
+    graph.apply(manager);
+    std::string const said = fmt::format("{}", fmt::join(slabs->explain(), " | "));
+    INFO(fmt::format("tiling: {} || slabs: {}", fmt::join(tiling->explain(), " | "), said));
+    CHECK(tiling->num_tiled() == 2);
+    CHECK(said.find("boxes that cannot meet") != std::string::npos);
+    CHECK(graph.verify().empty());
+
+    graph.execute();
+    // No write covers F whole, and together the writes cover both boxes once and nothing else.
+    std::vector<int> covered(o * o * nri * nri, 0);
+    for (auto const &ranges : store.writes) {
+        REQUIRE(ranges.size() == 4);
+        CHECK_FALSE((ranges[2] == std::pair<std::size_t, std::size_t>{0, nri} && ranges[3] == std::pair<std::size_t, std::size_t>{0, nri}));
+        store.walk(ranges, [&](std::size_t, std::size_t offset) { ++covered[offset]; });
+    }
+    auto const stored = store.stored();
+    auto const at     = [&](std::size_t a, std::size_t b, std::size_t p, std::size_t q) {
+        return stored.data()[a + (b * o) + (p * o * o) + (q * o * o * nri)];
+    };
+    RuntimeTensor<double> got_oc("oc", {o, o, nobs, ncab});
+    RuntimeTensor<double> got_co("co", {o, o, ncab, nobs});
+    for (std::size_t a = 0; a < o; ++a) {
+        for (std::size_t b = 0; b < o; ++b) {
+            for (std::size_t p = 0; p < nri; ++p) {
+                for (std::size_t q = 0; q < nri; ++q) {
+                    bool const in_oc = p < nobs && q >= nobs;
+                    bool const in_co = p >= nobs && q < nobs;
+                    CHECK(covered[a + (b * o) + (p * o * o) + (q * o * o * nri)] == ((in_oc || in_co) ? 1 : 0));
+                    if (in_oc) {
+                        got_oc.data()[a + (b * o) + (p * o * o) + ((q - nobs) * o * o * nobs)] = at(a, b, p, q);
+                    } else if (in_co) {
+                        got_co.data()[a + (b * o) + ((p - nobs) * o * o) + (q * o * o * ncab)] = at(a, b, p, q);
+                    } else {
+                        CHECK(std::isnan(at(a, b, p, q)));
+                    }
+                }
+            }
+        }
+    }
+    auto const fit = testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", t, c1);
+    auto const add = testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", 1.0, fit, 1.0, t, c2);
+    check_close(got_oc, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", 1.0, add, -1.0, t, c3));
+    check_close(got_co, testing::reference_einsum("a,c,b,d <- a,b,c,s ; s,d", u, d));
+}
+
 TEST_CASE("A reader outside the loop that writes a box reads the tensor back from its storage", "[ComputeGraph][Pass][SlabStreaming]") {
     FreeRuns const free_runs;
     // F[i,j] (a box of it) = A[i,k] B[k,j], then r[i] = sum_j F[i,j] W[i,j] reads F whole. AxisTiling
