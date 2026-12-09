@@ -39,6 +39,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <Einsums/Testing.hpp>
@@ -1533,6 +1534,69 @@ TEST_CASE("AxisTiling derives its cap from the memory budget by default", "[Comp
     CHECK(tiling->largest_before() == whole_bytes);
     CHECK(tiling->largest_after() <= whole_bytes / 2);
     CHECK(loop_body(graph) != nullptr);
+}
+
+TEST_CASE("AxisTiling plans against the budget of the pipeline running it", "[ComputeGraph][Pass][AxisTiling]") {
+    // The option's budget fits the program; a pipeline naming half an intermediate less than the
+    // program's peak has to stream something. Each pipeline plans against its own, on its own
+    // thread, and the option is left as it was.
+    Budget const      roomy(program_bytes + 4096);
+    std::string const option_before{config::get(option::MaxMemory)};
+    std::string const tight = std::to_string(peak_bytes - (whole_bytes / 2)) + "b";
+
+    auto const plan = [&](bool named, cg::Graph &graph) {
+        auto            tiling = std::make_shared<cg::passes::AxisTiling>();
+        cg::PassManager manager;
+        manager.add(tiling);
+        if (named) {
+            manager.set_max_memory(tight);
+        }
+        manager.run(graph);
+        return tiling;
+    };
+
+    SECTION("one pipeline") {
+        Problem   problem;
+        cg::Graph graph("mp2 full axis");
+        capture(graph, problem);
+        auto const tiling = plan(true, graph);
+        REQUIRE(tiling->num_tiled() >= 1);
+        CHECK(tiling->largest_after() <= whole_bytes / 2);
+        CHECK(graph.planned_memory_budget() == std::optional<std::size_t>{peak_bytes - (whole_bytes / 2)});
+        CHECK(std::string{config::get(option::MaxMemory)} == option_before);
+
+        // A later pipeline that names none plans against the option, and the graph says so.
+        Problem   again;
+        cg::Graph other("mp2 full axis");
+        capture(other, again);
+        CHECK(plan(false, other)->num_tiled() == 0);
+        CHECK_FALSE(other.planned_memory_budget().has_value());
+    }
+
+    SECTION("two pipelines on two threads at once") {
+        Problem                                 first_problem;
+        Problem                                 second_problem;
+        cg::Graph                               first("mp2 full axis");
+        cg::Graph                               second("mp2 full axis");
+        std::shared_ptr<cg::passes::AxisTiling> named;
+        std::shared_ptr<cg::passes::AxisTiling> unnamed;
+        capture(first, first_problem);
+        capture(second, second_problem);
+        std::thread a([&] { named = plan(true, first); });
+        std::thread b([&] { unnamed = plan(false, second); });
+        a.join();
+        b.join();
+        CHECK(named->num_tiled() >= 1);
+        CHECK(unnamed->num_tiled() == 0);
+    }
+}
+
+TEST_CASE("PassManager refuses a max_memory that is not a size", "[ComputeGraph][Pass][AxisTiling]") {
+    cg::PassManager manager;
+    CHECK_FALSE(manager.max_memory().has_value());
+    manager.set_max_memory("2kb");
+    CHECK(manager.max_memory() == std::optional<std::size_t>{2048});
+    CHECK_THROWS_AS(manager.set_max_memory("lots"), std::runtime_error);
 }
 
 TEST_CASE("AxisTiling leaves a program that fits the memory budget as captured", "[ComputeGraph][Pass][AxisTiling]") {

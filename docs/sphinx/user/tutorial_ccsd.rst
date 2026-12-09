@@ -273,6 +273,7 @@ Tell the program how much memory it has:
    :end-before: # [doc:budget-end]
 
 The runtime reads the budget when it starts, so it is set before ``einsums`` is imported; :option:`--einsums:max-memory` on the command line or ``EINSUMS_MAX_MEMORY`` in the environment do the same.
+To give one graph a budget of its own instead, plan it with ``cg.default_pass_manager(max_memory=...)``.
 The capture is stage 4's, unchanged, and the report says what changed:
 
 .. code-block:: text

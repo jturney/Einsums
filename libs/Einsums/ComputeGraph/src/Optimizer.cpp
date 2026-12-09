@@ -62,6 +62,7 @@
 #include <Einsums/GPU/Platform.hpp>
 #include <Einsums/Logging.hpp>
 #include <Einsums/Profile.hpp>
+#include <Einsums/StringUtil/MemoryString.hpp>
 
 #include <algorithm>
 #include <array>
@@ -650,8 +651,18 @@ bool run_pass_tree(OptimizerPass &pass, Graph &graph) {
     return modified;
 }
 
+void PassManager::set_max_memory(std::string const &bytes) {
+    _max_memory = string_util::memory_string(bytes);
+}
+
 bool PassManager::run(Graph &graph) {
     WAGGLE_ZONE("PassManager::run({})", graph.name());
+
+    // Every pass reads the budget through passes::detail::memory_budget, which takes this
+    // pipeline's while it runs. A pipeline naming none keeps the one it runs inside, and the graph
+    // records what it was planned against, so a replay is held to that.
+    passes::detail::ScopedMemoryBudget const budget(_max_memory);
+    graph.set_planned_memory_budget(passes::detail::pipeline_memory_budget);
 
     // What a tensor declares about its symmetry is read now, not only when it was registered.
     graph.refresh_declared_symmetry();

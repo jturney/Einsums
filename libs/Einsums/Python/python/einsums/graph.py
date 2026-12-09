@@ -103,16 +103,35 @@ def __getattr__(name):
     return attr
 
 
-def default_pass_manager():
+def default_pass_manager(max_memory=None):
     """Return a fresh PassManager pre-loaded with the canonical pass list.
 
     Mirrors the C++ ``cg::PassManager::create_default()`` helper. The
     binding can't expose the static factory directly because PassManager
     holds a vector of non-copyable unique_ptrs, so we construct an empty
     one and call ``populate_default()`` in-place.
+
+    Parameters
+    ----------
+    max_memory : int or str, optional
+        The memory budget this pipeline plans against, in place of
+        ``einsums.rc.max_memory``: bytes as an int, or a size as the option
+        takes it (``"4GB"``, ``"512mb"``). Every budget-derived decision of
+        its passes uses it, and the graph's replays are held to it
+        (``Graph.planned_memory_budget()``, ``RunMetrics.budget_bytes``).
+        ``None``, the default, plans against the option; ``0`` plans with
+        no budget.
     """
     pm = _core().PassManager()
     pm.populate_default()
+    if max_memory is not None:
+        if isinstance(max_memory, bool) or not isinstance(max_memory, (int, str)):
+            raise TypeError(f"max_memory must be bytes as an int or a size string, not {type(max_memory).__name__}")
+        if isinstance(max_memory, int):
+            if max_memory < 0:
+                raise ValueError(f"max_memory must not be negative, got {max_memory}")
+            max_memory = f"{max_memory}b"
+        pm.set_max_memory(max_memory)
     return pm
 
 

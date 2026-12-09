@@ -127,6 +127,63 @@ def test_last_run_counts_the_intermediates_the_graph_holds():
         assert g.last_run().peak_bytes == 8 * 8 * 8
 
 
+def _wide_product():
+    """X = A B, then out = X y, where X (64 x 64) is the only large tensor."""
+    A = _filled("A", (64, 4), 0.5)
+    B = _filled("B", (4, 64), 0.25)
+    y = _filled("y", (64,), 1.0)
+    out = einsums.create_zero_tensor("out", [64], dtype="float64")
+    g = cg.Graph("wide")
+    X = g.declare_tensor("X", [64, 64], intermediate=True)
+    with cg.capture(g):
+        einsums.einsum("ij <- ik ; kj", X, A, B)
+        einsums.einsum("i <- ij ; j", out, X, y)
+    expected = (np.asarray(A) @ np.asarray(B)) @ np.asarray(y)
+    return g, out, expected
+
+
+def test_a_pipeline_plans_against_its_own_max_memory():
+    # The option's budget is the machine's, which X fits. A pipeline given a budget X does not
+    # fit slices it, and the replay is held to that budget, not the option's.
+    whole = 64 * 64 * 8
+    budget = 20000
+
+    g, out, expected = _wide_product()
+    g.apply(cg.default_pass_manager())
+    g.execute()
+    assert g.planned_memory_budget() is None
+    assert g.last_run().peak_bytes == whole
+    assert g.last_run().budget_bytes > budget
+    np.testing.assert_allclose(np.asarray(out), expected)
+
+    g, out, expected = _wide_product()
+    pm = cg.default_pass_manager(max_memory=budget)
+    assert pm.max_memory() == budget
+    g.apply(pm)
+    g.execute()
+    assert g.planned_memory_budget() == budget
+    assert g.last_run().budget_bytes == budget
+    assert g.last_run().peak_bytes < whole
+    assert g.last_run().peak_bytes + g.last_run().resident_bytes <= budget
+    np.testing.assert_allclose(np.asarray(out), expected)
+    # The option itself is left alone.
+    assert cg.default_pass_manager().max_memory() is None
+
+
+def test_max_memory_takes_a_size_string_or_bytes():
+    assert cg.default_pass_manager(max_memory="4GB").max_memory() == 4 * 1024**3
+    assert cg.default_pass_manager(max_memory="512mb").max_memory() == 512 * 1024**2
+    assert cg.default_pass_manager(max_memory=0).max_memory() == 0
+    with pytest.raises(TypeError):
+        cg.default_pass_manager(max_memory=1.5)
+    with pytest.raises(TypeError):
+        cg.default_pass_manager(max_memory=True)
+    with pytest.raises(ValueError):
+        cg.default_pass_manager(max_memory=-1)
+    with pytest.raises(RuntimeError):
+        cg.default_pass_manager(max_memory="lots")
+
+
 def test_an_event_log_hears_the_replay_and_writes_a_chrome_trace(tmp_path):
     import json
 

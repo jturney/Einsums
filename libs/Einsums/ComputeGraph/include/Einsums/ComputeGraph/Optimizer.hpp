@@ -1076,6 +1076,29 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
     }
 
     /**
+     * @brief Plan this pipeline against its own memory budget instead of --einsums:max-memory.
+     *
+     * Every budget-derived decision of the passes this pipeline runs uses it: what AxisTiling
+     * slices, what SlabStreaming reads in blocks, and how MemoryPlanning places intermediates.
+     * The graph records it (@ref Graph::planned_memory_budget), and its replays are held to it,
+     * so the warning that a replay held more than its budget, and @ref RunMetrics::budget_bytes,
+     * use it too. Like @ref set_optimizer_budget it is a statement about this pipeline: another
+     * planned at the same time, on another thread, keeps its own, and the option is left alone.
+     *
+     * @param[in] bytes A size as --einsums:max-memory takes it ("4GB", "512mb", "1024b"); "0" plans with no budget.
+     * @throws std::runtime_error If @p bytes is not a size.
+     * @versionadded{2.0.0}
+     */
+    APIARY_EXPOSE void set_max_memory(std::string const &bytes);
+
+    /**
+     * @brief The memory budget this pipeline plans against, set by @ref set_max_memory.
+     * @return Its bytes (0 for none), or empty when the pipeline plans against --einsums:max-memory.
+     * @versionadded{2.0.0}
+     */
+    APIARY_EXPOSE [[nodiscard]] std::optional<std::size_t> max_memory() const noexcept { return _max_memory; }
+
+    /**
      * @brief Run all passes in order on the given graph.
      *
      * @param[in,out] graph The graph to optimize.
@@ -1346,6 +1369,9 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
     /// ``true`` is on and overriding ``einsums:pass:disable``. Ordered rather than
     /// hashed so the report is the same on every run.
     std::map<std::string, bool> _switches;
+
+    /// The budget @ref set_max_memory gave; empty plans against --einsums:max-memory.
+    std::optional<std::size_t> _max_memory;
 
     /// What the last @ref run skipped, and which switch names matched nothing.
     /// Written by ``run()``, read by @ref explain, which is const.

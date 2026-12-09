@@ -22,11 +22,43 @@
 #include <Einsums/StringUtil/MemoryString.hpp>
 
 #include <cstddef>
+#include <optional>
 
 EINSUMS_NAMESPACE_BEGIN(compute_graph::passes::detail)
 
-/// @brief The memory budget, @c --einsums:max-memory, in bytes; zero when there is none.
+/// @brief The budget of the pass pipeline running on this thread, when it named one
+///        (PassManager::set_max_memory); see @ref ScopedMemoryBudget.
+inline thread_local std::optional<std::size_t> pipeline_memory_budget;
+
+/// @brief Installs a pipeline's budget for the passes it runs, and restores the enclosing one on
+///        the way out.
+///
+/// Thread-local, so two pipelines planning on two threads each see their own; a pipeline runs its
+/// passes on the thread that runs it. A pipeline that names no budget leaves the enclosing one, so
+/// a pass running a pipeline of its own plans against the budget it was given.
+class ScopedMemoryBudget {
+  public:
+    explicit ScopedMemoryBudget(std::optional<std::size_t> bytes) : _previous(pipeline_memory_budget) {
+        if (bytes.has_value()) {
+            pipeline_memory_budget = bytes;
+        }
+    }
+    ScopedMemoryBudget(ScopedMemoryBudget const &)            = delete;
+    ScopedMemoryBudget &operator=(ScopedMemoryBudget const &) = delete;
+    ScopedMemoryBudget(ScopedMemoryBudget &&)                 = delete;
+    ScopedMemoryBudget &operator=(ScopedMemoryBudget &&)      = delete;
+    ~ScopedMemoryBudget() { pipeline_memory_budget = _previous; }
+
+  private:
+    std::optional<std::size_t> _previous;
+};
+
+/// @brief The memory budget the passes plan against, in bytes; zero when there is none. The running
+///        pipeline's when it named one, @c --einsums:max-memory otherwise.
 [[nodiscard]] inline std::size_t memory_budget() {
+    if (pipeline_memory_budget.has_value()) {
+        return *pipeline_memory_budget;
+    }
     return string_util::memory_string(config::get(option::MaxMemory));
 }
 

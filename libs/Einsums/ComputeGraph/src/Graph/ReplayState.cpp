@@ -142,21 +142,25 @@ void ReplayState::end_run_metrics(Graph const &graph, double wall_ms, std::uint6
     _last_resident_bytes = resident_bytes(graph, tree_stamp);
     _last_run_valid      = false;
 
-    // The passes plan against --einsums:max-memory, and a plan that cannot meet it is noted only in
-    // the pass report. The budget bounds the program, so the replay's own count is set beside what
-    // it held throughout, the caller's tensors among them, and a sum over the budget is a budget
-    // missed whatever any pass believed; said once per graph, where a caller sees it.
+    // The passes plan against the budget, and a plan that cannot meet it is noted only in the pass
+    // report. The budget bounds the program, so the replay's own count is set beside what it held
+    // throughout, the caller's tensors among them, and a sum over the budget is a budget missed
+    // whatever any pass believed; said once per graph and plan, where a caller sees it.
+    std::size_t const budget = memory_budget();
+    _last_budget_bytes       = budget;
     std::uint64_t const held = _last_peak_bytes + _last_resident_bytes;
-    if (!_warned_over_budget && held > 0) {
-        std::size_t const budget = string_util::memory_string(config::get(option::MaxMemory));
-        if (budget != 0 && held > budget) {
-            _warned_over_budget = true;
-            EINSUMS_LOG_ERROR("graph '{}': a replay held {} bytes at its peak, {} of graph-managed tensors and {} resident throughout, "
-                              "over --einsums:max-memory of {} bytes; the optimizer could not fit the program to the budget "
-                              "(--einsums:pass:verbosity 3 reports why)",
-                              graph.name(), held, _last_peak_bytes, _last_resident_bytes, budget);
-        }
+    if (!_warned_over_budget && held > 0 && budget != 0 && held > budget) {
+        _warned_over_budget = true;
+        EINSUMS_LOG_ERROR("graph '{}': a replay held {} bytes at its peak, {} of graph-managed tensors and {} resident throughout, "
+                          "over {} of {} bytes; the optimizer could not fit the program to the budget "
+                          "(--einsums:pass:verbosity 3 reports why)",
+                          graph.name(), held, _last_peak_bytes, _last_resident_bytes,
+                          _planned_budget.has_value() ? "the max_memory its passes planned against" : "--einsums:max-memory", budget);
     }
+}
+
+std::size_t ReplayState::memory_budget() const {
+    return _planned_budget.has_value() ? *_planned_budget : string_util::memory_string(config::get(option::MaxMemory));
 }
 
 std::uint64_t ReplayState::resident_bytes(Graph const &graph, std::uint64_t tree_stamp) const {
@@ -250,6 +254,7 @@ RunMetrics const &ReplayState::last_run(Graph const &graph) const {
     out.peak_bytes     = _last_peak_bytes;
     out.arena_bytes    = _last_arena_bytes;
     out.resident_bytes = _last_resident_bytes;
+    out.budget_bytes   = _last_budget_bytes;
     std::map<std::pair<Graph const *, NodeId>, std::size_t> index;
     for (auto const &sample : _last_samples) {
         Graph const &owner        = sample.graph != nullptr ? *sample.graph : graph;

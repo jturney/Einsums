@@ -1036,6 +1036,15 @@ tensor freed after its last use. MemoryPlanning declines its arena where, counte
 as a replay counts it, the arena would hold the program over
 ``--einsums:max-memory`` and the program without it holds less.
 
+One pipeline can plan against a budget of its own, leaving the option alone:
+``cg.default_pass_manager(max_memory="4GB")`` (bytes as an int, or a size as
+the option takes it) in Python, ``PassManager::set_max_memory`` in C++. Every
+budget-derived decision of that pipeline's passes uses it, the graph records it
+as ``planned_memory_budget()``, and the graph's replays are held to it: the
+missed-budget error and ``last_run().budget_bytes`` name it in place of
+``--einsums:max-memory``. Two pipelines planning on two threads each keep their
+own.
+
 To hear a replay as it runs, attach an observer. ``cg.EventLog`` keeps every
 event: each node's start and end with its duration and thread, each read, write
 and publish of a backing with its bytes, and the replay's start and end.

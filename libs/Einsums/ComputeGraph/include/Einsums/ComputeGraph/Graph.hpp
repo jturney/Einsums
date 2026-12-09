@@ -524,8 +524,23 @@ class EINSUMS_EXPORT ReplayState {
     void contribute_run_samples(Graph const *self);
 
     /// Record the outermost replay of @p graph, which took @p wall_ms, and say once if it held
-    /// more than --einsums:max-memory.
+    /// more than its memory budget (@ref memory_budget).
     void end_run_metrics(Graph const &graph, double wall_ms, std::uint64_t tree_stamp);
+
+    /// Record the budget the last pass pipeline planned against, empty when it named none.
+    /// A new budget is a new plan, which the over-budget warning reports afresh.
+    void set_planned_budget(std::optional<std::size_t> bytes) {
+        if (bytes != _planned_budget) {
+            _warned_over_budget = false;
+        }
+        _planned_budget = bytes;
+    }
+
+    /// The budget the last pass pipeline planned against, empty when it named none.
+    [[nodiscard]] std::optional<std::size_t> planned_budget() const noexcept { return _planned_budget; }
+
+    /// The budget a replay is held to: the planned one, --einsums:max-memory without one.
+    [[nodiscard]] std::size_t memory_budget() const;
 
     /// The bytes @p graph's tree holds outside the tensors its lifecycle nodes manage.
     [[nodiscard]] std::uint64_t resident_bytes(Graph const &graph, std::uint64_t tree_stamp) const;
@@ -610,10 +625,12 @@ class EINSUMS_EXPORT ReplayState {
     std::uint64_t           _last_peak_bytes{0};
     std::uint64_t           _last_resident_bytes{0};
     std::uint64_t           _last_arena_bytes{0};
-    /// Whether a replay's peak has been reported over --einsums:max-memory; once per graph.
-    bool               _warned_over_budget{false};
-    mutable RunMetrics _last_run;
-    mutable bool       _last_run_valid{true};
+    /// Whether a replay's peak has been reported over its budget; once per graph and plan.
+    bool                       _warned_over_budget{false};
+    std::optional<std::size_t> _planned_budget;
+    std::uint64_t              _last_budget_bytes{0};
+    mutable RunMetrics         _last_run;
+    mutable bool               _last_run_valid{true};
 
     /// Executor plain execute() delegates to; nullptr means the built-in sequential path.
     /// Loop bodies replay through this.
@@ -2200,6 +2217,20 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
      * @versionadded{2.0.0}
      */
     APIARY_EXPOSE [[nodiscard]] RunMetrics const &last_run() const;
+
+    /**
+     * @brief The memory budget the last pass pipeline run on this graph planned against.
+     * @return Its bytes (0 for none) when the pipeline named one with
+     *         @ref PassManager::set_max_memory; empty when it planned against --einsums:max-memory.
+     *
+     * A replay is held to this budget, or to --einsums:max-memory when it is empty: the warning
+     * that a replay held more than its budget, and @ref RunMetrics::budget_bytes, use it.
+     * @versionadded{2.0.0}
+     */
+    APIARY_EXPOSE [[nodiscard]] std::optional<std::size_t> planned_memory_budget() const noexcept { return _replay.planned_budget(); }
+
+    /// Record the budget a pass pipeline planned this graph against; PassManager::run calls it.
+    void set_planned_memory_budget(std::optional<std::size_t> bytes) { _replay.set_planned_budget(bytes); }
 
     /**
      * @brief The bytes a replay holds from its start to its end that no lifecycle node of it

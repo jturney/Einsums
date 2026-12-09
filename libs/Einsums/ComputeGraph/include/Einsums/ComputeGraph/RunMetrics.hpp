@@ -98,6 +98,10 @@ struct APIARY_EXPOSE APIARY_MODULE("graph") RunMetrics {
     /// tensors and any intermediate given storage outside a lifecycle node (@ref
     /// Graph::resident_bytes). The program held @ref peak_bytes plus this at its peak.
     APIARY_EXPOSE APIARY_READONLY std::uint64_t resident_bytes{0};
+    /// The memory budget the replay is held to, in bytes, 0 for none: the one the graph's pass
+    /// pipeline planned against (@ref Graph::planned_memory_budget), or --einsums:max-memory when
+    /// that pipeline named none. @ref peak_bytes plus @ref resident_bytes over it is a budget missed.
+    APIARY_EXPOSE APIARY_READONLY std::uint64_t budget_bytes{0};
 };
 
 EINSUMS_NAMESPACE_END(compute_graph)
