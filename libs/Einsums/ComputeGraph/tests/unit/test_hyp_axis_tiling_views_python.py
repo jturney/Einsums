@@ -11,13 +11,14 @@ shape: a contraction of one to three output letters and up to two summed ones, s
 operands, written through a box of a padded tensor at a drawn offset, with either operand read
 through a box of its own. The output tensor is held in memory, where the elements outside the box
 must keep their values, or backed by a write-only file, where SlabStreaming then writes the slices
-the loop computes. The cap is under the box, so the pass has to slice it to fit.
+the loop computes, or by a file it updates, where the elements no box writes keep the value the file
+held. The cap is under the box, so the pass has to slice it to fit.
 
 A second statement may write another box of the same tensor, either kept apart from the first along
 a drawn axis or placed anywhere, where it may overlap it; SlabStreaming streams the two together only
 when their boxes cannot meet. Or it adds into the same view the first one wrote, as the terms of a
 robust density fit add into one block, which fills one box. A reader of the whole tensor may follow the writes, and then reads
-what the storage holds once both are done.
+what the storage holds once both are done; one may come before them, and reads what it held before.
 
 A slice that ignores the box's offset lands on the wrong elements, which the comparison with numpy
 over the box and the check of the elements around it both see.
@@ -97,20 +98,23 @@ def _case(draw):
     pad_b = pads(len(b_idx)) if draw(st.booleans()) else None
     box_b = box(pad_b) if pad_b is not None else None
 
-    backed = draw(st.booleans())
+    backing = draw(st.sampled_from(["memory", "write", "update"]))
     # A write-backed tensor is produced, not updated: its box is overwritten.
-    c_pf = 0.0 if backed else draw(st.sampled_from([0.0, 0.5]))
+    produced = backing == "write"
+    c_pf = 0.0 if produced else draw(st.sampled_from([0.0, 0.5]))
     # Into the same view, the second statement adds to what the first wrote.
-    c_pf2 = 1.0 if second == "same" else (0.0 if backed else draw(st.sampled_from([0.0, 0.5])))
+    c_pf2 = 1.0 if second == "same" else (0.0 if produced else draw(st.sampled_from([0.0, 0.5])))
     ab_pf = draw(st.sampled_from([1.0, -2.0]))
     ab_pf2 = draw(st.sampled_from([0.5, -1.0]))
     read_after = draw(st.booleans())
+    # Before the writes, a tensor holds a value only in memory or in a file it updates.
+    read_before = not produced and draw(st.booleans())
     # The cap is a fraction of the box, so the box does not fit it whole.
     divide = draw(st.integers(2, 6))
     seed = draw(st.integers(0, 2**31 - 1))
     return dict(dtype=dtype, a_idx=list(a_idx), b_idx=list(b_idx), c_idx=list(c_idx), extent=extent, pad_a=pad_a, box_a=box_a,
-                pad_b=pad_b, box_b=box_b, pad_c=pad_c, box_c=box_c, second=second, box_c2=box_c2, backed=backed, c_pf=c_pf,
-                c_pf2=c_pf2, ab_pf=ab_pf, ab_pf2=ab_pf2, read_after=read_after, divide=divide, seed=seed)
+                pad_b=pad_b, box_b=box_b, pad_c=pad_c, box_c=box_c, second=second, box_c2=box_c2, backing=backing, c_pf=c_pf,
+                c_pf2=c_pf2, ab_pf=ab_pf, ab_pf2=ab_pf2, read_after=read_after, read_before=read_before, divide=divide, seed=seed)
 
 
 def _random(rng, shape, dtype):
@@ -153,20 +157,29 @@ def test_tiling_through_constant_views_matches_numpy(case):
 
     g = cg.Graph(f"tiling_views{next(_ctr)}")
     a_t, b_t = _tensor("A", a_parent, dtype), _tensor("B", b_parent, dtype)
-    if case["backed"]:
+    backed = case["backing"] != "memory"
+    if case["backing"] == "write":
         path = os.path.join(tempfile.mkdtemp(), "F.etn")
         c_t = g.declare_tensor("F", c_dims, dtype=dtype, backing=einsums.io.etn(path, "F", write=True))
         c0 = np.zeros(c_dims, dtype=dtype)
+    elif case["backing"] == "update":
+        path = os.path.join(tempfile.mkdtemp(), "F.etn")
+        c0 = _random(rng, c_dims, dtype)
+        einsums.io.write(path, "F", _tensor("F0", c0, dtype))
+        c_t = g.declare_tensor("F", backing=einsums.io.etn(path, "F", update=True))
     else:
         c0 = _random(rng, c_dims, dtype)
         c_t = _tensor("F", c0, dtype)
 
     ones = _tensor("ONES", np.ones(c_dims, dtype=dtype), dtype)
     r_t = einsums.create_zero_tensor("R", [c_dims[0]], dtype=dtype)
+    r0_t = einsums.create_zero_tensor("R0", [c_dims[0]], dtype=dtype)
 
     spec = f"{','.join(c_idx)} <- {','.join(a_idx)} ; {','.join(b_idx)}"
     read_spec = f"{c_idx[0]} <- {','.join(c_idx)} ; {','.join(c_idx)}"
     with cg.capture(g):
+        if case["read_before"]:
+            einsums.einsum(read_spec, r0_t, c_t, ones)
         a = a_t if a_ranges is None else cg.view(a_t, a_ranges)
         b = b_t if b_ranges is None else cg.view(b_t, b_ranges)
         first = cg.view(c_t, c_ranges)
@@ -185,7 +198,7 @@ def test_tiling_through_constant_views_matches_numpy(case):
     tiling.set_memory_cap(cap)
     pm = cg.PassManager()
     pm.add(tiling)
-    if case["backed"]:
+    if backed:
         slabs = cg.SlabStreaming()
         slabs.set_slab_budget(cap)
         pm.add(slabs)
@@ -194,7 +207,7 @@ def test_tiling_through_constant_views_matches_numpy(case):
     g.execute()
 
     viewed_inputs = (a_ranges is not None) + (b_ranges is not None)
-    where = "write-backed" if case["backed"] else "in memory"
+    where = {"memory": "in memory", "write": "write-backed", "update": "update-backed"}[case["backing"]]
     if tiling.num_tiled:
         event(f"tiled, output {where}, {viewed_inputs} input(s) viewed")
     else:
@@ -207,11 +220,11 @@ def test_tiling_through_constant_views_matches_numpy(case):
         # Two views whose boxes meet are never streamed together; one view two statements add
         # into is one box, and may be.
         assert same or not (together and meet), pm.explain()
-        if case["backed"]:
+        if backed:
             shape = "one view added into" if same else ("overlapping" if meet else "apart")
-            event(f"two writers {'streamed together' if together else 'held whole'}, {shape}")
+            event(f"two writers {'streamed together' if together else 'held whole'}, {shape}, {where}")
 
-    if case["backed"]:
+    if backed:
         got = einsums.create_zero_tensor("chk", c_dims, dtype=dtype)
         einsums.io.read(path, "F", got)
         got = np.asarray(got)
@@ -224,6 +237,19 @@ def test_tiling_through_constant_views_matches_numpy(case):
     if c2_ranges is not None:
         want[window(c2_ranges)] = case["c_pf2"] * want[window(c2_ranges)] + case["ab_pf2"] * product
     assert_close(got, want, dtype=dtype)
+    if case["backing"] == "update":
+        streamed = "writes 'F' a box at a time" in pm.explain()
+        event(f"update-backed {'streamed' if streamed else 'held whole'}")
+        # The storage holds the value the replay started from until the replay ends, so a box is
+        # never streamed into it when the tensor is read after it is written.
+        assert not (streamed and case["read_after"]), pm.explain()
+        assert list(einsums.io.TensorFile(path).tensor_names()) == ["F"]
+    if case["read_before"]:
+        letters = "".join(c_idx)
+        rtol, atol = tolerance_for(dtype)
+        scale = np.einsum(f"{letters}->{c_idx[0]}", np.abs(c0).astype(np.float64))
+        gap = np.abs(np.asarray(r0_t).astype(np.complex128) - np.einsum(f"{letters}->{c_idx[0]}", c0.astype(np.complex128)))
+        assert np.all(gap <= atol + rtol * scale), (gap, scale)
     if case["read_after"]:
         # A sum over the tensor, whose two boxes may cancel (the second box can be the first one's
         # negative), so it is held to the size of what it adds rather than to its own.

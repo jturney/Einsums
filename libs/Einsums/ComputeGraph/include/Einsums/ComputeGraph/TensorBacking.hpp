@@ -120,7 +120,9 @@ struct APIARY_EXPOSE APIARY_MODULE("graph") TensorBacking {
     /// Whether the graph also reads the value the storage holds when a replay starts: an UPDATE
     /// backing, set with @ref write. @ref read_slab reads that value, @ref write_slab writes the
     /// next one beside it, and @ref publish makes the next one current once the replay has made
-    /// every access. A crash before the publish leaves the storage holding the previous value.
+    /// every access. An element no write of a replay reaches keeps the value it started from, so a
+    /// graph may write only boxes of the tensor. A crash before the publish leaves the storage
+    /// holding the previous value.
     APIARY_EXPOSE APIARY_READONLY bool update{false};
 
     /// Makes what @ref write_slab wrote the value @ref read_slab reads, in one step that survives a

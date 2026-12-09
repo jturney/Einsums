@@ -696,6 +696,14 @@ update backing a graph has on one file is published in that same commit. A read
 before the first write of the tensor sees the value the replay started from and
 may be streamed from the file; a read after it sees the new value, in memory.
 
+A graph may write only part of an update-backed tensor, as an integral stage run
+one graph per block does: each graph writes its blocks through views, and every
+element it does not write keeps its value. ``SlabStreaming`` streams those
+blocks into the file a box at a time, as it does for a write backing, when
+nothing reads the tensor after its first write; the file starts the new value as
+a copy of the old one, so the tensor is never held whole. A tensor written whole,
+or read after a write, is held in memory and stored after its last writer.
+
 What a backing changes is where the tensor lives; when it is held whole is the
 ``SlabStreaming`` pass's decision, which runs after ``AxisTiling`` in the
 default pipeline. A backed tensor larger than its share of

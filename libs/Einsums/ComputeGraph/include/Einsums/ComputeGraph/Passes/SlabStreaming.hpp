@@ -120,8 +120,12 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) EINSUM
     static constexpr Reason OperandNotViewable{"slab-streaming.operand-not-viewable",
                                                "an operand cannot be viewed a block at a time, so the backed operand is loaded whole"};
     static constexpr Reason WriteUpdateBacked{"slab-streaming.write-update-backed",
-                                              "the tensor is update-backed, so it is computed in memory and stored after its last writer, "
-                                              "then published at the end of the replay"};
+                                              "the tensor is update-backed and written whole, so it is computed in memory and stored after "
+                                              "its last writer, then published at the end of the replay"};
+    static constexpr Reason UpdateReadAfterWrite{
+        "slab-streaming.update-read-after-write",
+        "the update-backed tensor is read after it is first written, and its storage holds the value the replay started from until "
+        "the replay ends, so it is computed in memory and stored after its last writer"};
     static constexpr Reason WriteFitsBudget{
         "slab-streaming.write-fits-budget",
         "the write-backed tensor fits its share of the budget, so it is computed in memory and stored after its last writer"};

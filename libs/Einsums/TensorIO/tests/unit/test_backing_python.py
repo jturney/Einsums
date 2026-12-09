@@ -337,6 +337,99 @@ def test_an_update_backed_tensor_carries_its_value_from_replay_to_replay(etn_pat
         assert list(einsums.io.TensorFile(etn_path).tensor_names()) == ["t"]
 
 
+def _box_streaming(g, budget):
+    stream = cg.SlabStreaming()
+    stream.set_slab_budget(budget)
+    pm = cg.PassManager()
+    pm.add(stream)
+    pm.add(cg.Materialization())
+    g.apply(pm)
+    return stream
+
+
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_an_update_backed_tensor_written_a_box_at_a_time_keeps_what_no_box_writes(etn_path, dtype):
+    # One graph of several writes only some blocks of a tensor another graph made, as an integral
+    # stage run one graph per AO block does. Each box streams into the storage, which starts the
+    # replay's new value as the old one, so the elements no box writes keep their value; held whole,
+    # the tensor moved in and out of memory in full on every replay.
+    t0 = _filled("t", (8, 6), dtype, 0.5)
+    einsums.io.write(etn_path, "t", t0)
+    A = _filled("A", (4, 4), dtype, 0.125)
+    B = _filled("B", (4, 4), dtype, 0.25)
+    C = _filled("C", (4, 3), dtype, 0.75)
+    r = einsums.create_zero_tensor("r", [4, 3], dtype=dtype)
+
+    g = cg.Graph("boxes")
+    t = g.declare_tensor("t", backing=einsums.io.etn(etn_path, "t", update=True))
+    with cg.capture(g):
+        # A read before the first write sees the value the replay started from.
+        einsums.einsum("ij <- ik ; kj", r, A, cg.view(t, [(4, 8), (3, 6)]))
+        einsums.einsum("ij <- ik ; kj", cg.view(t, [(0, 4), (0, 3)]), B, r)
+        einsums.einsum("ij <- ik ; kj", cg.view(t, [(4, 8), (0, 3)]), A, C)
+    stream = _box_streaming(g, 4 * 3 * np.dtype(dtype).itemsize)
+    assert g.verify() == []
+    assert any(d.code == "slab-streaming.writers-together" for d in stream.decisions), stream.explain()
+    assert sum(d.code == "slab-streaming.streamed-box" and "writes" in d.text for d in stream.decisions) == 2, stream.explain()
+
+    a, b, c = (np.asarray(x, copy=False) for x in (A, B, C))
+    expected = np.asarray(t0, copy=False).copy()
+    box = 4 * 3 * np.dtype(dtype).itemsize
+    for _ in range(3):
+        g.execute()
+        expected[:4, :3] = b @ (a @ expected[4:, 3:])
+        expected[4:, :3] = a @ c
+        assert_close(_read_back(etn_path, "t", (8, 6), dtype), expected, dtype=dtype)
+        assert list(einsums.io.TensorFile(etn_path).tensor_names()) == ["t"]
+        (run,) = [x for x in g.last_run().backings if x.tensor == "t"]
+        assert (run.writes, run.bytes_written, run.publishes) == (2, 2 * box, 1)
+
+
+def test_an_update_backed_tensor_read_after_a_box_is_written_is_held_whole(etn_path):
+    # The storage holds the value the replay started from until the replay ends, so a box streamed
+    # into it could not be read back there: a tensor read after its first write is held whole.
+    t0 = _filled("t", (8, 6), "float64", 0.5)
+    einsums.io.write(etn_path, "t", t0)
+    A = _filled("A", (4, 4), "float64", 0.125)
+    C = _filled("C", (4, 3), "float64", 0.75)
+    r = einsums.create_zero_tensor("r", [4, 3], dtype="float64")
+
+    g = cg.Graph("read_after")
+    t = g.declare_tensor("t", backing=einsums.io.etn(etn_path, "t", update=True))
+    with cg.capture(g):
+        einsums.einsum("ij <- ik ; kj", cg.view(t, [(0, 4), (0, 3)]), A, C)
+        einsums.einsum("ij <- ik ; kj", r, A, cg.view(t, [(0, 4), (0, 3)]))
+    stream = _box_streaming(g, 4 * 3 * 8)
+    assert any(d.code == "slab-streaming.update-read-after-write" for d in stream.decisions), stream.explain()
+    g.execute()
+    a, c = np.asarray(A, copy=False), np.asarray(C, copy=False)
+    expected = np.asarray(t0, copy=False).copy()
+    expected[:4, :3] = a @ c
+    assert_close(_read_back(etn_path, "t", (8, 6), "float64"), expected, dtype="float64")
+    assert_close(np.asarray(r, copy=False), a @ (a @ c), dtype="float64")
+
+
+def test_an_update_backing_removes_a_scratch_entry_a_crash_left_behind(etn_path):
+    # The scratch entry a crash left may hold part of a value; a box written into it would publish
+    # the rest of that value.
+    t0 = _filled("t", (8, 6), "float64", 0.5)
+    einsums.io.write(etn_path, "t", t0)
+    einsums.io.write(etn_path, "t.next", _filled("stale", (8, 6), "float64", 99.0))
+    A = _filled("A", (4, 4), "float64", 0.125)
+    C = _filled("C", (4, 3), "float64", 0.75)
+
+    g = cg.Graph("leftover")
+    t = g.declare_tensor("t", backing=einsums.io.etn(etn_path, "t", update=True))
+    with cg.capture(g):
+        einsums.einsum("ij <- ik ; kj", cg.view(t, [(4, 8), (3, 6)]), A, C)
+    _box_streaming(g, 4 * 3 * 8)
+    g.execute()
+    expected = np.asarray(t0, copy=False).copy()
+    expected[4:, 3:] = np.asarray(A, copy=False) @ np.asarray(C, copy=False)
+    assert_close(_read_back(etn_path, "t", (8, 6), "float64"), expected, dtype="float64")
+    assert list(einsums.io.TensorFile(etn_path).tensor_names()) == ["t"]
+
+
 def test_an_update_backing_refuses_write_and_order(etn_path):
     einsums.io.write(etn_path, "t", _filled("t", (4, 3), "float64", 0.5))
     with pytest.raises(ValueError, match="takes neither write nor order"):

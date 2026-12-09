@@ -125,6 +125,42 @@ std::size_t first_writer(Graph const &graph, void const *object) {
     return nodes.size();
 }
 
+/// Whether @p node of @p graph, or a node of a body below it, reads the tensor @p object other than
+/// as the destination it writes, which a streamed writer finds in its box.
+bool node_reads(Graph const &graph, Node const &node, void const *object) {
+    bool reads = false;
+    for_each_child_graph(node, [&](Graph const &child) {
+        reads = reads || std::ranges::any_of(child.nodes(), [&](Node const &inner) { return node_reads(child, inner, object); });
+    });
+    if (reads || is_lifecycle(node.kind) || node.kind == OpKind::View) {
+        return reads;
+    }
+    return std::ranges::any_of(node.inputs, [&](TensorId input) {
+        if (std::ranges::find(node.outputs, input) != node.outputs.end()) {
+            return false;
+        }
+        TensorHandle const *handle = graph.find_tensor(graph.buffer_of(input));
+        return handle != nullptr && handle->tensor_ptr == object;
+    });
+}
+
+/// Whether the update-backed tensor @p object is read in @p root after its first write: by a node
+/// after the first writer, or by the first writer's own body, whose iterations read the writes of
+/// the ones before. Its storage holds the value the replay started from until the replay ends, so
+/// a box streamed into it cannot be read back from there.
+bool update_read_after_write(Graph const &root, void const *object) {
+    auto const       &nodes = root.nodes();
+    std::size_t const first = first_writer(root, object);
+    for (std::size_t i = first; i < nodes.size(); ++i) {
+        bool body = false;
+        for_each_child_graph(nodes[i], [&](Graph const &) { body = true; });
+        if ((i > first || body) && node_reads(root, nodes[i], object)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Where the View node that produced @p tid sits, if a View node did.
 std::optional<std::size_t> producing_view(Graph const &graph, TensorId tid) {
     auto const &nodes = graph.nodes();
@@ -588,7 +624,8 @@ void SlabStreaming::plan_box_groups(Graph &root) {
     }
     using Interval = std::pair<std::int64_t, std::int64_t>;
     for (auto const &[tid, handle] : root.tensors_map()) {
-        if (!handle.backing || !handle.backing->write || handle.backing->update || handle.tensor_ptr == nullptr) {
+        if (!handle.backing || !handle.backing->write || handle.tensor_ptr == nullptr ||
+            (handle.backing->update && update_read_after_write(root, handle.tensor_ptr))) {
             continue;
         }
         TensorBacking const &backing = *handle.backing;
@@ -1115,10 +1152,16 @@ bool SlabStreaming::stream_write(Graph &graph, Backed const &backed, std::size_t
         whole *= extent;
     }
     // The storage of an update-backed tensor holds the value the replay started from until the
-    // replay ends, and the tensor's later readers want the value written here: it is produced in
-    // memory, stored whole after its last writer and published at the end of the replay.
-    if (backing.update) {
+    // replay ends. Written whole, or read after a write, which wants the value written here, it is
+    // produced in memory, stored whole after its last writer and published at the end of the
+    // replay. A box written into it streams as into any write backing: the storage starts the
+    // replay's new value as the old one, so what no box writes keeps its value.
+    if (backing.update && out->full) {
         note_skip(WriteUpdateBacked, where, Decision{.tensors = {out->name}});
+        return false;
+    }
+    if (backing.update && update_read_after_write(*_stats.root, out->object)) {
+        note_skip(UpdateReadAfterWrite, where, Decision{.tensors = {out->name}});
         return false;
     }
     if (whole <= cap) {
