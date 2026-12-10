@@ -331,11 +331,11 @@ TEST_CASE("annotate_backing refuses a tensor it could not fill correctly", "[Ten
     SECTION("a tensor filled some other way") {
         refused(graph.declare_zero_runtime_tensor<double>("B", {4, 3}), "already initialized by 'zero'");
     }
-    // The reader fills one dense buffer, and a tiled tensor stores each tile in its own, so there
-    // is nothing for it to fill.
+    // The reader fills one dense buffer, and a tiled tensor stores each tile in its own: a tiled
+    // tensor is backed only by storage that holds one, tile by tile.
     SECTION("a tiled tensor") {
         TiledRuntimeTensor<double> tiled("B", std::vector<std::vector<int>>{{4}, {3}});
-        refused(tiled, "only an owning, dense tensor can be backed");
+        refused(tiled, "the storage holds a dense tensor, and this tensor is tiled");
     }
     SECTION("a second backing") {
         auto &b = graph.declare_runtime_tensor<double>("B", {4, 3});

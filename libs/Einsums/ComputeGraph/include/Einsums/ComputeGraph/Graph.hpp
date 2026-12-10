@@ -1675,10 +1675,11 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
      * @param[in] id The tensor.
      * @param[in] backing The storage, built by the module that knows it.
      * @throws std::out_of_range if no tensor with that id is registered.
-     * @throws std::invalid_argument when the tensor is not a deferred, owning, dense tensor; when it
-     *         is declared as an intermediate rather than an input; when
-     *         its extents or element type differ from the backing's; when it already carries a
-     *         backing; or when the backing has no reader.
+     * @throws std::invalid_argument when the tensor is not a deferred, owning tensor, dense or
+     *         tiled; when it is declared as an intermediate rather than an input; when its extents,
+     *         element type or tile grid differ from the backing's, or one is tiled and the other
+     *         dense; when it already carries a backing; when the backing has no reader; or when a
+     *         tiled tensor is given a write backing.
      *
      * The tensor becomes a read-only input whose elements the caller never holds. Materialization
      * fills it whole from the backing before its first reader, at every replay, so a graph that
@@ -1690,6 +1691,12 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
      * The backing is kept by a saved graph by kind and location and rebuilt at load through the
      * kind's registered @ref BackingKind. A backed tensor is not part of the graph's interface:
      * it has no manifest entry, and so nothing to bind.
+     *
+     * A tiled tensor takes a tiled backing (@ref TensorBacking::tile_sizes set), as a read or an
+     * update backing, over the same tile grid: it then holds exactly the tiles the storage holds,
+     * each deferred, and tiled expansion gives each tile it mints the dense backing of that tile,
+     * so each tile is filled, freed and stored as a dense backed tensor is. A node tiled
+     * expansion leaves whole over such a tensor is refused when the graph executes.
      *
      * Separate from @ref annotate_tag, and a tensor may carry both: a tag says what the tensor is,
      * a backing where it lives.
@@ -1711,6 +1718,10 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
     APIARY_INSTANTIATE_MEMBER_AS("annotate_backing", TensorType = einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
     APIARY_INSTANTIATE_MEMBER_AS("annotate_backing", TensorType = einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
     APIARY_INSTANTIATE_MEMBER_AS("annotate_backing", TensorType = einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
+    APIARY_INSTANTIATE_MEMBER_AS("annotate_backing", TensorType = einsums::TiledRuntimeTensor<float>)
+    APIARY_INSTANTIATE_MEMBER_AS("annotate_backing", TensorType = einsums::TiledRuntimeTensor<double>)
+    APIARY_INSTANTIATE_MEMBER_AS("annotate_backing", TensorType = einsums::TiledRuntimeTensor<std::complex<float>>)
+    APIARY_INSTANTIATE_MEMBER_AS("annotate_backing", TensorType = einsums::TiledRuntimeTensor<std::complex<double>>)
     // clang-format on
     void annotate_backing(TensorType const &tensor, TensorBacking backing);
 
@@ -1741,6 +1752,10 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
     APIARY_INSTANTIATE_MEMBER_AS("tensor_backing", TensorType = einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
     APIARY_INSTANTIATE_MEMBER_AS("tensor_backing", TensorType = einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
     APIARY_INSTANTIATE_MEMBER_AS("tensor_backing", TensorType = einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
+    APIARY_INSTANTIATE_MEMBER_AS("tensor_backing", TensorType = einsums::TiledRuntimeTensor<float>)
+    APIARY_INSTANTIATE_MEMBER_AS("tensor_backing", TensorType = einsums::TiledRuntimeTensor<double>)
+    APIARY_INSTANTIATE_MEMBER_AS("tensor_backing", TensorType = einsums::TiledRuntimeTensor<std::complex<float>>)
+    APIARY_INSTANTIATE_MEMBER_AS("tensor_backing", TensorType = einsums::TiledRuntimeTensor<std::complex<double>>)
     // clang-format on
     [[nodiscard]] std::optional<TensorBacking> tensor_backing(TensorType const &tensor) const;
 
@@ -5524,6 +5539,9 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
     /// @param[in] backing The storage.
     /// @throws std::invalid_argument As @ref annotate_backing; @p handle is then unchanged.
     void attach_backing(TensorHandle &handle, TensorBacking backing);
+    /// The part of @ref attach_backing for a tiled tensor: checks the storage's tiles against the
+    /// tensor's, and makes the tensor hold exactly the stored tiles, each deferred.
+    void attach_tiled_backing(TensorHandle &handle, TensorBacking backing, std::function<void(std::string const &)> const &refuse);
 
     /// @brief What every runtime-rank declaration does: own a deferred tensor, zeroed at
     ///        materialization when @p zero, attach @p backing, and register it.

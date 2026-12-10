@@ -51,6 +51,10 @@ struct TiledView {
     /// to measure -- absent, or not yet materialized, since planning must not
     /// allocate. An unmeasurable tile is never screened.
     std::function<std::optional<double>(std::vector<int> const &)> tile_norm;
+    /// Whether the tensor's tiles live in storage (@ref TensorHandle::tiled_backing): each minted
+    /// tile is then left deferred with its own dense backing, and the tensor is never densified
+    /// or fused, so a tile is read only when a node needs it.
+    bool backed{false};
 };
 
 /// Odometer depth the gather/scatter executors walk on the stack. Densification
@@ -328,8 +332,10 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     // Bind a type-erased view of one tiled operand: grid, presence test, stored
     // coords, and a memoized per-tile TensorId minter that infer-and-creates the
     // tile exactly as the runtime does.
-    auto bind_tiled = [&graph, &tile_ids](TensorHandle const &h, TensorId owner, TiledView &out) {
-        bool ok = true;
+    auto bind_tiled = [this, &graph, &tile_ids](TensorHandle const &h, TensorId owner, TiledView &out) {
+        bool       ok     = true;
+        auto const stored = tiled_backing_of(graph, owner);
+        out.backed        = stored != nullptr;
         detail::dispatch_scalar_type(h.dtype, [&]<typename T>(T /*tag*/) {
             auto *t = static_cast<TiledRuntimeTensor<T> *>(h.tensor_ptr);
             if (t == nullptr) {
@@ -357,19 +363,26 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 }
                 return static_cast<double>(linear_algebra::norm(linear_algebra::Norm::FROBENIUS, tile));
             };
-            out.tile_id = [t, owner, intermediate = h.is_intermediate, &tile_ids, &graph](std::vector<int> const &co) {
+            out.tile_id = [t, owner, intermediate = h.is_intermediate, stored, &tile_ids, &graph](std::vector<int> const &co) {
                 auto key = std::make_pair(owner, co);
                 auto it  = tile_ids.find(key);
                 if (it != tile_ids.end()) {
                     return it->second;
                 }
                 auto &tile = t->tile(co); // infer-and-create, matching the runtime
-                tile.materialize();
+                // A backed tile stays deferred: its backing fills it before the first node that
+                // reads it, as for any backed tensor, and the memory passes free it after the last.
+                if (!stored) {
+                    tile.materialize();
+                }
                 // A tile of graph-owned scratch is scratch too, so a write no node reads can die.
                 auto handle            = make_handle(tile, 0);
                 handle.is_intermediate = intermediate;
                 TensorId const id      = graph.register_tensor(std::move(handle));
                 tile_ids.emplace(std::move(key), id);
+                if (stored) {
+                    graph.annotate_backing(id, stored->tile(co));
+                }
                 return id;
             };
         });
@@ -522,8 +535,9 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     //
     // @p streams is how many times each tile's bytes cross the bus: 1 to fill with
     // zeros, 2 for an in-place scale, 3 for an axpy or a divide.
-    auto should_fuse = [&](TiledView const &v, std::vector<std::vector<int>> const &coords, size_t elem_size, size_t streams) {
-        if (coords.size() < 2 || _fuse == FuseTiles::Never) {
+    auto should_fuse = [&](TiledView const &v, std::vector<std::vector<int>> const &coords, size_t elem_size, size_t streams, bool backed) {
+        // A backed tensor's tiles stay one node each, so each is read when its node needs it.
+        if (coords.size() < 2 || _fuse == FuseTiles::Never || backed) {
             return false;
         }
         if (_fuse == FuseTiles::Always) {
@@ -2079,7 +2093,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         if (coords.empty()) {
             return;
         }
-        if (should_fuse(v, coords, elem_size, /*streams=*/is_zero(pf) ? 1 : 2)) {
+        if (should_fuse(v, coords, elem_size, /*streams=*/is_zero(pf) ? 1 : 2, v.backed)) {
             std::vector<TensorId> tids;
             tids.reserve(coords.size());
             for (auto const &co : coords) {
@@ -2093,6 +2107,9 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             out.push_back(emit_tile_scale(v.tile_id(co), pf, dt, fmt::format("tile_scale({})", fmt::join(co, ","))));
         }
     };
+
+    // Whether a plan touches a backed tiled tensor, which is never densified or fused.
+    auto any_backed = [](Plan const &pl) { return pl.src_a.backed || pl.src_b.backed || pl.dst.backed; };
 
     // ── Emit ─────────────────────────────────────────────────────────────────
     for (size_t p = 0; p < plans.size(); ++p) {
@@ -2108,8 +2125,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             // arithmetic but pays one launch instead of thousands, so the comparison
             // has to be in time; the class documentation records why a gate on the
             // flop RATIO cannot decide it.
-            bool const densify =
-                !pl.a_coords.empty() && (_densify == Densify::Always || (_densify == Densify::Auto && pl.est_dense_us < pl.est_tiled_us));
+            bool const densify = !pl.a_coords.empty() && !any_backed(pl) &&
+                                 (_densify == Densify::Always || (_densify == Densify::Auto && pl.est_dense_us < pl.est_tiled_us));
             if (densify && emit_densified(pl, emitted)) {
                 ++_stats.num_densified;
                 report(2, fmt::format("densified '{}': {} tile contractions -> gather+einsum+scatter (est {:.1f} us vs {:.1f} us)",
@@ -2133,7 +2150,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             break;
         case Plan::Kind::Axpy:
             emitted.reserve(pl.coords.size());
-            if (should_fuse(pl.dst, pl.coords, pl.elem_size, /*streams=*/3)) {
+            if (should_fuse(pl.dst, pl.coords, pl.elem_size, /*streams=*/3, any_backed(pl))) {
                 std::vector<TensorId> xs, ys;
                 xs.reserve(pl.coords.size());
                 ys.reserve(pl.coords.size());
@@ -2157,8 +2174,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         case Plan::Kind::Permute: {
             // Same time-based gate as the contraction: per-tile pays a dispatch
             // per tiny move, densified pays gather + one permute + scatter.
-            bool const densify =
-                !pl.a_coords.empty() && (_densify == Densify::Always || (_densify == Densify::Auto && pl.est_dense_us < pl.est_tiled_us));
+            bool const densify = !pl.a_coords.empty() && !any_backed(pl) &&
+                                 (_densify == Densify::Always || (_densify == Densify::Auto && pl.est_dense_us < pl.est_tiled_us));
             if (densify && emit_densified_permute(pl, emitted)) {
                 ++_stats.num_densified;
                 report(2, fmt::format("densified '{}': {} tile permutes -> gather+permute+scatter (est {:.1f} us vs {:.1f} us)",
@@ -2265,7 +2282,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             break;
         case Plan::Kind::Divide:
             emitted.reserve(pl.coords.size() + pl.leftover.size());
-            if (should_fuse(pl.dst, pl.coords, pl.elem_size, /*streams=*/is_zero(pl.beta) ? 3 : 4)) {
+            if (should_fuse(pl.dst, pl.coords, pl.elem_size, /*streams=*/is_zero(pl.beta) ? 3 : 4, any_backed(pl))) {
                 std::vector<TensorId> as_, bs, cs;
                 as_.reserve(pl.coords.size());
                 bs.reserve(pl.coords.size());

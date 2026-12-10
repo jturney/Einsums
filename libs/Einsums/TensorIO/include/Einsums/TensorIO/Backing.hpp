@@ -58,6 +58,15 @@ inline constexpr std::string_view etn_backing_kind = "tensor_io.etn";
  * is used afresh, and one rewritten with a different shape is refused rather than read or
  * written as the wrong elements.
  *
+ * An entry holding a tiled tensor (@ref TensorFile::write of a TiledRuntimeTensor) gives a tiled
+ * backing, for a tiled tensor of the same tile grid, as a read or an update backing; a write
+ * backing of a tiled tensor is refused. Annotating it makes the tensor hold exactly the stored
+ * tiles, each deferred, and tiled expansion gives each tile it mints the backing of the tile's own
+ * entry, ``<entry>[c0,c1,...]``: the tile is then read when a node first needs it, and an update
+ * writes it to ``<entry>[c0,c1,...].next``, published with the file's other updates at the end of
+ * the replay. A tile the file does not store is zero; an update backing stores it as zeros when
+ * expansion first mints it, so it has a value to start from.
+ *
  * @code
  * auto &B = graph.declare_runtime_tensor<double>("B_vv", {naux, nvir, nvir});
  * graph.annotate_backing(B, tensor_io::etn_backing("ints.etn", "B_vv"));         // an input

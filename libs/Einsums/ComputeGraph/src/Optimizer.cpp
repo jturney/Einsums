@@ -116,16 +116,30 @@ std::string_view pass_tier_name(PassTier tier) {
     return "unknown";
 }
 
-std::shared_ptr<TensorBacking const> OptimizerPass::backing_of(Graph const &graph, TensorId tid) const {
+namespace {
+
+/// The handle for @p tid's storage that carries @p field, out through @p enclosing, innermost first.
+std::shared_ptr<TensorBacking const> resolve_backing(Graph const &graph, TensorId tid, std::vector<Graph const *> const &enclosing,
+                                                     std::shared_ptr<TensorBacking const> TensorHandle::*field) {
     TensorHandle const *handle = graph.find_tensor(graph.buffer_of(tid));
     // Out through the enclosing graphs, innermost first, by the storage the handles share.
-    for (auto outer = _enclosing.rbegin(); handle != nullptr && !handle->backing && handle->tensor_ptr != nullptr; ++outer) {
-        if (outer == _enclosing.rend()) {
+    for (auto outer = enclosing.rbegin(); handle != nullptr && !(handle->*field) && handle->tensor_ptr != nullptr; ++outer) {
+        if (outer == enclosing.rend()) {
             break;
         }
         handle = (*outer)->find_tensor((*outer)->find_tensor_id_by_ptr(handle->tensor_ptr));
     }
-    return handle != nullptr ? handle->backing : nullptr;
+    return handle != nullptr ? handle->*field : nullptr;
+}
+
+} // namespace
+
+std::shared_ptr<TensorBacking const> OptimizerPass::backing_of(Graph const &graph, TensorId tid) const {
+    return resolve_backing(graph, tid, _enclosing, &TensorHandle::backing);
+}
+
+std::shared_ptr<TensorBacking const> OptimizerPass::tiled_backing_of(Graph const &graph, TensorId tid) const {
+    return resolve_backing(graph, tid, _enclosing, &TensorHandle::tiled_backing);
 }
 
 bool OptimizerPass::run(Graph &graph) {

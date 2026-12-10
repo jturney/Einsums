@@ -5,6 +5,7 @@
 
 set(TensorIOTests
     Backing.cpp
+    BackingTiled.cpp
     OutOfCore.cpp
     TensorFileBasic.cpp
     TensorFileTiled.cpp

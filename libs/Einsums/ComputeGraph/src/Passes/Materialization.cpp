@@ -109,7 +109,7 @@ struct DeferredEntry {
 // order would vary by platform.
 void collect_deferred(Graph &graph, std::vector<DeferredEntry> &out, std::vector<std::pair<Graph *, std::string>> &nested_setups) {
     for (auto const &[tid, handle] : graph.tensors_map()) {
-        if (handle.alloc_state == AllocState::Deferred && !handle.caller_bound) {
+        if (handle.alloc_state == AllocState::Deferred && !handle.caller_bound && !handle.tiled_backing) {
             out.push_back({.handle_owner = &graph, .tid = tid});
         }
     }
@@ -380,7 +380,9 @@ bool Materialization::transform(Graph &graph) {
     // TensorHandle::caller_bound), deferred or not; execute() reports one with no storage.
     std::vector<TensorId> own_deferred;
     for (auto const &[tid, handle] : graph.tensors_map()) {
-        if (handle.alloc_state == AllocState::Deferred && !handle.caller_bound && !planned(handle)) {
+        // A backed tiled tensor is never allocated whole: tiled expansion gave each of its tiles a
+        // handle and a backing of its own, and those are materialized one at a time.
+        if (handle.alloc_state == AllocState::Deferred && !handle.caller_bound && !planned(handle) && !handle.tiled_backing) {
             own_deferred.push_back(tid);
         }
     }

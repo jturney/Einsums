@@ -725,6 +725,19 @@ struct TensorHandle {
     std::shared_ptr<TensorBacking const> backing;
 
     /**
+     * @brief Where a tiled tensor's tiles live, when the graph reads or updates them in storage.
+     *
+     * Null for every tensor not annotated through @ref Graph::annotate_backing with a tiled
+     * backing. Kept apart from @ref backing, which every pass reads as the storage of one dense
+     * buffer: a tiled tensor has no such buffer. Its tiles do, and tiled expansion gives each tile
+     * it mints the dense backing @ref TensorBacking::tile returns, so from there each tile is an
+     * ordinary backed tensor. A node that still uses the tiled tensor whole cannot run.
+     *
+     * @see Graph::annotate_backing
+     */
+    std::shared_ptr<TensorBacking const> tiled_backing;
+
+    /**
      * @brief Per-axis symbolic extent declaration, parallel to @ref dims.
      *
      * What makes a captured graph valid for a FAMILY of problem sizes rather than for the

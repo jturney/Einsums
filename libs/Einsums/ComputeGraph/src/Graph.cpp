@@ -388,11 +388,23 @@ void Graph::attach_backing(TensorHandle &handle, TensorBacking backing) {
         EINSUMS_THROW_EXCEPTION(std::invalid_argument, "Graph '{}': backing tensor '{}' with {}: {}", _name, handle.name,
                                 backing.describe(), why);
     };
-    if (backing.write ? !backing.prepare : !backing.read_slab) {
-        refuse(backing.write ? "the write backing has no prepare step" : "the backing has no reader");
+    if (handle.backing || handle.tiled_backing) {
+        refuse(fmt::format("the tensor is already backed by {}", (handle.backing ? handle.backing : handle.tiled_backing)->describe()));
     }
-    if (handle.backing) {
-        refuse(fmt::format("the tensor is already backed by {}", handle.backing->describe()));
+    // A write backing of a tiled tensor would have to describe which tiles the graph leaves, which
+    // is known only after planning; a graph's tiled results are written with TensorFile meanwhile.
+    if (handle.is_tiled && backing.write && !backing.update) {
+        refuse("a tiled tensor takes a read or an update backing; write a tiled result with TensorFile::write");
+    }
+    bool const tiled_storage = !backing.tile_sizes.empty();
+    if (tiled_storage != handle.is_tiled) {
+        refuse(tiled_storage ? "the storage holds a tiled tensor, and this tensor is dense"
+                             : "the storage holds a dense tensor, and this tensor is tiled");
+    }
+    if (tiled_storage ? !backing.tile || !backing.stored_tiles : backing.write ? !backing.prepare : !backing.read_slab) {
+        refuse(tiled_storage   ? "the tiled backing gives no backing for its tiles"
+               : backing.write ? "the write backing has no prepare step"
+                               : "the backing has no reader");
     }
     // Not scratch: the memory passes may hand an intermediate's buffer to another tensor after its
     // last use, which would put a writer on storage the graph reads, and would let a tensor whose
@@ -401,9 +413,13 @@ void Graph::attach_backing(TensorHandle &handle, TensorBacking backing) {
         refuse("a backed tensor is read from or kept in storage, and this one is declared as an intermediate; declare it with "
                "intermediate=false");
     }
+    if (handle.is_tiled) {
+        attach_tiled_backing(handle, std::move(backing), refuse);
+        return;
+    }
     // The reader fills one dense buffer, so the tensor has to be one.
-    if (handle.is_tiled || handle.is_tensor_view || handle.raw_scalar || handle.is_distributed) {
-        refuse("only an owning, dense tensor can be backed; a view, a tiled tensor, a distributed tensor or a bare scalar cannot");
+    if (handle.is_tensor_view || handle.raw_scalar || handle.is_distributed) {
+        refuse("only an owning tensor, dense or tiled, can be backed; a view, a distributed tensor or a bare scalar cannot");
     }
     // The point of a backing is that the caller never holds the tensor, and an allocated one is
     // already held: filling it from storage would overwrite whatever the caller put there. A
@@ -457,9 +473,61 @@ void Graph::attach_backing(TensorHandle &handle, TensorBacking backing) {
     note(Change::HandleChanged);
 }
 
+void Graph::attach_tiled_backing(TensorHandle &handle, TensorBacking backing, std::function<void(std::string const &)> const &refuse) {
+    if (handle.dims != backing.dims) {
+        refuse(fmt::format("the tensor is [{}] and the storage holds [{}]", fmt::join(handle.dims, ","), fmt::join(backing.dims, ",")));
+    }
+    if (handle.dtype != backing.dtype) {
+        refuse(
+            fmt::format("the tensor holds {} and the storage holds {}", scalar_type_name(handle.dtype), scalar_type_name(backing.dtype)));
+    }
+    if (handle.init_kind != InitKind::None) {
+        refuse(fmt::format("the tensor is already initialized by '{}' after allocation, and a backing fills it instead",
+                           init_kind_name(handle.init_kind)));
+    }
+    auto const stored = backing.stored_tiles();
+    detail::dispatch_scalar_type(handle.dtype, [&]<typename T>(T /*tag*/) {
+        auto *tensor = static_cast<TiledRuntimeTensor<T> *>(handle.live_ptr());
+        if (tensor == nullptr) {
+            refuse("the tensor no longer exists");
+            return;
+        }
+        if (tensor->tile_sizes() != backing.tile_sizes) {
+            std::vector<std::string> ours;
+            std::vector<std::string> theirs;
+            for (auto const &axis : tensor->tile_sizes()) {
+                ours.push_back(fmt::format("[{}]", fmt::join(axis, ",")));
+            }
+            for (auto const &axis : backing.tile_sizes) {
+                theirs.push_back(fmt::format("[{}]", fmt::join(axis, ",")));
+            }
+            refuse(fmt::format("the tensor's tiles are {} and the storage's are {}", fmt::join(ours, " x "), fmt::join(theirs, " x ")));
+        }
+        // As for a dense tensor: the caller never holds a backed one, so a tile already holding
+        // elements would be overwritten by the storage's.
+        for (auto const &[coords, tile] : tensor->tiles()) {
+            if (tile.is_materialized() && tile.size() != 0) {
+                refuse(fmt::format("its tile [{}] is already allocated; a backed tiled tensor's tiles are made from the storage's",
+                                   fmt::join(coords, ",")));
+            }
+        }
+        // The tensor holds exactly the storage's tiles, each deferred until a node reads it.
+        tensor->tiles().clear();
+        for (auto const &coords : stored) {
+            (void)tensor->tile(coords);
+        }
+    });
+    // Its tiles are deferred now, whatever the handle recorded when the tensor held none.
+    handle.alloc_state   = AllocState::Deferred;
+    handle.data_ptr      = nullptr;
+    handle.tiled_backing = std::make_shared<TensorBacking const>(std::move(backing));
+    note(Change::HandleChanged);
+}
+
 std::optional<TensorBacking> Graph::tensor_backing(TensorId id) const {
     auto const &handle = tensor(id);
-    return handle.backing ? std::optional<TensorBacking>{*handle.backing} : std::nullopt;
+    auto const &held   = handle.backing ? handle.backing : handle.tiled_backing;
+    return held ? std::optional<TensorBacking>{*held} : std::nullopt;
 }
 
 void Graph::annotate_spaces(TensorId id, std::vector<SpaceId> spaces) {

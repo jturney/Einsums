@@ -6,6 +6,7 @@
 #include <Einsums/ComputeGraph/InterfaceManifest.hpp>
 #include <Einsums/Config/Namespace.hpp>
 #include <Einsums/Errors/ThrowException.hpp>
+#include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/TensorIO/Backing.hpp>
 #include <Einsums/TensorIO/TensorFile.hpp>
 
@@ -18,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -122,6 +124,12 @@ compute_graph::TensorBacking complete(std::string const &path, std::string const
 /// @return True when the entry was reserved here, false when an existing one was reused.
 bool hold(TensorFile &file, std::string const &entry, std::vector<size_t> const &dims, packed_gemm::ScalarType dtype,
           std::vector<size_t> const &order) {
+    if (file.contains(entry) && file.is_tiled(entry)) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "entry '{}' in '{}' already holds a tiled tensor, and a dense tensor's write backing stores one dense "
+                                "entry; remove it or name another entry",
+                                entry, file.path());
+    }
     if (file.contains(entry)) {
         auto const [now_dims, now_dtype] = describe_entry(file, entry);
         if (now_dims != dims || now_dtype != dtype) {
@@ -254,6 +262,85 @@ compute_graph::TensorBacking update_backing(std::string const &path, std::string
     return out;
 }
 
+/// Store a zero tile at @p coords of the tiled entry @p entry, so an update has a value to start from.
+void store_zero_tile(TensorFile &file, std::string const &entry, std::vector<int> const &coords, packed_gemm::ScalarType dtype) {
+    auto const sizes = file.tile_sizes(entry);
+    if (coords.size() != sizes.size()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "tiled entry '{}' in '{}' has rank {}, and the tile [{}] has {} coordinates", entry,
+                                file.path(), sizes.size(), fmt::join(coords, ","), coords.size());
+    }
+    std::vector<size_t> dims(coords.size());
+    for (size_t d = 0; d < coords.size(); ++d) {
+        if (coords[d] < 0 || std::cmp_greater_equal(coords[d], sizes[d].size())) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "tiled entry '{}' in '{}' has {} tiles on axis {}, and the tile [{}] is outside",
+                                    entry, file.path(), sizes[d].size(), d, fmt::join(coords, ","));
+        }
+        dims[d] = static_cast<size_t>(sizes[d][static_cast<size_t>(coords[d])]);
+    }
+    auto const store = [&]<typename T>() {
+        RuntimeTensor<T> zero("zero", dims);
+        zero.zero();
+        file.write_tile(entry, coords, zero);
+    };
+    switch (dtype) {
+    case packed_gemm::ScalarType::Float32:
+        store.template operator()<float>();
+        break;
+    case packed_gemm::ScalarType::Float64:
+        store.template operator()<double>();
+        break;
+    case packed_gemm::ScalarType::Complex64:
+        store.template operator()<std::complex<float>>();
+        break;
+    case packed_gemm::ScalarType::Complex128:
+        store.template operator()<std::complex<double>>();
+        break;
+    default:
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "tiled entry '{}' in '{}': a tile of unknown element type cannot be stored", entry,
+                                file.path());
+    }
+}
+
+/// The backing of the tiled entry @p entry: no reader or writer of its own, and for each tile the
+/// dense backing of the tile's entry, a reader or an update.
+compute_graph::TensorBacking tiled_backing(std::string const &path, std::string const &entry, bool update) {
+    compute_graph::TensorBacking out;
+    {
+        TensorFile const file(path, TensorFile::Mode::Read);
+        std::tie(out.dims, out.dtype) = describe_entry(file, entry);
+        out.tile_sizes                = file.tile_sizes(entry);
+    }
+    out.kind         = std::string{etn_backing_kind};
+    out.location     = {{"entry", entry}, {"path", path}};
+    out.write        = update;
+    out.update       = update;
+    out.stored_tiles = [path, entry]() {
+        TensorFile const file(path, TensorFile::Mode::Read);
+        return file.tiles(entry);
+    };
+    out.tile = [path, entry, update, dtype = out.dtype](std::vector<int> const &coords) {
+        std::string const name = detail::tile_entry_name(entry, coords);
+        if (!update) {
+            return etn_backing(path, name);
+        }
+        // A tile the file does not store is zero, and an update starts from the value stored.
+        {
+            TensorFile file(path, TensorFile::Mode::ReadWrite);
+            if (!file.contains(name)) {
+                store_zero_tile(file, entry, coords, dtype);
+            }
+        }
+        return etn_backing(path, name, false, {}, true);
+    };
+    return out;
+}
+
+/// Whether @p entry in the file at @p path is a tiled tensor.
+bool names_tiled(std::string const &path, std::string const &entry) {
+    TensorFile const file(path, TensorFile::Mode::Read);
+    return file.contains(entry) && file.is_tiled(entry);
+}
+
 } // namespace
 
 compute_graph::TensorBacking etn_backing(std::string path, std::string entry, bool write, std::vector<std::size_t> order, bool update) {
@@ -263,6 +350,9 @@ compute_graph::TensorBacking etn_backing(std::string path, std::string entry, bo
                                     "etn: an update backing of entry '{}' reads and writes it in the order it is stored, so it takes "
                                     "neither write nor order",
                                     entry);
+        }
+        if (names_tiled(path, entry)) {
+            return tiled_backing(path, entry, true);
         }
         std::string const next = next_entry_of(entry);
         detail::check_entry_name(path, "etn", next);
@@ -275,6 +365,9 @@ compute_graph::TensorBacking etn_backing(std::string path, std::string entry, bo
             stored                = file.stored_order(entry);
         }
         return update_backing(path, entry, next, dims, dtype, stored);
+    }
+    if (!write && names_tiled(path, entry)) {
+        return tiled_backing(path, entry, false);
     }
     if (!write) {
         std::vector<size_t>     dims;

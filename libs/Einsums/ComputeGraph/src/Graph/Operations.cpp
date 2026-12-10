@@ -42,6 +42,7 @@
 #include <complex>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -49,6 +50,7 @@
 #include <ranges>
 #include <set>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -327,6 +329,43 @@ expected<void, GraphError> Graph::validate_tensors() const {
     std::unordered_set<TensorId>     materialize_tids;
     std::unordered_set<void const *> materialize_ptrs;
     std::unordered_set<TensorId>     referenced_tids;
+
+    // A backed tiled tensor holds deferred tiles that its backing fills one at a time, for the
+    // tile nodes tiled expansion emits. A node still using the tensor whole would read tiles no one
+    // filled, so it is refused here, in this graph and in every body, by the storage they share.
+    std::unordered_map<void const *, TensorBacking const *> backed_tiled;
+    for (auto const &[id, handle] : _registry.handles()) {
+        if (handle.tiled_backing && handle.tensor_ptr != nullptr) {
+            backed_tiled.emplace(handle.tensor_ptr, handle.tiled_backing.get());
+        }
+    }
+    if (!backed_tiled.empty()) {
+        std::optional<GraphError> refused;
+        auto const                check = [&](Graph const &graph) {
+            for (auto const &node : graph._node_list.nodes()) {
+                for (auto const &ids : {std::cref(node.inputs), std::cref(node.outputs)}) {
+                    for (TensorId const tid : ids.get()) {
+                        auto const *handle = graph.find_tensor(tid);
+                        auto const  found  = handle != nullptr ? backed_tiled.find(handle->tensor_ptr) : backed_tiled.end();
+                        if (refused || found == backed_tiled.end()) {
+                            continue;
+                        }
+                        refused = GraphError::validation(fmt::format(
+                            "Graph '{}': node '{}' uses tiled tensor '{}' whole, and its tiles live in storage ({}), filled one at a "
+                            "time for the tile nodes tiled expansion emits. Run the default passes (graph.optimize() or "
+                            "default_pass_manager()) before execute(); if they ran, tiled expansion declined this node, and "
+                            "graph.explain() says why.",
+                            graph.name(), node.label, handle->name, found->second->describe()));
+                    }
+                }
+            }
+        };
+        check(*this);
+        std::as_const(*this).for_each_descendant(check);
+        if (refused) {
+            return unexpected(std::move(*refused));
+        }
+    }
 
     for (auto const &[id, handle] : _registry.handles()) {
         if (handle.alloc_state == AllocState::Deferred) {

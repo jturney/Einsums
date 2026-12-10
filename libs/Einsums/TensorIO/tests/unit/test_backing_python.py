@@ -510,3 +510,84 @@ def test_the_waggle_bridge_labels_the_zones_a_replay_records(etn_path, tmp_path,
     text = out.read_text()
     assert "read Bridged" in text
     assert "bridged" in text
+
+
+_GRID = [[2, 1], [2, 1]]
+
+
+def _tiled(name, tiles, values):
+    """A 3 x 3 TiledRuntimeTensorD over two irreps per axis, storing ``tiles`` cut from ``values``."""
+    t = einsums.TiledRuntimeTensorD(name, _GRID)
+    for coords in tiles:
+        t.add_tile(list(coords))
+    t.materialize()
+    off, sz = t.tile_offsets(), t.tile_sizes()
+    for i, j in tiles:
+        np.asarray(t.tile_view([i, j]), copy=False)[...] = values[off[0][i] : off[0][i] + sz[0][i], off[1][j] : off[1][j] + sz[1][j]]
+    return t
+
+
+def _store_tiled(path, name, t):
+    """Write a tiled tensor to the file, as a driver storing its integrals or amplitudes does."""
+    f = einsums.io.TensorFile(path, einsums.io.Mode.Write)
+    f.write(name, t)
+    del f
+
+
+def _dense(t):
+    """The dense picture of a 3 x 3 tiled tensor, absent tiles zero."""
+    off, sz = t.tile_offsets(), t.tile_sizes()
+    out = np.zeros((3, 3))
+    for i in range(2):
+        for j in range(2):
+            if t.has_tile([i, j]):
+                out[off[0][i] : off[0][i] + sz[0][i], off[1][j] : off[1][j] + sz[1][j]] = np.asarray(t.tile_view([i, j]))
+    return out
+
+
+def test_a_read_backed_tiled_tensor_is_read_tile_by_tile(etn_path):
+    rng = np.random.default_rng(11)
+    a = _tiled("A", [(0, 0), (1, 0), (1, 1)], rng.standard_normal((3, 3)))
+    _store_tiled(etn_path, "A", a)
+    B = _tiled("B", [(0, 0), (0, 1), (1, 1)], rng.standard_normal((3, 3)))
+    C = einsums.TiledRuntimeTensorD("C", _GRID)
+
+    g = cg.Graph("read_backed_tiled")
+    A = einsums.TiledRuntimeTensorD("A", _GRID)
+    cg.annotate(A, backing=einsums.io.etn(etn_path, "A"), graph=g)
+    assert g.tensor_backing(A).tile_sizes == _GRID
+    assert A.num_filled_tiles() == 3
+    with cg.capture(g):
+        einsums.einsum("ij <- ik ; kj", C, A, B)
+    g.apply(cg.default_pass_manager())
+    for _ in range(2):
+        g.execute()
+        assert_close(_dense(C), _dense(a) @ _dense(B), dtype="float64")
+
+
+def test_an_update_backed_tiled_tensor_carries_its_tiles_from_replay_to_replay(etn_path):
+    rng = np.random.default_rng(12)
+    t0 = _tiled("T", [(0, 0), (1, 1)], rng.standard_normal((3, 3)))
+    _store_tiled(etn_path, "T", t0)
+    A = _tiled("A", [(0, 0), (1, 0), (1, 1)], 0.5 * rng.standard_normal((3, 3)))
+    B = _tiled("B", [(0, 0), (1, 1)], 0.5 * rng.standard_normal((3, 3)))
+    R = einsums.TiledRuntimeTensorD("R", _GRID)
+
+    g = cg.Graph("update_backed_tiled")
+    T = einsums.TiledRuntimeTensorD("T", _GRID)
+    cg.annotate(T, backing=einsums.io.EtnFile(etn_path).entry("T", update=True), graph=g)
+    with cg.capture(g):
+        einsums.einsum("ij <- ik ; kj", R, A, T)  # the value the replay started from
+        einsums.einsum("ij <- ik ; kj", T, B, R)  # the next one
+    g.apply(cg.default_pass_manager())
+
+    expected = _dense(t0)
+    for _ in range(3):
+        g.execute()
+        expected = _dense(B) @ (_dense(A) @ expected)
+        back = einsums.TiledRuntimeTensorD("back", [[3], [3]])
+        f = einsums.io.TensorFile(etn_path, einsums.io.Mode.Read)
+        f.read("T", back)
+        assert f.tensor_names() == ["T"]
+        del f
+        assert_close(_dense(back), expected, dtype="float64")

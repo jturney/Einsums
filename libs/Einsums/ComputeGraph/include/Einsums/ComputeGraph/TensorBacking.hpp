@@ -171,6 +171,20 @@ struct APIARY_EXPOSE APIARY_MODULE("graph") TensorBacking {
     /// storage already holds something of another shape or type. Set on a write backing only.
     std::function<TensorBacking(std::vector<std::size_t> const &dims, packed_gemm::ScalarType dtype)> prepare;
 
+    /// The tile sizes of each axis when the storage holds a tiled tensor, one vector per axis, and
+    /// empty when it holds a dense one. A tiled backing has no reader or writer of its own: it is
+    /// attached to a tiled tensor, whose tiles each get the dense backing @ref tile gives.
+    APIARY_EXPOSE APIARY_READONLY std::vector<std::vector<int>> tile_sizes;
+
+    /// The coordinates of the tiles the storage holds, every other tile being zero. Set on a tiled
+    /// backing only.
+    std::function<std::vector<std::vector<int>>()> stored_tiles;
+
+    /// The dense backing of the tile at the given coordinates, of the same kind as this one: a
+    /// reader for a read backing, an update backing (still to be prepared) for an update backing.
+    /// Set on a tiled backing only.
+    std::function<TensorBacking(std::vector<int> const &coords)> tile;
+
     /// @brief The stored tensor's element type by name, as a ``dtype=`` argument spells it.
     /// @return ``"float32"``, ``"float64"``, ``"complex64"`` or ``"complex128"``; nothing for a write
     ///         backing not yet completed by its tensor, whose storage has no type to give.

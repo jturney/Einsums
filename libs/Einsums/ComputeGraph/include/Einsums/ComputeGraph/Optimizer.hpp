@@ -797,6 +797,16 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_HOLDER(std::shared_ptr) Optimi
     [[nodiscard]] EINSUMS_EXPORT std::shared_ptr<TensorBacking const> backing_of(Graph const &graph, TensorId tid) const;
 
     /**
+     * @brief The tiled backing of a tiled tensor (@ref TensorHandle::tiled_backing), resolved as
+     *        @ref backing_of resolves a dense one.
+     * @param[in] graph The graph @p tid belongs to.
+     * @param[in] tid The tensor.
+     * @return The backing, or null for a tiled tensor memory holds and for every dense tensor.
+     * @versionadded{2.0.0}
+     */
+    [[nodiscard]] EINSUMS_EXPORT std::shared_ptr<TensorBacking const> tiled_backing_of(Graph const &graph, TensorId tid) const;
+
+    /**
      * @brief Whether a backed tensor is larger than its share of the memory budget.
      *
      * Such a tensor is read a slab at a time by the contractions that use it, and a rewrite that
