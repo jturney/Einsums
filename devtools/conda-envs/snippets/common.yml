@@ -4,16 +4,14 @@ channels:
   - nodefaults
 dependencies:
   # Development
-  # ctest 4.5.0 handles a test's output in time quadratic in its size: 90k lines take 64 s
+  # ctest 4.5.0 handles a test's output in time quadratic in its size: 90k lines take 22-64 s
   # against 0.1 s under 4.4.5, and a test that logs freely stalls in write() until it times out.
-  # Capped below 4.5 rather than excluding 4.5.0 alone: 4.5.1 has not been checked for the fix.
-  # Before raising the cap, time a CTestTestfile that prints 90k lines under the new release.
-  # The floor keeps the solver from settling quietly on an old cmake: every win-64 cmake 4.4.x build
-  # needs zstd <1.6, so with zstd 1.6 in the environment the cap alone resolved to cmake 3.27.4,
-  # which fails on the backslashes in a Windows compiler path. zstd is held below 1.6 until the
-  # cap is raised: 4.5.1 is the first cmake built against zstd 1.6.
-  - cmake >=4.4,<4.5
-  - zstd <1.6
+  # 4.5.1 fixes it (0.07 s for 90k lines, checked 2026-12-10), and it is also the first cmake built
+  # against zstd 1.6, which apiary 1.6 needs. Capped below 4.6 so a new series is not taken unchecked:
+  # before raising the cap, time a CTestTestfile that prints 90k lines under the new release.
+  # The floor also keeps the solver from settling quietly on an old cmake (3.27.4 fails on the
+  # backslashes in a Windows compiler path; 3.31 was its pick when the zstd pins disagreed).
+  - cmake >=4.5.1,<4.6
   - ccache
   # NOTE: the C++ compiler is intentionally NOT listed here. The unpinned
   # `cxx-compiler` metapackage lags several major versions behind conda-forge's
@@ -48,7 +46,6 @@ dependencies:
   - catch2
   - fftw
   - fmt >=12,<13  # clang 22 / macOS libc++ needs fmt 12 (11.0.x fails consteval, 11.1+ fails the malloc allocator)
-  - cpptrace
   # The exact version Einsums_SetupSpdlog pins (EINSUMS_SPDLOG_VERSION): any other is passed over
   # and spdlog is quietly built from source instead. conda-forge builds it against fmt 12.1, which
   # holds fmt there too - the same pair the conda-forge Einsums package is built with.

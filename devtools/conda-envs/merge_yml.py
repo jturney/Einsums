@@ -289,10 +289,6 @@ def merge_environment(output_file, system, compiler, blas, docs, free_threaded=F
     merged["dependencies"].append(f"clangdev={CLANG_VERSION}.*")
     merged["dependencies"].append(f"llvmdev={CLANG_VERSION}.*")
 
-    # cpptrace has no Windows package.
-    if system == "Windows" and "cpptrace" in merged["dependencies"]:
-        merged["dependencies"].remove("cpptrace")
-
     # Stable de-duplication (preserves first-seen order).
     merged["channels"] = list(dict.fromkeys(merged["channels"]))
     merged["dependencies"] = list(dict.fromkeys(merged["dependencies"]))
