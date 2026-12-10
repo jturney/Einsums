@@ -106,6 +106,12 @@ if(EINSUMS_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING AND NOT APIARY_BACKEND STRE
 elseif(EINSUMS_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING)
   include(ExternalProject)
 
+  # CMP0225 (cmake 4.5) decides whether the default configure command sets the inner project's
+  # CMAKE_INSTALL_PREFIX to <INSTALL_DIR>. INSTALL_COMMAND below copies the module itself, so the
+  # prefix is never used; NEW keeps it inside this project's tree regardless and silences the
+  # unset-policy warning.
+  einsums_set_cmake_policy(CMP0225 NEW)
+
   # CMAKE_ARGS entries are split on semicolons, so a list-valued prefix path
   # has to travel under a different separator.
   string(REPLACE ";" "|" _dlpno_stages_prefix_path "${CMAKE_BINARY_DIR};${CMAKE_PREFIX_PATH}")
