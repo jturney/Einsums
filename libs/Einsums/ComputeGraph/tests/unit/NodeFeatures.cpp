@@ -113,6 +113,28 @@ TEST_CASE("features_of names what a node carries", "[ComputeGraph][NodeFeatures]
         }
         CHECK(only_node(graph) == (cg::NodeFeature::Conjugation | cg::NodeFeature::ComplexPrefactor));
     }
+    // The one-operand einsum carries the same two flags in its own descriptor; reading only the
+    // two-operand one would let a pass rewrite a conjugating trace as a plain one.
+    SECTION("conjugation and a complex prefactor on a one-operand einsum") {
+        using cd     = std::complex<double>;
+        auto      Z  = create_random_tensor<cd>("Z", 3, 3);
+        auto      ZD = create_zero_tensor<cd>("ZD", 3);
+        auto      D  = create_zero_tensor<double>("D", 3);
+        cg::Graph graph("unary");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum(cg::UnaryEinsumFormatString{"i <- i,i"}, cd{0}, &ZD, cd{0.5, 0.5}, Z, /*conj_a=*/false);
+            cg::einsum(cg::UnaryEinsumFormatString{"i <- i,i"}, cd{0}, &ZD, cd{1}, Z, /*conj_a=*/true);
+            cg::einsum(cg::UnaryEinsumFormatString{"i <- i,i"}, 0.0, &D, 1.0, A, /*conj_a=*/false);
+        }
+        REQUIRE(graph.nodes().size() == 3);
+        for (auto const &node : graph.nodes()) {
+            REQUIRE(node.kind == cg::OpKind::UnaryEinsum);
+        }
+        CHECK(cg::features_of(graph, graph.nodes()[0]) == cg::NodeFeature::ComplexPrefactor);
+        CHECK(cg::features_of(graph, graph.nodes()[1]) == cg::NodeFeature::Conjugation);
+        CHECK(cg::features_of(graph, graph.nodes()[2]).empty());
+    }
     SECTION("mixed precision") {
         auto      F = create_random_tensor<float>("F", 3, 3);
         cg::Graph graph("mixed");
