@@ -22,6 +22,8 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <map>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <stdexcept>
@@ -104,6 +106,10 @@ void check_entry_type(std::string_view path, std::string_view operation, TensorE
         EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}: entry '{}' in '{}' has rank {}, but the tensor has rank {}", operation, name,
                                 path, entry.rank, *want_rank);
     }
+    // A grid's data is its tile sizes, which TensorFile::grid_of checks against its extents.
+    if (entry.is_grid()) {
+        return;
+    }
 
     // The copy sizes the destination from dims and moves data_size bytes, so the two must agree.
     uint64_t elements = 1;
@@ -137,6 +143,37 @@ void check_entry_name(std::string_view path, std::string_view operation, std::st
                                 "{}: '{}' cannot name an entry of '{}': an entry holds a name of at most {} bytes, with no NUL byte",
                                 operation, name, path, ETN_MAX_NAME - 1);
     }
+}
+
+std::string tile_entry_name(std::string_view tensor, std::vector<int> const &coords) {
+    return fmt::format("{}[{}]", tensor, fmt::join(coords, ","));
+}
+
+std::optional<std::pair<std::string, std::vector<int>>> parse_tile_name(std::string_view name) {
+    if (name.empty() || name.back() != ']') {
+        return std::nullopt;
+    }
+    size_t const open = name.rfind('[');
+    if (open == std::string_view::npos || open == 0) {
+        return std::nullopt;
+    }
+    std::string_view const inner = name.substr(open + 1, name.size() - open - 2);
+    std::vector<int>       coords;
+    size_t                 at = 0;
+    while (at <= inner.size() && !inner.empty()) {
+        size_t const     comma  = std::min(inner.find(',', at), inner.size());
+        std::string_view digits = inner.substr(at, comma - at);
+        if (digits.empty() || digits.size() > 9 || !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
+            return std::nullopt;
+        }
+        int value = 0;
+        for (char const c : digits) {
+            value = value * 10 + (c - '0');
+        }
+        coords.push_back(value);
+        at = comma + 1;
+    }
+    return std::make_pair(std::string(name.substr(0, open)), std::move(coords));
 }
 
 void check_slab_ranges(std::string_view path, std::string_view operation, TensorEntry const &entry,
@@ -451,11 +488,11 @@ void TensorEntry::set_stored_order(std::vector<size_t> const &stored) {
 }
 
 std::vector<size_t> TensorFile::stored_order(std::string_view name) const {
-    return find_entry(name).stored_order();
+    return find_dense("TensorFile::stored_order", name).stored_order();
 }
 
 void TensorFile::set_stored_order(std::string_view name, std::vector<size_t> const &order) {
-    auto const &entry = find_entry(name);
+    auto const &entry = find_dense("TensorFile::set_stored_order", name);
     auto const  index = static_cast<size_t>(&entry - _entries.data());
     commit_change([&] { _entries[index].set_stored_order(order); });
 }
@@ -588,8 +625,8 @@ void TensorFile::commit(bool sync) {
         sync_to_disk();
     }
 
-    FileHeader next         = _header;
-    next.version            = ETN_VERSION;
+    FileHeader next = _header;
+    next.version = std::ranges::any_of(_entries, [](TensorEntry const &e) { return e.is_grid(); }) ? ETN_VERSION_TILED : ETN_VERSION_DENSE;
     next.num_tensors        = static_cast<uint32_t>(_entries.size());
     next.entry_table_offset = table_offset;
     next.table_crc          = detail::crc32c(_entries.data(), table_bytes);
@@ -650,6 +687,10 @@ void TensorFile::read_metadata() {
     }
 
     for (auto const &entry : _entries) {
+        if (entry.kind > static_cast<uint8_t>(EntryKind::Tile) || (entry.kind != 0 && _header.version < ETN_VERSION_TILED)) {
+            EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile: entry '{}' in '{}' is damaged: kind {} in a version {} file",
+                                    entry.get_name(), _path, entry.kind, _header.version);
+        }
         detail::check_entry_type(_path, "TensorFile", entry, static_cast<DType>(entry.dtype), std::nullopt);
         (void)entry.stored_order();
         if (entry.data_size != 0 &&
@@ -696,7 +737,11 @@ void TensorFile::read_metadata() {
         }
     }
 
-    index_entries();
+    try {
+        index_entries();
+    } catch (std::invalid_argument const &e) {
+        EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile: '{}' is damaged: {}", _path, e.what());
+    }
     _committed  = reached_extents(_header, _entries);
     _has_header = true;
     _dirty      = dropped;
@@ -733,6 +778,7 @@ void TensorFile::index_entries() {
     for (size_t i = 0; i < _entries.size(); i++) {
         _name_to_index[_entries[i].get_name()] = i;
     }
+    classify_tiles();
 }
 
 void TensorFile::require_writable(std::string_view operation) const {
@@ -740,6 +786,24 @@ void TensorFile::require_writable(std::string_view operation) const {
         EINSUMS_THROW_EXCEPTION(std::runtime_error, "{}: '{}' is open for reading only", operation, _path);
     }
 }
+
+namespace {
+
+/// Where each name of @p group, the names that move with @p from, goes when @p from becomes @p to:
+/// @p from itself to @p to, and each tile of it to the same tile of @p to.
+std::map<std::string, std::string> moved_names(std::string_view from, std::string_view to, std::vector<std::string> const &group) {
+    std::map<std::string, std::string> out;
+    for (auto const &name : group) {
+        if (name == from) {
+            out.emplace(name, std::string(to));
+        } else if (auto const tile = detail::parse_tile_name(name); tile.has_value()) {
+            out.emplace(name, detail::tile_entry_name(to, tile->second));
+        }
+    }
+    return out;
+}
+
+} // namespace
 
 void TensorFile::rename(std::string_view old_name, std::string_view new_name) {
     require_writable("TensorFile::rename");
@@ -752,10 +816,21 @@ void TensorFile::rename(std::string_view old_name, std::string_view new_name) {
         EINSUMS_THROW_EXCEPTION(std::invalid_argument, "TensorFile::rename: '{}' already holds an entry named '{}'; swap the two instead",
                                 _path, new_name);
     }
+    // A tiled tensor moves with its tiles, each to the tile name under the new name.
+    auto const moves = moved_names(old_name, new_name, group_of(old_name));
+    for (auto const &[from, to] : moves) {
+        detail::check_entry_name(_path, "TensorFile::rename", to);
+        if (from != old_name && contains(to)) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "TensorFile::rename: '{}' already holds an entry named '{}'", _path, to);
+        }
+    }
+    if (is_tiled(old_name)) {
+        check_no_stray_tiles("TensorFile::rename", new_name, group_of(old_name));
+    }
     commit_change([&] {
         for (auto &entry : _entries) {
-            if (entry.get_name() == old_name) {
-                entry.set_name(new_name);
+            if (auto const it = moves.find(entry.get_name()); it != moves.end()) {
+                entry.set_name(it->second);
             }
         }
     });
@@ -769,14 +844,26 @@ void TensorFile::swap(std::string_view first, std::string_view second) {
     if (first == second) {
         return;
     }
-    std::string const first_name(first);
-    std::string const second_name(second);
+    // Each name moves with its tiles when it is tiled.
+    auto const first_group  = group_of(first);
+    auto const second_group = group_of(second);
+    auto       moves        = moved_names(first, second, first_group);
+    moves.merge(moved_names(second, first, second_group));
+    std::vector<std::string> moving = first_group;
+    moving.insert(moving.end(), second_group.begin(), second_group.end());
+    for (auto const &[from, to] : moves) {
+        detail::check_entry_name(_path, "TensorFile::swap", to);
+    }
+    if (is_tiled(first)) {
+        check_no_stray_tiles("TensorFile::swap", second, moving);
+    }
+    if (is_tiled(second)) {
+        check_no_stray_tiles("TensorFile::swap", first, moving);
+    }
     commit_change([&] {
         for (auto &entry : _entries) {
-            if (std::string const name = entry.get_name(); name == first_name) {
-                entry.set_name(second_name);
-            } else if (name == second_name) {
-                entry.set_name(first_name);
+            if (auto const it = moves.find(entry.get_name()); it != moves.end()) {
+                entry.set_name(it->second);
             }
         }
     });
@@ -858,6 +945,16 @@ void TensorFile::copy(TensorFile const &source, std::string_view source_name, st
     if (&source == this && source_name == name) {
         return;
     }
+    if (from.is_grid()) {
+        copy_tiled(source, from, source_name, name, buffer_bytes);
+        return;
+    }
+    if (contains(name) && find_entry(name).is_grid()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "TensorFile::copy: entry '{}' of '{}' is dense, and entry '{}' of '{}' is tiled; a copy never changes an "
+                                "entry's shape or type",
+                                source_name, source._path, name, _path);
+    }
 
     std::vector<size_t> const dims(from.dims, from.dims + from.rank);
     if (contains(name)) {
@@ -915,16 +1012,32 @@ void TensorFile::replace(std::vector<std::pair<std::string, std::string>> const 
     if (changes.empty()) {
         return;
     }
+    // Each source moves with its tiles when it is tiled, and each target is dropped with its tiles.
+    std::map<std::string, std::string> renames;
+    std::set<std::string>              dropped;
+    for (auto const &[source, target] : changes) {
+        auto const source_group = group_of(source);
+        renames.merge(moved_names(source, target, source_group));
+        if (contains(target)) {
+            for (auto &name : group_of(target)) {
+                dropped.insert(std::move(name));
+            }
+        }
+        if (is_tiled(source)) {
+            std::vector<std::string> moving = source_group;
+            moving.insert(moving.end(), dropped.begin(), dropped.end());
+            check_no_stray_tiles("TensorFile::replace", target, moving);
+        }
+    }
+    for (auto const &[from, to] : renames) {
+        detail::check_entry_name(_path, "TensorFile::replace", to);
+        dropped.erase(from);
+    }
     commit_change([&] {
-        std::erase_if(_entries, [&](TensorEntry const &entry) {
-            return std::ranges::any_of(changes, [&](auto const &change) { return entry.get_name() == change.second; });
-        });
+        std::erase_if(_entries, [&](TensorEntry const &entry) { return dropped.contains(entry.get_name()); });
         for (auto &entry : _entries) {
-            for (auto const &[source, target] : changes) {
-                if (entry.get_name() == source) {
-                    entry.set_name(target);
-                    break;
-                }
+            if (auto const it = renames.find(entry.get_name()); it != renames.end()) {
+                entry.set_name(it->second);
             }
         }
     });
@@ -933,12 +1046,17 @@ void TensorFile::replace(std::vector<std::pair<std::string, std::string>> const 
 void TensorFile::remove(std::string_view name) {
     require_writable("TensorFile::remove");
     (void)find_entry(name);
-    commit_change([&] { std::erase_if(_entries, [&](TensorEntry const &entry) { return entry.get_name() == name; }); });
+    // A tiled tensor goes with its tiles.
+    std::set<std::string> const names = [&] {
+        auto group = group_of(name);
+        return std::set<std::string>(group.begin(), group.end());
+    }();
+    commit_change([&] { std::erase_if(_entries, [&](TensorEntry const &entry) { return names.contains(entry.get_name()); }); });
 }
 
 void TensorFile::restage(std::string_view name, std::vector<size_t> const &order, size_t buffer_bytes) {
     require_writable("TensorFile::restage");
-    TensorEntry const old = find_entry(name);
+    TensorEntry const old = find_dense("TensorFile::restage", name);
     detail::check_entry_type(_path, "TensorFile::restage", old, static_cast<DType>(old.dtype), std::nullopt);
     TensorEntry next = old;
     next.set_stored_order(order);
@@ -1019,6 +1137,15 @@ TensorEntry &TensorFile::place_entry(std::string_view operation, std::string_vie
                                      uint32_t owning_rank) {
     detail::check_entry_name(_path, operation, name);
 
+    // A dense write over a tiled tensor replaces it, so its tiles go.
+    bool const replaces_grid = contains(name) && find_entry(name).is_grid();
+    if (replaces_grid) {
+        auto const                  group = group_of(name);
+        std::set<std::string> const tiles(std::next(group.begin()), group.end());
+        std::erase_if(_entries, [&](TensorEntry const &existing) { return tiles.contains(existing.get_name()); });
+        index_entries();
+    }
+
     TensorEntry entry;
     entry.init();
     entry.set_name(name);
@@ -1039,13 +1166,21 @@ TensorEntry &TensorFile::place_entry(std::string_view operation, std::string_vie
         _entries, [&](TensorEntry const &existing) { return existing.get_name() == name && existing.owning_rank == owning_rank; });
     _dirty = true;
     if (same != _entries.end()) {
-        if (static_cast<DType>(same->dtype) == dtype && same->rank == dims.size() && std::equal(dims.begin(), dims.end(), same->dims)) {
+        if (!replaces_grid && static_cast<DType>(same->dtype) == dtype && same->rank == dims.size() &&
+            std::equal(dims.begin(), dims.end(), same->dims)) {
             entry.set_stored_order(same->stored_order());
         }
         *same = entry;
+        if (replaces_grid) {
+            index_entries();
+        } else {
+            classify_entry(*same);
+        }
         return *same;
     }
-    return _entries[add_entry(entry)];
+    TensorEntry &placed = _entries[add_entry(entry)];
+    classify_entry(placed);
+    return placed;
 }
 
 TensorEntry const &TensorFile::find_entry(std::string_view name) const {
@@ -1071,7 +1206,7 @@ struct RawElement {
 } // namespace
 
 void TensorFile::read_slab(std::string_view name, void *destination, std::vector<std::pair<size_t, size_t>> const &ranges) const {
-    read_entry_slab(find_entry(name), destination, ranges);
+    read_entry_slab(find_dense("TensorFile::read_slab", name), destination, ranges);
 }
 
 void TensorFile::read_entry_slab(TensorEntry const &entry, void *destination, std::vector<std::pair<size_t, size_t>> const &ranges) const {
@@ -1109,7 +1244,7 @@ void TensorFile::read_entry_slab(TensorEntry const &entry, void *destination, st
 }
 
 void TensorFile::write_slab(std::string_view name, void const *source, std::vector<std::pair<size_t, size_t>> const &ranges) {
-    write_entry_slab(find_entry(name), source, ranges);
+    write_entry_slab(find_dense("TensorFile::write_slab", name), source, ranges);
 }
 
 void TensorFile::write_entry_slab(TensorEntry const &entry, void const *source, std::vector<std::pair<size_t, size_t>> const &ranges) {
@@ -1146,6 +1281,313 @@ void TensorFile::write_entry_slab(TensorEntry const &entry, void const *source, 
     }
 }
 
+// ── Tiled tensors ────────────────────────────────────────────────────
+
+TensorEntry const &TensorFile::find_dense(std::string_view operation, std::string_view name) const {
+    TensorEntry const &entry = find_entry(name);
+    if (entry.is_grid()) {
+        EINSUMS_THROW_EXCEPTION(
+            std::invalid_argument,
+            "{}: '{}' in '{}' is a tiled tensor; read it into a TiledRuntimeTensor, or one tile of it by the tile's name", operation, name,
+            _path);
+    }
+    return entry;
+}
+
+TensorEntry const &TensorFile::find_grid(std::string_view operation, std::string_view name) const {
+    if (!contains(name)) {
+        EINSUMS_THROW_EXCEPTION(std::runtime_error, "{}: tensor '{}' not found in '{}'", operation, name, _path);
+    }
+    TensorEntry const &entry = find_entry(name);
+    if (!entry.is_grid()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}: '{}' in '{}' is not a tiled tensor", operation, name, _path);
+    }
+    return entry;
+}
+
+std::vector<std::vector<int>> TensorFile::grid_of(TensorEntry const &grid) const {
+    auto const damaged = [&](std::string const &why) {
+        EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile: the grid of tiled tensor '{}' in '{}' is damaged: {}", grid.get_name(),
+                                _path, why);
+    };
+    size_t const rank = grid.rank;
+    if (grid.data_size % sizeof(int64_t) != 0 || grid.data_size < rank * sizeof(int64_t)) {
+        damaged(fmt::format("its {} bytes are not a count of tiles for each of its {} axes", grid.data_size, rank));
+    }
+    std::vector<int64_t> words(grid.data_size / sizeof(int64_t));
+    if (!words.empty()) {
+        read_at(grid.data_offset, words.data(), grid.data_size);
+    }
+    size_t expected = rank;
+    for (size_t d = 0; d < rank; ++d) {
+        if (words[d] < 0 || std::cmp_greater(words[d], std::numeric_limits<int>::max())) {
+            damaged(fmt::format("axis {} has {} tiles", d, words[d]));
+        }
+        expected += static_cast<size_t>(words[d]);
+    }
+    if (expected != words.size()) {
+        damaged(fmt::format("it counts {} words of tile sizes and holds {}", expected - rank, words.size() - rank));
+    }
+    std::vector<std::vector<int>> sizes(rank);
+    size_t                        at = rank;
+    for (size_t d = 0; d < rank; ++d) {
+        uint64_t extent = 0;
+        for (int64_t t = 0; t < words[d]; ++t, ++at) {
+            if (words[at] < 0 || std::cmp_greater(words[at], std::numeric_limits<int>::max())) {
+                damaged(fmt::format("a tile on axis {} is {} long", d, words[at]));
+            }
+            sizes[d].push_back(static_cast<int>(words[at]));
+            extent += static_cast<uint64_t>(words[at]);
+        }
+        if (extent != grid.dims[d]) {
+            damaged(fmt::format("its tiles on axis {} add to {}, not its extent {}", d, extent, grid.dims[d]));
+        }
+    }
+    return sizes;
+}
+
+std::vector<size_t> TensorFile::tile_dims(std::string_view operation, std::string_view name, std::vector<int> const &coords) const {
+    TensorEntry const &grid  = find_grid(operation, name);
+    auto const        &sizes = _grids.at(grid.get_name()).sizes;
+    if (coords.size() != sizes.size()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}: tiled tensor '{}' in '{}' has rank {}, and the coordinates {} name {} axes",
+                                operation, name, _path, sizes.size(), detail::tile_entry_name("", coords), coords.size());
+    }
+    std::vector<size_t> dims(coords.size());
+    for (size_t d = 0; d < coords.size(); ++d) {
+        if (coords[d] < 0 || std::cmp_greater_equal(coords[d], sizes[d].size())) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "{}: tiled tensor '{}' in '{}' has {} tiles on axis {}, and the coordinates {} name tile {}", operation,
+                                    name, _path, sizes[d].size(), d, detail::tile_entry_name("", coords), coords[d]);
+        }
+        dims[d] = static_cast<size_t>(sizes[d][static_cast<size_t>(coords[d])]);
+    }
+    return dims;
+}
+
+void TensorFile::check_tile_shape(std::string_view operation, std::string_view name, std::vector<int> const &coords,
+                                  std::vector<size_t> const &have) const {
+    if (auto const dims = tile_dims(operation, name, coords); have != dims) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}: the tile of '{}' at {} in '{}' is [{}], and the tensor is [{}]", operation,
+                                name, detail::tile_entry_name("", coords), _path, fmt::join(dims, ","), fmt::join(have, ","));
+    }
+}
+
+TensorEntry const &TensorFile::find_tile(std::string_view operation, std::string_view name, std::vector<int> const &coords) const {
+    (void)tile_dims(operation, name, coords);
+    std::string const tile = detail::tile_entry_name(name, coords);
+    if (!contains(tile)) {
+        EINSUMS_THROW_EXCEPTION(std::runtime_error, "{}: tiled tensor '{}' in '{}' stores no tile at {}, which is zero", operation, name,
+                                _path, detail::tile_entry_name("", coords));
+    }
+    return find_entry(tile);
+}
+
+std::vector<std::string> TensorFile::group_of(std::string_view name) const {
+    std::vector<std::string> group{std::string(name)};
+    if (!contains(name) || !find_entry(name).is_grid()) {
+        return group;
+    }
+    for (auto const &entry : _entries) {
+        if (entry.entry_kind() == EntryKind::Tile) {
+            if (auto const tile = detail::parse_tile_name(entry.get_name()); tile.has_value() && tile->first == name) {
+                group.push_back(entry.get_name());
+            }
+        }
+    }
+    return group;
+}
+
+void TensorFile::check_no_stray_tiles(std::string_view operation, std::string_view name, std::vector<std::string> const &moving) const {
+    for (auto const &entry : _entries) {
+        std::string const entry_name = entry.get_name();
+        if (auto const tile = detail::parse_tile_name(entry_name);
+            tile.has_value() && tile->first == name && std::ranges::find(moving, entry_name) == moving.end()) {
+            EINSUMS_THROW_EXCEPTION(
+                std::invalid_argument,
+                "{}: '{}' already holds an entry named '{}', which would be read as a tile of tiled tensor '{}'; rename or "
+                "remove it first",
+                operation, _path, entry_name, name);
+        }
+    }
+}
+
+void TensorFile::place_grid(std::string_view operation, std::string_view name, DType dtype,
+                            std::vector<std::vector<int>> const &tile_sizes) {
+    require_writable(operation);
+    detail::check_entry_name(_path, operation, name);
+    detail::check_writable_rank(_path, operation, name, tile_sizes.size());
+    std::vector<int64_t> words;
+    words.reserve(tile_sizes.size());
+    for (auto const &axis : tile_sizes) {
+        words.push_back(static_cast<int64_t>(axis.size()));
+    }
+    TensorEntry grid;
+    grid.init();
+    grid.set_name(name);
+    grid.dtype = static_cast<uint8_t>(dtype);
+    grid.rank  = static_cast<uint8_t>(tile_sizes.size());
+    grid.kind  = static_cast<uint8_t>(EntryKind::TiledGrid);
+    for (size_t d = 0; d < tile_sizes.size(); ++d) {
+        uint64_t extent = 0;
+        for (int const size : tile_sizes[d]) {
+            if (size < 0) {
+                EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}: tiled tensor '{}' has a tile {} long on axis {}", operation, name, size,
+                                        d);
+            }
+            words.push_back(size);
+            extent += static_cast<uint64_t>(size);
+        }
+        grid.dims[d] = extent;
+    }
+
+    // Whatever the name held goes, its tiles too; an unrelated entry with a tile's name is refused.
+    auto const group = group_of(name);
+    check_no_stray_tiles(operation, name, group);
+    std::set<std::string> const replaced(group.begin(), group.end());
+    std::erase_if(_entries, [&](TensorEntry const &entry) { return replaced.contains(entry.get_name()); });
+
+    grid.data_size   = words.size() * sizeof(int64_t);
+    grid.data_offset = allocate(grid.data_size);
+    write_at(grid.data_offset, words.data(), grid.data_size);
+    _entries.push_back(grid);
+    _dirty = true;
+    index_entries();
+}
+
+TensorEntry &TensorFile::place_tile(std::string_view operation, std::string_view name, std::vector<int> const &coords, DType dtype) {
+    auto const dims = tile_dims(operation, name, coords);
+    if (auto const grid_dtype = _grids.at(std::string(name)).dtype; grid_dtype != dtype) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}: tiled tensor '{}' in '{}' holds {} data, but the tile holds {}", operation,
+                                name, _path, dtype_name(grid_dtype), dtype_name(dtype));
+    }
+    return place_entry(operation, detail::tile_entry_name(name, coords), dtype, dims, ETN_ALL_RANKS);
+}
+
+void TensorFile::classify_entry(TensorEntry &entry) const {
+    if (entry.is_grid()) {
+        return;
+    }
+    entry.kind       = static_cast<uint8_t>(EntryKind::Dense);
+    auto const tile  = detail::parse_tile_name(entry.get_name());
+    auto const owner = tile.has_value() ? _grids.find(tile->first) : _grids.end();
+    if (owner == _grids.end()) {
+        return;
+    }
+    auto const &[coords_owner, coords] = *tile;
+    auto const &sizes                  = owner->second.sizes;
+    bool        inside                 = coords.size() == sizes.size();
+    for (size_t d = 0; inside && d < coords.size(); ++d) {
+        inside = std::cmp_less(coords[d], sizes[d].size());
+    }
+    if (!inside) {
+        EINSUMS_THROW_EXCEPTION(
+            std::invalid_argument,
+            "TensorFile: entry '{}' in '{}' has the form of a tile name of tiled tensor '{}', whose grid has no tile there",
+            entry.get_name(), _path, owner->first);
+    }
+    std::vector<size_t> want(coords.size());
+    for (size_t d = 0; d < coords.size(); ++d) {
+        want[d] = static_cast<size_t>(sizes[d][static_cast<size_t>(coords[d])]);
+    }
+    std::vector<size_t> const have(entry.dims, entry.dims + entry.rank);
+    if (have != want || static_cast<DType>(entry.dtype) != owner->second.dtype) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "TensorFile: entry '{}' in '{}' has the name of a tile of tiled tensor '{}', which holds [{}] {} elements, "
+                                "and it holds [{}] {} elements",
+                                entry.get_name(), _path, owner->first, fmt::join(want, ","), dtype_name(owner->second.dtype),
+                                fmt::join(have, ","), dtype_name(static_cast<DType>(entry.dtype)));
+    }
+    entry.kind = static_cast<uint8_t>(EntryKind::Tile);
+}
+
+void TensorFile::classify_tiles() {
+    _grids.clear();
+    for (auto const &entry : _entries) {
+        if (entry.is_grid()) {
+            _grids.emplace(entry.get_name(), GridInfo{.dtype = static_cast<DType>(entry.dtype), .sizes = grid_of(entry)});
+        }
+    }
+    for (auto &entry : _entries) {
+        classify_entry(entry);
+    }
+}
+
+void TensorFile::copy_tiled(TensorFile const &source, TensorEntry const &grid, std::string_view source_name, std::string_view name,
+                            size_t buffer_bytes) {
+    auto const dtype = static_cast<DType>(grid.dtype);
+    auto const sizes = source.grid_of(grid);
+    if (contains(name)) {
+        TensorEntry const &existing = find_entry(name);
+        if (!existing.is_grid() || existing.dtype != grid.dtype || _grids.at(std::string(name)).sizes != sizes) {
+            EINSUMS_THROW_EXCEPTION(
+                std::invalid_argument,
+                "TensorFile::copy: entry '{}' of '{}' is a tiled tensor of {} elements, and entry '{}' of '{}' is not one "
+                "with its grid; a copy never changes an entry's shape or type",
+                source_name, source._path, dtype_name(dtype), name, _path);
+        }
+    }
+    // By value: placing tiles may move the records of this file, which may be the source.
+    std::vector<std::pair<std::vector<int>, TensorEntry>> from_tiles;
+    for (auto const &coords : source.tiles(source_name)) {
+        from_tiles.emplace_back(coords, source.find_entry(detail::tile_entry_name(source_name, coords)));
+    }
+
+    auto saved = table_state();
+    try {
+        if (!contains(name)) {
+            place_grid("TensorFile::copy", name, dtype, sizes);
+        } else {
+            // The destination holds exactly the source's tiles afterwards.
+            std::set<std::string> keep;
+            for (auto const &[coords, entry] : from_tiles) {
+                keep.insert(detail::tile_entry_name(name, coords));
+            }
+            auto const group = group_of(name);
+            std::erase_if(_entries, [&](TensorEntry const &entry) {
+                std::string const entry_name = entry.get_name();
+                return entry_name != name && std::ranges::find(group, entry_name) != group.end() && !keep.contains(entry_name);
+            });
+            index_entries();
+        }
+        for (auto const &[coords, from] : from_tiles) {
+            bool const   existed = contains(detail::tile_entry_name(name, coords));
+            TensorEntry &placed  = place_tile("TensorFile::copy", name, coords, dtype);
+            if (!existed) {
+                placed.set_stored_order(from.stored_order());
+            }
+            TensorEntry const to = placed;
+            copy_elements(source, from, to, buffer_bytes);
+        }
+        commit(false);
+    } catch (...) {
+        restore(std::move(saved));
+        throw;
+    }
+}
+
+bool TensorFile::is_tiled(std::string_view name) const {
+    return contains(name) && find_entry(name).is_grid();
+}
+
+std::vector<std::vector<int>> TensorFile::tile_sizes(std::string_view name) const {
+    return _grids.at(find_grid("TensorFile::tile_sizes", name).get_name()).sizes;
+}
+
+std::vector<std::vector<int>> TensorFile::tiles(std::string_view name) const {
+    (void)find_grid("TensorFile::tiles", name);
+    std::vector<std::vector<int>> out;
+    for (auto const &entry : _entries) {
+        if (entry.entry_kind() == EntryKind::Tile) {
+            if (auto tile = detail::parse_tile_name(entry.get_name()); tile.has_value() && tile->first == name) {
+                out.push_back(std::move(tile->second));
+            }
+        }
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
 bool TensorFile::contains(std::string_view name) const {
     return _name_to_index.count(std::string(name)) > 0;
 }
@@ -1165,9 +1607,16 @@ DType TensorFile::dtype(std::string_view name) const {
 std::vector<std::string> TensorFile::tensor_names() const {
     std::vector<std::string> names;
     names.reserve(_entries.size());
-    for (auto const &e : _entries)
-        names.push_back(e.get_name());
+    for (auto const &e : _entries) {
+        if (e.entry_kind() != EntryKind::Tile) {
+            names.push_back(e.get_name());
+        }
+    }
     return names;
+}
+
+size_t TensorFile::num_tensors() const {
+    return static_cast<size_t>(std::ranges::count_if(_entries, [](TensorEntry const &e) { return e.entry_kind() != EntryKind::Tile; }));
 }
 
 void TensorFile::flush() {

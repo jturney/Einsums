@@ -1462,7 +1462,8 @@ TEST_CASE("TensorFile - the stored order is part of the format", "[TensorIO][Ord
     CHECK_THROWS(entry.set_stored_order({0, 0, 1}));
     CHECK_THROWS(entry.set_stored_order({0, 1}));
 
-    // Every commit writes the current version, which carries the checksums.
+    // A file of dense tensors is written as the newest version without tiles, which carries the
+    // checksums and stays readable by a library that predates tiled tensors.
     TempFile const tmp("stored_order_version.etn");
     auto const     version = [&]() {
         FileHeader    header{};
@@ -1474,12 +1475,12 @@ TEST_CASE("TensorFile - the stored order is part of the format", "[TensorIO][Ord
         TensorFile out(tmp.path, TensorFile::Mode::Write);
         out.reserve<double>("plain", {2, 3});
     }
-    CHECK(version() == ETN_VERSION);
+    CHECK(version() == ETN_VERSION_DENSE);
     {
         TensorFile out(tmp.path, TensorFile::Mode::ReadWrite);
         out.reserve<double>("permuted", {2, 3}, {1, 0});
     }
-    CHECK(version() == ETN_VERSION);
+    CHECK(version() == ETN_VERSION_DENSE);
 
     FileHeader header;
     header.init();

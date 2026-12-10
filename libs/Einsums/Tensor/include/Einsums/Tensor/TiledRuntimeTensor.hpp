@@ -320,6 +320,20 @@ APIARY_INSTANTIATE_AS("TiledRuntimeTensorZ", TiledRuntimeTensor<std::complex<dou
         return _tiles.at(key);
     }
 
+    /**
+     * @brief Drop every tile and take the grid @p tile_sizes, keeping the name and layout.
+     *
+     * The tensor is then as a newly constructed one with that grid: no tiles, every element zero.
+     * Views of its old tiles no longer refer to anything it holds.
+     *
+     * @param tile_sizes One vector per axis giving that axis's tile extents.
+     */
+    void reset_grid(std::vector<std::vector<int>> tile_sizes) {
+        _tiles.clear();
+        _tile_sizes = std::move(tile_sizes);
+        rebuild_grid();
+    }
+
     /// Access an existing tile; throws if it is not populated.
     [[nodiscard]] StoredType const &tile(std::vector<int> const &coord) const {
         return coord_in_range(coord) ? _tiles.at(coord) : _tiles.at(normalize(coord));

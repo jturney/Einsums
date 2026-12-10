@@ -7,6 +7,7 @@ set(TensorIOTests
     Backing.cpp
     OutOfCore.cpp
     TensorFileBasic.cpp
+    TensorFileTiled.cpp
     TensorFileCommit.cpp
     TensorFileSliceWrite.cpp
     TensorFileLayout.cpp

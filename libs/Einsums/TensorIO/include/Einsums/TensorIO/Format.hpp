@@ -48,11 +48,19 @@ EINSUMS_NAMESPACE_BEGIN(tensor_io)
 /// Magic bytes identifying an .etn file.
 inline constexpr char ETN_MAGIC[8] = {'E', 'I', 'N', 'S', 'U', 'M', 'S', '\0'}; // NOLINT(modernize-avoid-c-arrays)
 
-/// The format version every commit writes, and the newest this library reads. Version 2 added an
-/// entry stored in an axis order other than its declared one (@ref TensorEntry::stored_order);
-/// version 3 adds the header's generation and checksums (@ref FileHeader::generation), which let a
-/// reader tell a file whose last commit finished from one torn by a crash.
-inline constexpr uint32_t ETN_VERSION = 3;
+/// The newest format version this library reads and writes. Version 2 added an entry stored in an
+/// axis order other than its declared one (@ref TensorEntry::stored_order); version 3 adds the
+/// header's generation and checksums (@ref FileHeader::generation), which let a reader tell a file
+/// whose last commit finished from one torn by a crash; version 4 adds tiled tensors
+/// (@ref EntryKind). A commit writes version 4 only when the file holds a tiled tensor, and version
+/// 3 otherwise, so a file of dense tensors stays readable by a library that predates tiles.
+inline constexpr uint32_t ETN_VERSION = 4;
+
+/// The first version that holds tiled tensors (@ref EntryKind::TiledGrid).
+inline constexpr uint32_t ETN_VERSION_TILED = 4;
+
+/// The version a commit writes when the file holds no tiled tensor.
+inline constexpr uint32_t ETN_VERSION_DENSE = 3;
 
 /// The first version whose header carries @ref FileHeader::table_crc and @ref FileHeader::header_crc.
 /// A file of an earlier version has those bytes zero and is checked by its structure alone.
@@ -116,6 +124,26 @@ struct FileHeader {
 
 static_assert(sizeof(FileHeader) == 64, "FileHeader must be exactly 64 bytes");
 
+/**
+ * @brief What an entry holds.
+ *
+ * A tiled tensor is a grid entry plus one dense entry for each tile it stores. The grid entry is
+ * named for the tensor, has the tensor's element type and full extents, and holds the tile sizes:
+ * for each axis the number of tiles, then every axis's tile sizes in order, all as 64-bit integers.
+ * A tile entry is named ``<tensor>[<c0>,<c1>,...]`` for its coordinates in the grid and holds the
+ * tile as an ordinary dense entry, so everything a dense entry allows (slabs, a stored order, a
+ * crash-safe rewrite) a tile allows too. A tile the grid has no entry for is zero.
+ *
+ * Which entries are tiles follows from their names: while a grid named ``T`` exists, an entry named
+ * ``T[...]`` for coordinates inside it is one of its tiles, whatever wrote it, and must have the
+ * tile's extents and the grid's element type.
+ */
+enum class EntryKind : uint8_t {
+    Dense     = 0, ///< An ordinary tensor; every entry of a file before version 4.
+    TiledGrid = 1, ///< The grid of a tiled tensor, named for the tensor.
+    Tile      = 2, ///< One stored tile of a tiled tensor: a dense entry named for the tensor and its coordinates.
+};
+
 /// Maximum tensor name length (including null terminator).
 inline constexpr size_t ETN_MAX_NAME = 64;
 
@@ -135,8 +163,9 @@ struct TensorEntry {
     /// for the declared order. Read and written through @ref stored_order and @ref set_stored_order.
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     uint8_t order[3];
+    uint8_t kind; ///< An @ref EntryKind; zero (dense) in every file before version 4.
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
-    uint8_t reserved1[3]; ///< Padding
+    uint8_t reserved1[2]; ///< Padding
     // NOLINTNEXTLINE(modernize-avoid-c-arrays)
     uint64_t dims[ETN_MAX_RANK]; ///< Dimension sizes (unused dims = 0)
     uint64_t data_offset;        ///< Byte offset from file start to data
@@ -172,6 +201,12 @@ struct TensorEntry {
 
     /// Get the tensor name as a string.
     [[nodiscard]] std::string get_name() const { return {name}; }
+
+    /// What the entry holds.
+    [[nodiscard]] EntryKind entry_kind() const { return static_cast<EntryKind>(kind); }
+
+    /// Whether the entry is the grid of a tiled tensor, whose data is tile sizes, not elements.
+    [[nodiscard]] bool is_grid() const { return entry_kind() == EntryKind::TiledGrid; }
 };
 
 static_assert(sizeof(TensorEntry) == 160, "TensorEntry must be exactly 160 bytes");
@@ -309,6 +344,13 @@ EINSUMS_EXPORT void check_writable_rank(std::string_view path, std::string_view 
 /// Refuse a name an entry cannot hold: an empty one, or one longer than @ref ETN_MAX_NAME less its
 /// terminator, which the entry would cut short so that a later lookup by the full name misses.
 EINSUMS_EXPORT void check_entry_name(std::string_view path, std::string_view operation, std::string_view name);
+
+/// The name of the tile of @p tensor at grid coordinates @p coords: ``tensor[c0,c1,...]``.
+[[nodiscard]] EINSUMS_EXPORT std::string tile_entry_name(std::string_view tensor, std::vector<int> const &coords);
+
+/// The tensor and grid coordinates an entry name has the form of a tile of, or nothing for a name
+/// of no tile's form. Whether that tensor is tiled is the file's to say.
+[[nodiscard]] EINSUMS_EXPORT std::optional<std::pair<std::string, std::vector<int>>> parse_tile_name(std::string_view name);
 
 /// Check that @p ranges names a hyperslab inside the stored entry: one half-open range per stored
 /// dimension, each with start <= end <= dim.

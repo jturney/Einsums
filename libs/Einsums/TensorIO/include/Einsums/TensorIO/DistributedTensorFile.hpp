@@ -154,10 +154,14 @@ class EINSUMS_EXPORT DistributedTensorFile {
 
     /// The entry of @p name that @p owner holds (@ref ETN_ALL_RANKS for a replicated one).
     /// @throws std::runtime_error when there is none.
+    /// @throws std::invalid_argument when it is a tiled tensor's grid.
     [[nodiscard]] TensorEntry const &find_owned(std::string_view name, uint32_t owner) const {
         std::string const name_str(name);
         for (auto const &entry : _entries) {
             if (entry.get_name() == name_str && entry.owning_rank == owner) {
+                if (entry.is_grid()) {
+                    throw std::invalid_argument("DistributedTensorFile: '" + name_str + "' is a tiled tensor, which it does not read");
+                }
                 return entry;
             }
         }

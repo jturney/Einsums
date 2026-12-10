@@ -30,6 +30,7 @@
 #include <Einsums/Python/Annotations.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
+#include <Einsums/Tensor/TiledRuntimeTensor.hpp>
 #include <Einsums/TensorIO/Format.hpp>
 #include <Einsums/TensorImpl/TensorImpl.hpp>
 
@@ -119,6 +120,69 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     /// Read this rank's local partition of a distributed tensor.
     template <typename T, size_t Rank>
     void read_local(std::string_view name, Tensor<T, Rank> &tensor, int rank);
+
+    // ── Tiled tensors ────────────────────────────────────────────────────
+    //
+    // A tiled tensor is stored as a grid entry named for it and one dense entry per stored tile,
+    // named ``name[c0,c1,...]`` (see @ref EntryKind). A tile entry is an ordinary dense entry:
+    // every dense read, write, slab and backing works on it by that name.
+
+    /// Write @p tensor as the tiled entry @p name: its grid, and one entry for each tile it stores.
+    /// Whatever @p name held before, dense or tiled, is replaced, tiles included, so the file then
+    /// holds exactly @p tensor's tiles. A tile that is not allocated is stored as zeros.
+    /// @throws std::invalid_argument when an entry that is not a tile of @p name already has the
+    ///         name of one of its tiles, or a tile's name is longer than an entry holds.
+    template <typename T>
+    APIARY_EXPOSE APIARY_INSTANTIATE_MEMBER_AS("write", T = float) APIARY_INSTANTIATE_MEMBER_AS("write", T = double)
+    APIARY_INSTANTIATE_MEMBER_AS("write", T = std::complex<float>) APIARY_INSTANTIATE_MEMBER_AS("write", T = std::complex<double>) void
+    write(std::string_view name, TiledRuntimeTensor<T> const &tensor);
+
+    /// Read the tiled entry @p name into @p tensor, which then holds the file's grid and exactly the
+    /// tiles the file stores: a tile it held that the file does not store is dropped, and its grid
+    /// is replaced when the file's differs.
+    /// @throws std::invalid_argument when @p name is not tiled, or holds another element type.
+    template <typename T>
+    APIARY_EXPOSE APIARY_INSTANTIATE_MEMBER_AS("read", T = float) APIARY_INSTANTIATE_MEMBER_AS("read", T = double)
+    APIARY_INSTANTIATE_MEMBER_AS("read", T = std::complex<float>) APIARY_INSTANTIATE_MEMBER_AS("read", T = std::complex<double>) void
+    read(std::string_view name, TiledRuntimeTensor<T> &tensor);
+
+    /// Create the tiled entry @p name with the grid @p tile_sizes (per axis, the extent of each
+    /// tile) and no tiles, to fill one tile at a time with @ref write_tile. Replaces whatever
+    /// @p name held, as @ref write does.
+    template <typename T>
+    void write_grid(std::string_view name, std::vector<std::vector<int>> const &tile_sizes);
+
+    /// Write the tile of the tiled entry @p name at grid coordinates @p coords from @p tile, which
+    /// must have that tile's extents. Creates the tile when the file does not store it yet.
+    /// @throws std::invalid_argument when @p name is not tiled, @p coords are outside its grid, or
+    ///         @p tile has other extents or another element type.
+    template <typename T, typename Alloc>
+    APIARY_EXPOSE APIARY_INSTANTIATE_MEMBER_AS("write_tile", T = float, Alloc = std::allocator<float>)
+    APIARY_INSTANTIATE_MEMBER_AS("write_tile", T = double, Alloc = std::allocator<double>)
+    APIARY_INSTANTIATE_MEMBER_AS("write_tile", T = std::complex<float>, Alloc = std::allocator<std::complex<float>>)
+    APIARY_INSTANTIATE_MEMBER_AS("write_tile", T = std::complex<double>, Alloc = std::allocator<std::complex<double>>) void
+    write_tile(std::string_view name, std::vector<int> const &coords, GeneralRuntimeTensor<T, Alloc> const &tile);
+
+    /// Read the tile of the tiled entry @p name at grid coordinates @p coords into @p tile, resized
+    /// to the tile's extents.
+    /// @throws std::invalid_argument when @p name is not tiled, @p coords are outside its grid, or
+    ///         the tile holds another element type.
+    /// @throws std::runtime_error when the file does not store that tile, which is then zero.
+    template <typename T, typename Alloc>
+    APIARY_EXPOSE APIARY_INSTANTIATE_MEMBER_AS("read_tile", T = float, Alloc = std::allocator<float>)
+    APIARY_INSTANTIATE_MEMBER_AS("read_tile", T = double, Alloc = std::allocator<double>)
+    APIARY_INSTANTIATE_MEMBER_AS("read_tile", T = std::complex<float>, Alloc = std::allocator<std::complex<float>>)
+    APIARY_INSTANTIATE_MEMBER_AS("read_tile", T = std::complex<double>, Alloc = std::allocator<std::complex<double>>) void
+    read_tile(std::string_view name, std::vector<int> const &coords, GeneralRuntimeTensor<T, Alloc> &tile) const;
+
+    /// Whether @p name is a tiled entry.
+    APIARY_EXPOSE [[nodiscard]] bool is_tiled(std::string_view name) const;
+
+    /// The grid of the tiled entry @p name: per axis, the extent of each tile.
+    APIARY_EXPOSE [[nodiscard]] std::vector<std::vector<int>> tile_sizes(std::string_view name) const;
+
+    /// The grid coordinates of every tile the tiled entry @p name stores, in ascending order.
+    APIARY_EXPOSE [[nodiscard]] std::vector<std::vector<int>> tiles(std::string_view name) const;
 
     // ── Rank-erased overloads, for code that holds only a tensor's TensorImpl ──
 
@@ -322,11 +386,12 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     /// elements nor the entry table: what @ref compact would give back.
     APIARY_EXPOSE [[nodiscard]] size_t unused_bytes() const;
 
-    /// List all tensor names in the file.
+    /// List all tensor names in the file. A tiled tensor is listed once, by its name; its tiles are
+    /// listed by @ref tiles.
     APIARY_EXPOSE [[nodiscard]] std::vector<std::string> tensor_names() const;
 
-    /// Number of tensors in the file.
-    APIARY_EXPOSE [[nodiscard]] size_t num_tensors() const { return _entries.size(); }
+    /// Number of tensors in the file, a tiled tensor counting once.
+    APIARY_EXPOSE [[nodiscard]] size_t num_tensors() const;
 
     /// Commit, and sync the file to disk whatever ``--einsums:io:sync`` says.
     APIARY_EXPOSE void flush();
@@ -377,6 +442,11 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     void read_entry_slab(TensorEntry const &entry, void *destination, std::vector<std::pair<size_t, size_t>> const &ranges) const;
     void write_entry_slab(TensorEntry const &entry, void const *source, std::vector<std::pair<size_t, size_t>> const &ranges);
 
+    /// Copy the tiled tensor whose grid entry in @p source is @p grid, named @p source_name there,
+    /// to @p name here: its grid and every tile it stores.
+    void copy_tiled(TensorFile const &source, TensorEntry const &grid, std::string_view source_name, std::string_view name,
+                    size_t buffer_bytes);
+
     /// Copy the elements of @p from in @p source into the region of @p to here, which has its
     /// extents and type, through a buffer of at most @p buffer_bytes.
     void copy_elements(TensorFile const &source, TensorEntry const &from, TensorEntry const &to, size_t buffer_bytes);
@@ -394,6 +464,62 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
 
     /// Find entry by name (throws if not found).
     [[nodiscard]] TensorEntry const &find_entry(std::string_view name) const;
+
+    /// The entry @p name for an access to its elements, which a tiled tensor's grid does not hold.
+    /// @throws std::invalid_argument when @p name is tiled.
+    [[nodiscard]] TensorEntry const &find_dense(std::string_view operation, std::string_view name) const;
+
+    /// The grid entry of the tiled tensor @p name.
+    /// @throws std::invalid_argument when @p name is not tiled.
+    [[nodiscard]] TensorEntry const &find_grid(std::string_view operation, std::string_view name) const;
+
+    /// The tile sizes the grid entry @p grid holds, checked against its extents.
+    [[nodiscard]] std::vector<std::vector<int>> grid_of(TensorEntry const &grid) const;
+
+    /// The extents of the tile at @p coords of the tiled tensor @p name, after checking @p coords lie
+    /// inside its grid.
+    [[nodiscard]] std::vector<size_t> tile_dims(std::string_view operation, std::string_view name, std::vector<int> const &coords) const;
+
+    /// Refuse a tile of extents @p have for the tile at @p coords of the tiled tensor @p name.
+    void check_tile_shape(std::string_view operation, std::string_view name, std::vector<int> const &coords,
+                          std::vector<size_t> const &have) const;
+
+    /// The entry of the stored tile at @p coords of the tiled tensor @p name.
+    /// @throws std::runtime_error when the file does not store that tile.
+    [[nodiscard]] TensorEntry const &find_tile(std::string_view operation, std::string_view name, std::vector<int> const &coords) const;
+
+    /// Replace whatever @p name holds with a tiled entry of grid @p tile_sizes and no tiles.
+    void place_grid(std::string_view operation, std::string_view name, DType dtype, std::vector<std::vector<int>> const &tile_sizes);
+
+    /// The entry of the tile at @p coords of the tiled tensor @p name, created when absent, for a
+    /// write of @p dtype elements.
+    TensorEntry &place_tile(std::string_view operation, std::string_view name, std::vector<int> const &coords, DType dtype);
+
+    /// The names @p name moves with: itself, and when it is tiled, each of its tiles.
+    [[nodiscard]] std::vector<std::string> group_of(std::string_view name) const;
+
+    /// Refuse to make @p name a tiled tensor while an entry outside @p moving has one of its tile
+    /// names: it would be read as a tile it was never written as.
+    void check_no_stray_tiles(std::string_view operation, std::string_view name, std::vector<std::string> const &moving) const;
+
+    /// Mark each entry the grid it belongs to by its name, and check it against that grid: see
+    /// @ref EntryKind. Run after every change to the table.
+    /// @throws std::invalid_argument when an entry with a tile's name has another shape or type.
+    void classify_tiles();
+
+    /// Mark @p entry a tile when its name is a tile's of a grid in @ref _grids, after checking it
+    /// has the tile's shape and the grid's type, and dense otherwise. A grid is left as it is.
+    /// @throws std::invalid_argument when it has a tile's name and another shape or type.
+    void classify_entry(TensorEntry &entry) const;
+
+    /// A grid in the table: its element type and tile sizes.
+    struct GridInfo {
+        DType                         dtype;
+        std::vector<std::vector<int>> sizes;
+    };
+
+    /// Each grid in the table, by name, as of the last @ref classify_tiles or @ref place_grid.
+    std::unordered_map<std::string, GridInfo> _grids;
 
     /// Write raw bytes at a specific offset.
     void write_at(uint64_t offset, void const *data, size_t bytes);
@@ -500,7 +626,7 @@ void TensorFile::write_local(std::string_view name, Tensor<T, Rank> const &tenso
 
 template <typename T, size_t Rank>
 void TensorFile::read(std::string_view name, Tensor<T, Rank> &tensor) {
-    auto const &entry = find_entry(name);
+    auto const &entry = find_dense("TensorFile::read", name);
     detail::check_entry_type(_path, "TensorFile::read", entry, dtype_for<T>(), Rank);
 
     // Resize tensor if needed
@@ -514,7 +640,7 @@ void TensorFile::read(std::string_view name, Tensor<T, Rank> &tensor) {
 
 template <typename T, size_t Rank>
 void TensorFile::read_slice(std::string_view name, Tensor<T, Rank> &tensor, std::array<std::pair<size_t, size_t>, Rank> const &ranges) {
-    auto const                                  &entry = find_entry(name);
+    auto const                                  &entry = find_dense("TensorFile::read_slice", name);
     std::vector<std::pair<size_t, size_t>> const rng(ranges.begin(), ranges.end());
     detail::check_entry_type(_path, "TensorFile::read_slice", entry, dtype_for<T>(), Rank);
     detail::check_slab_ranges(_path, "TensorFile::read_slice", entry, rng);
@@ -530,7 +656,7 @@ void TensorFile::read_slice(std::string_view name, Tensor<T, Rank> &tensor, std:
 template <typename T, size_t Rank>
 void TensorFile::write_slice(std::string_view name, Tensor<T, Rank> const &tensor,
                              std::array<std::pair<size_t, size_t>, Rank> const &ranges) {
-    auto const                                  &entry = find_entry(name);
+    auto const                                  &entry = find_dense("TensorFile::write_slice", name);
     std::vector<std::pair<size_t, size_t>> const rng(ranges.begin(), ranges.end());
     detail::check_entry_type(_path, "TensorFile::write_slice", entry, dtype_for<T>(), Rank);
     detail::check_slab_ranges(_path, "TensorFile::write_slice", entry, rng);
@@ -570,6 +696,81 @@ void TensorFile::reserve(std::string_view name, std::vector<size_t> const &dims,
     }
 }
 
+// ── Tiled tensors ────────────────────────────────────────────────────
+
+template <typename T>
+void TensorFile::write_grid(std::string_view name, std::vector<std::vector<int>> const &tile_sizes) {
+    auto saved = table_state();
+    try {
+        place_grid("TensorFile::write_grid", name, dtype_for<T>(), tile_sizes);
+    } catch (...) {
+        restore(std::move(saved));
+        throw;
+    }
+}
+
+template <typename T>
+void TensorFile::write(std::string_view name, TiledRuntimeTensor<T> const &tensor) {
+    auto saved = table_state();
+    try {
+        place_grid("TensorFile::write", name, dtype_for<T>(), tensor.tile_sizes());
+        for (auto const &[coords, tile] : tensor.tiles()) {
+            TensorEntry const &entry = place_tile("TensorFile::write", name, coords, dtype_for<T>());
+            if (tile.is_materialized()) {
+                write_box<T>(entry, tile, tile.rank(), detail::whole_box(entry));
+            } else {
+                // A tile with no storage holds nothing yet, which reads as zero.
+                RuntimeTensor<T> zeros("zeros", std::vector<size_t>(entry.dims, entry.dims + entry.rank));
+                zeros.zero();
+                write_box<T>(entry, zeros, zeros.rank(), detail::whole_box(entry));
+            }
+        }
+    } catch (...) {
+        restore(std::move(saved));
+        throw;
+    }
+}
+
+template <typename T>
+void TensorFile::read(std::string_view name, TiledRuntimeTensor<T> &tensor) {
+    TensorEntry const &grid = find_grid("TensorFile::read", name);
+    detail::check_entry_type(_path, "TensorFile::read", grid, dtype_for<T>(), std::nullopt);
+    auto const sizes = grid_of(grid);
+    tensor.reset_grid(sizes);
+    for (auto const &coords : tiles(name)) {
+        TensorEntry const &entry = find_tile("TensorFile::read", name, coords);
+        detail::check_entry_type(_path, "TensorFile::read", entry, dtype_for<T>(), std::nullopt);
+        auto &tile = tensor.tile(coords);
+        tile.materialize();
+        read_box<T>(entry, tile, tile.rank(), detail::whole_box(entry));
+    }
+}
+
+template <typename T, typename Alloc>
+void TensorFile::write_tile(std::string_view name, std::vector<int> const &coords, GeneralRuntimeTensor<T, Alloc> const &tile) {
+    std::vector<size_t> have(tile.rank());
+    for (size_t d = 0; d < tile.rank(); ++d) {
+        have[d] = tile.dim(d);
+    }
+    check_tile_shape("TensorFile::write_tile", name, coords, have);
+    auto saved = table_state();
+    try {
+        TensorEntry const &entry = place_tile("TensorFile::write_tile", name, coords, dtype_for<T>());
+        write_box<T>(entry, tile, tile.rank(), detail::whole_box(entry));
+    } catch (...) {
+        restore(std::move(saved));
+        throw;
+    }
+}
+
+template <typename T, typename Alloc>
+void TensorFile::read_tile(std::string_view name, std::vector<int> const &coords, GeneralRuntimeTensor<T, Alloc> &tile) const {
+    TensorEntry const &entry = find_tile("TensorFile::read_tile", name, coords);
+    detail::check_entry_type(_path, "TensorFile::read_tile", entry, dtype_for<T>(), std::nullopt);
+    tile.resize(std::vector<size_t>(entry.dims, entry.dims + entry.rank));
+    read_box<T>(entry, tile, tile.rank(), detail::whole_box(entry));
+}
+
 // ── Rank-erased overloads ────────────────────────────────────────────
 
 template <typename T>
@@ -588,7 +789,7 @@ void TensorFile::write(std::string_view name, einsums::detail::TensorImpl<T> con
 
 template <typename T>
 void TensorFile::read(std::string_view name, einsums::detail::TensorImpl<T> &tensor) {
-    auto const &entry = find_entry(name);
+    auto const &entry = find_dense("TensorFile::read", name);
     detail::check_entry_type(_path, "TensorFile::read", entry, dtype_for<T>(), tensor.rank());
     for (size_t d = 0; d < tensor.rank(); ++d) {
         if (entry.dims[d] != tensor.dim(d)) {
@@ -603,7 +804,7 @@ void TensorFile::read(std::string_view name, einsums::detail::TensorImpl<T> &ten
 
 template <typename T, typename Alloc>
 void TensorFile::read(std::string_view name, GeneralRuntimeTensor<T, Alloc> &tensor) {
-    auto const &entry = find_entry(name);
+    auto const &entry = find_dense("TensorFile::read", name);
     detail::check_entry_type(_path, "TensorFile::read", entry, dtype_for<T>(), std::nullopt);
 
     std::vector<size_t> dims(entry.rank);
@@ -635,7 +836,7 @@ void TensorFile::write(std::string_view name, GeneralRuntimeTensor<T, Alloc> con
 template <typename T, typename Alloc>
 void TensorFile::read_slice(std::string_view name, GeneralRuntimeTensor<T, Alloc> &tensor,
                             std::vector<std::pair<size_t, size_t>> const &ranges) {
-    auto const &entry = find_entry(name);
+    auto const &entry = find_dense("TensorFile::read_slice", name);
     detail::check_entry_type(_path, "TensorFile::read_slice", entry, dtype_for<T>(), std::nullopt);
     detail::check_slab_ranges(_path, "TensorFile::read_slice", entry, ranges);
 
@@ -650,7 +851,7 @@ void TensorFile::read_slice(std::string_view name, GeneralRuntimeTensor<T, Alloc
 template <typename T, typename Alloc>
 void TensorFile::write_slice(std::string_view name, GeneralRuntimeTensor<T, Alloc> const &tensor,
                              std::vector<std::pair<size_t, size_t>> const &ranges) {
-    auto const &entry = find_entry(name);
+    auto const &entry = find_dense("TensorFile::write_slice", name);
     detail::check_entry_type(_path, "TensorFile::write_slice", entry, dtype_for<T>(), std::nullopt);
     detail::check_slab_ranges(_path, "TensorFile::write_slice", entry, ranges);
     if (tensor.rank() != entry.rank) {

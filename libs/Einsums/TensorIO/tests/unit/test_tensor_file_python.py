@@ -322,3 +322,69 @@ def test_row_major_process_reads_a_column_major_file(etn_path, dtype):
     einsums.io.write(etn_path, "A", A)
 
     _run_row_major_child(etn_path, dtype, "read")
+
+
+_TILED = {
+    np.float32: "TiledRuntimeTensorF",
+    np.float64: "TiledRuntimeTensorD",
+    np.complex64: "TiledRuntimeTensorC",
+    np.complex128: "TiledRuntimeTensorZ",
+}
+
+
+def _tiled(name, grid, stored, dtype, base=1.0):
+    """A tiled tensor of ``dtype`` storing the tiles ``stored``, each filled with distinct values."""
+    t = getattr(einsums, _TILED[np.dtype(dtype).type])(name, grid)
+    for n, coords in enumerate(stored):
+        t.add_tile(list(coords))
+        view = np.asarray(t.tile_view(list(coords)), copy=False)
+        values = base + 100 * n + np.arange(view.size, dtype=np.float64).reshape(view.shape)
+        if np.dtype(dtype).kind == "c":
+            values = values - 0.5j * values
+        view[...] = values.astype(dtype)
+    return t
+
+
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_tiled_roundtrip_and_one_tile(etn_path, dtype):
+    """A tiled tensor stores its grid and exactly its tiles, each readable on its own."""
+    grid = [[2, 3], [1, 2, 2]]
+    stored = [(0, 0), (1, 2), (0, 1)]
+    t = _tiled("T", grid, stored, dtype)
+
+    f = einsums.io.TensorFile(etn_path, einsums.io.Mode.Write)
+    f.write("T", t)
+    del f
+
+    g = einsums.io.TensorFile(etn_path, einsums.io.Mode.Read)
+    assert g.is_tiled("T")
+    assert g.tensor_names() == ["T"]
+    assert g.tile_sizes("T") == grid
+    assert g.tiles("T") == sorted([list(c) for c in stored])
+
+    back = getattr(einsums, _TILED[np.dtype(dtype).type])("back", [[5], [5]])
+    g.read("T", back)
+    assert back.num_filled_tiles() == len(stored)
+    for coords in stored:
+        want = np.asarray(t.tile_view(list(coords)), copy=False)
+        got = np.asarray(back.tile_view(list(coords)), copy=False)
+        np.testing.assert_array_equal(got, want)
+
+        one = einsums.create_zero_tensor("one", [1], dtype=dtype)
+        g.read_tile("T", list(coords), one)
+        np.testing.assert_array_equal(np.asarray(one, copy=False), want)
+    del g
+
+
+def test_tiled_written_one_tile_at_a_time(etn_path):
+    """An empty tiled tensor writes the grid; ``write_tile`` then fills it tile by tile."""
+    grid = [[2, 2], [3]]
+    f = einsums.io.TensorFile(etn_path, einsums.io.Mode.Write)
+    f.write("V", einsums.TiledRuntimeTensorD("V", grid))
+    assert f.tiles("V") == []
+    tile = _filled("tile", (2, 3), "float64", np.arange(6).reshape(2, 3))
+    f.write_tile("V", [1, 0], tile)
+    with pytest.raises(ValueError, match="is \\[2,3\\], and the tensor is \\[3,3\\]"):
+        f.write_tile("V", [0, 0], einsums.create_zero_tensor("wrong", [3, 3], dtype="float64"))
+    assert f.tiles("V") == [[1, 0]]
+    del f
