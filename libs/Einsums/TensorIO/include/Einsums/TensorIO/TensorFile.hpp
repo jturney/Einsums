@@ -31,9 +31,11 @@
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
 #include <Einsums/TensorIO/Format.hpp>
+#include <Einsums/TensorImpl/TensorImpl.hpp>
 
 #include <algorithm>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -117,6 +119,19 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     /// Read this rank's local partition of a distributed tensor.
     template <typename T, size_t Rank>
     void read_local(std::string_view name, Tensor<T, Rank> &tensor, int rank);
+
+    // ── Rank-erased overloads, for code that holds only a tensor's TensorImpl ──
+
+    /// Write the tensor @p tensor describes, of any rank, layout or owning type, as a new entry.
+    /// @throws std::invalid_argument when its rank is more than an entry holds.
+    template <typename T>
+    void write(std::string_view name, einsums::detail::TensorImpl<T> const &tensor);
+
+    /// Read a full entry into the tensor @p tensor describes, whose extents must already be the
+    /// entry's: a TensorImpl cannot be resized.
+    /// @throws std::invalid_argument when the entry's type or extents are not the tensor's.
+    template <typename T>
+    void read(std::string_view name, einsums::detail::TensorImpl<T> &tensor);
 
     // ── RuntimeTensor overloads, which the Python bindings call ─────────
 
@@ -553,6 +568,35 @@ void TensorFile::reserve(std::string_view name, std::vector<size_t> const &dims,
     } else {
         entry.set_stored_order(stored_order);
     }
+}
+
+// ── Rank-erased overloads ────────────────────────────────────────────
+
+template <typename T>
+void TensorFile::write(std::string_view name, einsums::detail::TensorImpl<T> const &tensor) {
+    detail::check_writable_rank(_path, "TensorFile::write", name, tensor.rank());
+    std::vector<size_t> const dims(tensor.dims().begin(), tensor.dims().end());
+    auto                      saved = table_state();
+    try {
+        auto const &entry = place_entry("TensorFile::write", name, dtype_for<T>(), dims, ETN_ALL_RANKS);
+        write_box<T>(entry, tensor, tensor.rank(), detail::whole_box(entry));
+    } catch (...) {
+        restore(std::move(saved));
+        throw;
+    }
+}
+
+template <typename T>
+void TensorFile::read(std::string_view name, einsums::detail::TensorImpl<T> &tensor) {
+    auto const &entry = find_entry(name);
+    detail::check_entry_type(_path, "TensorFile::read", entry, dtype_for<T>(), tensor.rank());
+    for (size_t d = 0; d < tensor.rank(); ++d) {
+        if (entry.dims[d] != tensor.dim(d)) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "TensorFile::read: '{}' in {} is {} long on axis {} where the tensor is {}",
+                                    name, _path, entry.dims[d], d, tensor.dim(d));
+        }
+    }
+    read_box<T>(entry, tensor, tensor.rank(), detail::whole_box(entry));
 }
 
 // ── RuntimeTensor overloads ──────────────────────────────────────────

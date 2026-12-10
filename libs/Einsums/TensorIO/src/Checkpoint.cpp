@@ -7,239 +7,104 @@
 #include <Einsums/ComputeGraph/Graph.hpp>
 #include <Einsums/ComputeGraph/Workspace.hpp>
 #include <Einsums/Config/Namespace.hpp>
+#include <Einsums/Errors/ThrowException.hpp>
 #include <Einsums/Logging.hpp>
-#include <Einsums/Tensor/Tensor.hpp>
 #include <Einsums/TensorIO/Checkpoint.hpp>
+#include <Einsums/TensorImpl/TensorImpl.hpp>
 
 #include <complex>
+#include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 
 EINSUMS_NAMESPACE_BEGIN(tensor_io::checkpoint)
 
 namespace {
 
-/// Runtime dispatch: write a type-erased tensor to a TensorFile.
+/**
+ * Call @p visit with the TensorImpl of the dense tensor @p handle names.
+ *
+ * A handle's object may be a Tensor, a TensorView, a RuntimeTensor or a RuntimeTensorView of any
+ * rank, and nothing on the handle tells the first two apart, so the tensor is reached through the
+ * TensorImpl every one of them shares rather than by naming its type. A handle with no TensorImpl
+ * (a bare scalar, LU pivots) or with no storage now holds nothing to save or fill, and is passed over.
+ *
+ * @throws std::invalid_argument for a tiled tensor, which has no single buffer to hold.
+ */
+template <typename Visit>
+void with_dense(compute_graph::TensorHandle const &handle, std::string_view operation, Visit &&visit) {
+    if (handle.is_tiled) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "{}: '{}' is a tiled tensor, which a checkpoint cannot hold; leave it out with the tensor_names filter",
+                                operation, handle.name);
+    }
+    void *const impl = handle.impl();
+    if (impl == nullptr) {
+        return;
+    }
+    auto go = [&]<typename T>(T /*tag*/) {
+        auto &tensor = *static_cast<einsums::detail::TensorImpl<T> *>(impl);
+        if (tensor.data() == nullptr && tensor.size() != 0) {
+            return;
+        }
+        visit(tensor);
+    };
+    switch (handle.dtype) {
+    case packed_gemm::ScalarType::Float32:
+        go(float{});
+        break;
+    case packed_gemm::ScalarType::Float64:
+        go(double{});
+        break;
+    case packed_gemm::ScalarType::Complex64:
+        go(std::complex<float>{});
+        break;
+    case packed_gemm::ScalarType::Complex128:
+        go(std::complex<double>{});
+        break;
+    default:
+        break;
+    }
+}
+
 void write_handle(TensorFile &file, compute_graph::TensorHandle const &handle) {
-    if (!handle.tensor_ptr || handle.rank == 0)
-        return;
-
-    auto go = [&]<typename T>(T /*tag*/) {
-        switch (handle.rank) {
-        case 1:
-            file.write(handle.name, *static_cast<Tensor<T, 1> const *>(handle.tensor_ptr));
-            break;
-        case 2:
-            file.write(handle.name, *static_cast<Tensor<T, 2> const *>(handle.tensor_ptr));
-            break;
-        case 3:
-            file.write(handle.name, *static_cast<Tensor<T, 3> const *>(handle.tensor_ptr));
-            break;
-        case 4:
-            file.write(handle.name, *static_cast<Tensor<T, 4> const *>(handle.tensor_ptr));
-            break;
-        default:
-            break;
-        }
-    };
-
-    switch (handle.dtype) {
-    case packed_gemm::ScalarType::Float32:
-        go(float{});
-        break;
-    case packed_gemm::ScalarType::Float64:
-        go(double{});
-        break;
-    case packed_gemm::ScalarType::Complex64:
-        go(std::complex<float>{});
-        break;
-    case packed_gemm::ScalarType::Complex128:
-        go(std::complex<double>{});
-        break;
-    default:
-        break;
-    }
+    with_dense(handle, "checkpoint::save", [&](auto const &tensor) { file.write(handle.name, tensor); });
 }
 
-/// Runtime dispatch: read a type-erased tensor from a TensorFile.
+/// Fill the tensor @p handle names from its entry; a tensor the file has no entry for is left alone.
 void read_handle(TensorFile &file, compute_graph::TensorHandle const &handle) {
-    if (!handle.tensor_ptr || handle.rank == 0)
+    if (!file.contains(handle.name)) {
         return;
-    if (!file.contains(handle.name))
-        return;
-
-    auto go = [&]<typename T>(T /*tag*/) {
-        switch (handle.rank) {
-        case 1:
-            file.read(handle.name, *static_cast<Tensor<T, 1> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 2:
-            file.read(handle.name, *static_cast<Tensor<T, 2> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 3:
-            file.read(handle.name, *static_cast<Tensor<T, 3> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 4:
-            file.read(handle.name, *static_cast<Tensor<T, 4> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        default:
-            break;
-        }
-    };
-
-    switch (handle.dtype) {
-    case packed_gemm::ScalarType::Float32:
-        go(float{});
-        break;
-    case packed_gemm::ScalarType::Float64:
-        go(double{});
-        break;
-    case packed_gemm::ScalarType::Complex64:
-        go(std::complex<float>{});
-        break;
-    case packed_gemm::ScalarType::Complex128:
-        go(std::complex<double>{});
-        break;
-    default:
-        break;
     }
+    with_dense(handle, "checkpoint::restore", [&](auto &tensor) { file.read(handle.name, tensor); });
 }
 
-/// Distributed write dispatch.
+/// A tensor distributed and not replicated is written as each rank's own part.
+bool rank_local(compute_graph::TensorHandle const &handle) {
+    return handle.is_distributed && !handle.is_replicated;
+}
+
 void write_handle_distributed(DistributedTensorFile &file, compute_graph::TensorHandle const &handle) {
-    if (!handle.tensor_ptr || handle.rank == 0)
-        return;
-
-    auto go_repl = [&]<typename T>(T /*tag*/) {
-        switch (handle.rank) {
-        case 1:
-            file.write(handle.name, *static_cast<Tensor<T, 1> const *>(handle.tensor_ptr));
-            break;
-        case 2:
-            file.write(handle.name, *static_cast<Tensor<T, 2> const *>(handle.tensor_ptr));
-            break;
-        case 3:
-            file.write(handle.name, *static_cast<Tensor<T, 3> const *>(handle.tensor_ptr));
-            break;
-        case 4:
-            file.write(handle.name, *static_cast<Tensor<T, 4> const *>(handle.tensor_ptr));
-            break;
-        default:
-            break;
+    with_dense(handle, "checkpoint::save_distributed", [&](auto const &tensor) {
+        if (rank_local(handle)) {
+            file.write_local(handle.name, tensor);
+        } else {
+            file.write(handle.name, tensor);
         }
-    };
-
-    auto go_local = [&]<typename T>(T /*tag*/) {
-        switch (handle.rank) {
-        case 1:
-            file.write_local(handle.name, *static_cast<Tensor<T, 1> const *>(handle.tensor_ptr));
-            break;
-        case 2:
-            file.write_local(handle.name, *static_cast<Tensor<T, 2> const *>(handle.tensor_ptr));
-            break;
-        case 3:
-            file.write_local(handle.name, *static_cast<Tensor<T, 3> const *>(handle.tensor_ptr));
-            break;
-        case 4:
-            file.write_local(handle.name, *static_cast<Tensor<T, 4> const *>(handle.tensor_ptr));
-            break;
-        default:
-            break;
-        }
-    };
-
-    auto dispatch = [&](auto go) {
-        switch (handle.dtype) {
-        case packed_gemm::ScalarType::Float32:
-            go(float{});
-            break;
-        case packed_gemm::ScalarType::Float64:
-            go(double{});
-            break;
-        case packed_gemm::ScalarType::Complex64:
-            go(std::complex<float>{});
-            break;
-        case packed_gemm::ScalarType::Complex128:
-            go(std::complex<double>{});
-            break;
-        default:
-            break;
-        }
-    };
-
-    if (handle.is_distributed && !handle.is_replicated)
-        dispatch(go_local);
-    else
-        dispatch(go_repl);
+    });
 }
 
-/// Distributed read dispatch.
 void read_handle_distributed(DistributedTensorFile &file, compute_graph::TensorHandle const &handle) {
-    if (!handle.tensor_ptr || handle.rank == 0)
+    if (!file.contains(handle.name)) {
         return;
-    if (!file.contains(handle.name))
-        return;
-
-    auto go_repl = [&]<typename T>(T /*tag*/) {
-        switch (handle.rank) {
-        case 1:
-            file.read(handle.name, *static_cast<Tensor<T, 1> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 2:
-            file.read(handle.name, *static_cast<Tensor<T, 2> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 3:
-            file.read(handle.name, *static_cast<Tensor<T, 3> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 4:
-            file.read(handle.name, *static_cast<Tensor<T, 4> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        default:
-            break;
+    }
+    with_dense(handle, "checkpoint::restore_distributed", [&](auto &tensor) {
+        if (rank_local(handle)) {
+            file.read_local(handle.name, tensor);
+        } else {
+            file.read(handle.name, tensor);
         }
-    };
-
-    auto go_local = [&]<typename T>(T /*tag*/) {
-        switch (handle.rank) {
-        case 1:
-            file.read_local(handle.name, *static_cast<Tensor<T, 1> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 2:
-            file.read_local(handle.name, *static_cast<Tensor<T, 2> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 3:
-            file.read_local(handle.name, *static_cast<Tensor<T, 3> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        case 4:
-            file.read_local(handle.name, *static_cast<Tensor<T, 4> *>(const_cast<void *>(handle.tensor_ptr)));
-            break;
-        default:
-            break;
-        }
-    };
-
-    auto dispatch = [&](auto go) {
-        switch (handle.dtype) {
-        case packed_gemm::ScalarType::Float32:
-            go(float{});
-            break;
-        case packed_gemm::ScalarType::Float64:
-            go(double{});
-            break;
-        case packed_gemm::ScalarType::Complex64:
-            go(std::complex<float>{});
-            break;
-        case packed_gemm::ScalarType::Complex128:
-            go(std::complex<double>{});
-            break;
-        default:
-            break;
-        }
-    };
-
-    if (handle.is_distributed && !handle.is_replicated)
-        dispatch(go_local);
-    else
-        dispatch(go_repl);
+    });
 }
 
 bool passes_filter(std::string const &name, std::unordered_set<std::string> const &filter) {

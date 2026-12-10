@@ -11,6 +11,7 @@
 #include <Einsums/ComputeGraph.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
+#include <Einsums/Tensor/TiledRuntimeTensor.hpp>
 #include <Einsums/TensorAlgebra/Detail/Index.hpp>
 #include <Einsums/TensorIO/Checkpoint.hpp>
 #include <Einsums/TensorIO/DistributedTensorFile.hpp>
@@ -769,6 +770,151 @@ TEST_CASE("Checkpoint - restore rejects a checkpoint of another dtype", "[Tensor
     REQUIRE_THROWS_AS(checkpoint::restore(tmp.path, single), std::invalid_argument);
     for (size_t i = 0; i < Cf.size(); ++i) {
         CHECK(Cf.data()[i] == 0.0F);
+    }
+}
+
+namespace {
+
+/// Fills @p tensor with values distinct across elements and dtypes, so a restore that reads the
+/// wrong place or the wrong entry cannot match.
+template <typename T>
+void fill_distinct(RuntimeTensor<T> &tensor, double offset) {
+    for (size_t i = 0; i < tensor.size(); ++i) {
+        tensor.data()[i] = static_cast<T>(offset + 0.25 * static_cast<double>(i));
+    }
+}
+
+} // namespace
+
+// Defends: checkpoint read every handle as a static Tensor<T, Rank>, so a graph over RuntimeTensors
+// (every Python graph) or a static TensorView was read as the wrong type and save segfaulted, and a
+// tensor of rank above 4 was passed over without a word.
+TEMPLATE_LIST_TEST_CASE("Checkpoint - RuntimeTensors, a view and a rank-5 tensor round-trip", "[TensorIO][Checkpoint]",
+                        testing::AllScalarTypes) {
+    TempFile const tmp("checkpoint_runtime.etn");
+
+    RuntimeTensor<TestType> A("A", std::vector<size_t>{3, 4});
+    RuntimeTensor<TestType> B("B", std::vector<size_t>{4, 2});
+    RuntimeTensor<TestType> C("C", std::vector<size_t>{3, 2});
+    RuntimeTensor<TestType> X("X", std::vector<size_t>{2, 1, 2, 1, 2});
+    RuntimeTensor<TestType> Y("Y", std::vector<size_t>{2, 1, 2, 1, 2});
+    fill_distinct(A, 1.0);
+    fill_distinct(B, 10.0);
+    fill_distinct(X, 100.0);
+    auto P  = create_random_tensor<TestType>("P", 4, 4);
+    auto Q  = create_zero_tensor<TestType>("Q", 2, 2);
+    auto Pv = P(Range{1, 3}, Range{0, 2});
+
+    cg::Graph graph("ckpt_runtime");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("ik;kj->ij", &C, A, B);
+        cg::permute("i,j,k,l,m <- i,j,k,l,m", TestType{0}, &Y, TestType{1}, X);
+        cg::permute("i,j <- j,i", TestType{0}, &Q, TestType{1}, Pv);
+    }
+    graph.execute();
+    auto const C0 = C;
+    auto const Y0 = Y;
+    auto const Q0 = Q;
+
+    checkpoint::save(tmp.path, graph);
+    TensorFile const in(tmp.path, TensorFile::Mode::Read);
+    for (auto const *name : {"A", "B", "C", "X", "Y", "Q"}) {
+        CHECK(in.contains(name));
+    }
+
+    C.zero();
+    Y.zero();
+    Q.zero();
+    checkpoint::restore(tmp.path, graph);
+    for (size_t i = 0; i < C.size(); ++i) {
+        CHECK(C.data()[i] == C0.data()[i]);
+    }
+    for (size_t i = 0; i < Y.size(); ++i) {
+        CHECK(Y.data()[i] == Y0.data()[i]);
+    }
+    for (size_t i = 0; i < Q.size(); ++i) {
+        CHECK(Q.data()[i] == Q0.data()[i]);
+    }
+}
+
+TEST_CASE("Checkpoint - a restore into a tensor of other extents is refused", "[TensorIO][Checkpoint][Error]") {
+    TempFile const        tmp("checkpoint_extents.etn");
+    RuntimeTensor<double> A("A", std::vector<size_t>{3, 4});
+    RuntimeTensor<double> C("C", std::vector<size_t>{3, 4});
+    fill_distinct(A, 1.0);
+    cg::Graph graph("ckpt_extents");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::permute("i,j <- i,j", 0.0, &C, 1.0, A);
+    }
+    checkpoint::save(tmp.path, graph);
+
+    RuntimeTensor<double> A2("A", std::vector<size_t>{4, 3});
+    RuntimeTensor<double> C2("C", std::vector<size_t>{4, 3});
+    cg::Graph             other("ckpt_extents_other");
+    {
+        cg::CaptureGuard const guard(other);
+        cg::permute("i,j <- i,j", 0.0, &C2, 1.0, A2);
+    }
+    CHECK_THROWS_WITH(checkpoint::restore(tmp.path, other),
+                      Catch::Matchers::ContainsSubstring("is 3 long on axis 0 where the tensor is 4"));
+}
+
+// Defends: a tiled tensor was read as a dense Tensor and save segfaulted. It has no single buffer,
+// so a checkpoint refuses it by name and the filter leaves it out.
+TEST_CASE("Checkpoint - a tiled tensor is refused by name, and the filter leaves it out", "[TensorIO][Checkpoint][Error]") {
+    TempFile const             tmp("checkpoint_tiled.etn");
+    TiledRuntimeTensor<double> T("T", std::vector<std::vector<int>>{{1, 2}, {1, 2}});
+    TiledRuntimeTensor<double> U("U", std::vector<std::vector<int>>{{1, 2}, {1, 2}});
+    RuntimeTensor<double>      D("D", std::vector<size_t>{3, 3});
+    RuntimeTensor<double>      E("E", std::vector<size_t>{3, 3});
+    auto                      &tile = T.tile({1, 1});
+    tile.materialize();
+    for (size_t i = 0; i < tile.size(); ++i) {
+        tile.data()[i] = 1.0 + static_cast<double>(i);
+    }
+    fill_distinct(D, 5.0);
+
+    cg::Graph graph("ckpt_tiled");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("ik;kj->ij", &U, T, T);
+        cg::permute("i,j <- j,i", 0.0, &E, 1.0, D);
+    }
+    graph.execute();
+
+    CHECK_THROWS_WITH(checkpoint::save(tmp.path, graph),
+                      Catch::Matchers::ContainsSubstring("is a tiled tensor, which a checkpoint cannot hold"));
+
+    checkpoint::save(tmp.path, graph, {"D", "E"});
+    auto const E0 = E;
+    E.zero();
+    checkpoint::restore(tmp.path, graph);
+    for (size_t i = 0; i < E.size(); ++i) {
+        CHECK(E.data()[i] == E0.data()[i]);
+    }
+}
+
+// Defends: the distributed checkpoint made the same cast as the serial one.
+TEST_CASE("Checkpoint - a distributed checkpoint of RuntimeTensors round-trips", "[TensorIO][Checkpoint]") {
+    TempFile const        tmp("checkpoint_distributed.etn");
+    RuntimeTensor<double> A("A", std::vector<size_t>{3, 4});
+    RuntimeTensor<double> C("C", std::vector<size_t>{4, 3});
+    fill_distinct(A, 2.0);
+    cg::Graph graph("ckpt_distributed");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::permute("j,i <- i,j", 0.0, &C, 1.0, A);
+    }
+    graph.execute();
+    auto const C0 = C;
+
+    checkpoint::save_distributed(tmp.path, graph);
+    C.zero();
+    checkpoint::restore_distributed(tmp.path, graph);
+    for (size_t i = 0; i < C.size(); ++i) {
+        CHECK(C.data()[i] == C0.data()[i]);
     }
 }
 
