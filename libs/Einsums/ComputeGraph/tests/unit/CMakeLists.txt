@@ -321,6 +321,7 @@ set(ComputeGraphTests
     test_tiled_conj_python.py
     test_tiled_ops_python.py
     test_tiled_parity_python.py
+    test_tiled_unary_einsum_python.py
     test_view_lifetime_python.py
     test_view_python.py
     test_nary_einsum_python.py

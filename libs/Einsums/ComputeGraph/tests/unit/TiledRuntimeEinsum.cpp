@@ -1422,3 +1422,241 @@ TEST_CASE("TiledRuntimeTensor - a captured view output with c_pf 0 zeroes the ti
     CHECK(want(std::vector<size_t>{3, 3}) == 0.0);
     REQUIRE(all_close(densify(captured), want));
 }
+
+// ── one-operand einsum over a tiled operand ──────────────────────────────────────────────────────
+
+namespace {
+
+/// Run the one-operand @p spec on tiled @p A into @p C, eager or captured (and optimized by the default
+/// pipeline), and check C against the dense one-operand einsum of the densified operand.
+template <typename T, typename CType, typename AType>
+void check_unary(char const *spec, T c_pf, CType &C, T a_pf, AType const &A, RuntimeTensor<T> const &a_dense, bool captured) {
+    INFO(spec << (captured ? ", captured" : ", eager"));
+    cg::UnaryEinsumFormatString const form{std::string_view{spec}};
+    RuntimeTensor<T>                  want = [&] {
+        if constexpr (TiledTensorConcept<CType>) {
+            return densify(C);
+        } else {
+            return RuntimeTensor<T>(C);
+        }
+    }();
+    cg::einsum(form, c_pf, &want, a_pf, a_dense);
+
+    if (captured) {
+        cg::Graph graph("tiled unary einsum");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum(form, c_pf, &C, a_pf, A);
+        }
+        auto manager = cg::PassManager::create_default();
+        graph.apply(manager);
+        graph.execute();
+    } else {
+        cg::einsum(form, c_pf, &C, a_pf, A);
+    }
+    if constexpr (TiledTensorConcept<CType>) {
+        REQUIRE(all_close(densify(C), want));
+    } else {
+        REQUIRE(all_close(C, want));
+    }
+}
+
+} // namespace
+
+TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - one-operand einsum matches the dense one", "[ComputeGraph][TiledRuntime]",
+                        testing::AllScalarTypes) {
+    using T          = TestType;
+    T const a_pf     = testing::prefactor<T>(0.75, -0.5);
+    auto    c_pf_val = GENERATE(0.0, 0.5);
+    T const c_pf     = testing::prefactor<T>(c_pf_val, 0.25);
+    bool    captured = GENERATE(false, true);
+    INFO("c_pf " << c_pf_val);
+
+    SECTION("a relabelling") {
+        auto const A = symmetric_tensor<T>("A", {kOcc, kVir, kVir}, 31);
+        auto       C = symmetric_tensor<T>("C", {kVir, kOcc, kVir}, 32);
+        check_unary("b,i,a <- i,a,b", c_pf, C, a_pf, A, densify(A), captured);
+    }
+    SECTION("a partial sum over a letter's tiles") {
+        auto const A = symmetric_tensor<T>("A", {kOcc, kVir, kVir}, 33);
+        auto       C = symmetric_tensor<T>("C", {kVir, kVir}, 34);
+        check_unary("a,b <- i,a,b", c_pf, C, a_pf, A, densify(A), captured);
+    }
+    SECTION("a trace into a tiled output") {
+        auto const G = symmetric_tensor<T>("G", {kOcc, kOcc, kVir, kVir}, 35);
+        auto       J = symmetric_tensor<T>("J", {kVir, kVir}, 36);
+        check_unary("a,b <- i,i,a,b", c_pf, J, a_pf, G, densify(G), captured);
+    }
+    SECTION("an exchange-like trace, the repeated letter apart") {
+        auto const G = symmetric_tensor<T>("G", {kVir, kOcc, kVir, kOcc}, 37);
+        auto       K = symmetric_tensor<T>("K", {kVir, kVir}, 38);
+        check_unary("p,q <- p,i,q,i", c_pf, K, a_pf, G, densify(G), captured);
+    }
+    SECTION("a diagonal kept in the output") {
+        auto const G = symmetric_tensor<T>("G", {kOcc, kVir, kOcc, kVir}, 39);
+        auto       D = symmetric_tensor<T>("D", {kOcc, kVir}, 40);
+        check_unary("i,a <- i,a,i,a", c_pf, D, a_pf, G, densify(G), captured);
+    }
+    SECTION("a full trace into a dense rank-0 scalar") {
+        auto const       G = symmetric_tensor<T>("G", {kOcc, kVir, kOcc, kVir}, 41);
+        RuntimeTensor<T> e("e", std::vector<size_t>{});
+        e.data()[0] = testing::prefactor<T>(0.25, 0.5);
+        check_unary("<- i,j,i,j", c_pf, e, a_pf, G, densify(G), captured);
+    }
+    SECTION("a matrix trace into a one-element rank-1 output") {
+        auto const       M = symmetric_tensor<T>("M", {kVir, kVir}, 42);
+        RuntimeTensor<T> e("e", std::vector<size_t>{1});
+        e.data()[0] = testing::prefactor<T>(-0.5, 0.25);
+        check_unary("<- a,a", c_pf, e, a_pf, M, densify(M), captured);
+    }
+    SECTION("a sum of every element into a scalar") {
+        auto const       A = symmetric_tensor<T>("A", {kOcc, kVir}, 43);
+        RuntimeTensor<T> e("e", std::vector<size_t>{});
+        e.data()[0] = testing::prefactor<T>(1.0, 0.0);
+        check_unary("<- i,a", c_pf, e, a_pf, A, densify(A), captured);
+    }
+}
+
+// Absent tiles of A are zero: an output tile nothing reaches is not created, an existing one nothing
+// reaches is only scaled, and a tile off a repeated letter's diagonal of tiles is never read.
+TEST_CASE("TiledRuntimeTensor - one-operand einsum over absent tiles", "[ComputeGraph][TiledRuntime]") {
+    bool const captured = GENERATE(false, true);
+    INFO((captured ? "captured" : "eager"));
+
+    TiledRuntimeTensor<double> G("G", Grid{{2, 1}, {2, 1}, {3, 2}, {3, 2}});
+    auto const                 fill = [&](std::vector<int> const &coord, double base) {
+        auto &tile = G.tile(coord);
+        tile.materialize();
+        for (size_t e = 0; e < tile.size(); ++e) {
+            tile.data()[e] = base + 0.125 * static_cast<double>(e);
+        }
+    };
+    fill({0, 0, 0, 0}, 1.0);
+    fill({1, 1, 0, 1}, -2.0);
+    fill({0, 1, 1, 1}, 1e30); // off the diagonal of i's tiles: never read
+
+    TiledRuntimeTensor<double> J("J", Grid{{3, 2}, {3, 2}});
+    J.tile({1, 0}).materialize(); // nothing reaches it: scaled only
+    for (size_t e = 0; e < J.tile({1, 0}).size(); ++e) {
+        J.tile({1, 0}).data()[e] = 4.0;
+    }
+
+    check_unary("a,b <- i,i,a,b", 0.5, J, 2.0, G, densify(G), captured);
+    REQUIRE(tile_set(J) == std::set<std::vector<int>>{{0, 0}, {0, 1}, {1, 0}});
+    CHECK(J.tile({1, 0}).data()[0] == 2.0);
+}
+
+// A view operand reads the parent's tiles cut to its spaces, as an energy reads ERI[o, v, o, v]; a
+// view output writes only its slices of the parent.
+TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - one-operand einsum through views", "[ComputeGraph][TiledRuntime]", testing::AllScalarTypes) {
+    using T             = TestType;
+    bool const captured = GENERATE(false, true);
+    T const    c_pf     = testing::prefactor<T>(0.5, 0.0);
+    T const    a_pf     = testing::prefactor<T>(1.5, 0.5);
+
+    std::vector<int> const nmo{5, 2, 3, 4};
+    std::vector<int> const nocc{2, 0, 1, 1};
+    std::vector<int>       vir;
+    for (size_t h = 0; h < nmo.size(); ++h) {
+        vir.push_back(nmo[h] - nocc[h]);
+    }
+    auto const [o, v] = occ_vir(nmo, nocc);
+
+    TiledRuntimeTensor<T> ERI("ERI", Grid{nmo, nmo, nmo, nmo});
+    fill_symmetric(ERI, 4, 0.3);
+    auto       ovov  = ERI.view({o, v, o, v});
+    auto const block = densify(copy_of(ovov));
+
+    SECTION("a view operand traced into a scalar") {
+        RuntimeTensor<T> e("e", std::vector<size_t>{});
+        e.data()[0] = testing::prefactor<T>(0.25, -0.5);
+        check_unary("<- i,a,i,a", c_pf, e, a_pf, ovov, block, captured);
+    }
+    SECTION("a view operand traced into a tiled output") {
+        TiledRuntimeTensor<T> K("K", Grid{vir, vir});
+        fill_symmetric(K, 4, -0.1);
+        check_unary("a,b <- i,a,i,b", c_pf, K, a_pf, ovov, block, captured);
+    }
+    SECTION("a view output keeps the parent's other elements") {
+        TiledRuntimeTensor<T> F("F", Grid{nmo, nmo});
+        fill_symmetric(F, 4, 0.7);
+        auto const before = densify(F);
+        auto       fvv    = F.view({v, v});
+        auto const fvv_in = densify(copy_of(fvv));
+
+        RuntimeTensor<T> want = fvv_in;
+        cg::einsum("a,b <- i,a,i,b", c_pf, &want, a_pf, block);
+        if (captured) {
+            cg::Graph graph("view output");
+            {
+                cg::CaptureGuard const guard(graph);
+                auto                   view = F.view({v, v});
+                cg::einsum("a,b <- i,a,i,b", c_pf, &view, a_pf, ovov);
+            }
+            graph.execute();
+        } else {
+            cg::einsum("a,b <- i,a,i,b", c_pf, &fvv, a_pf, ovov);
+        }
+        auto fvv_out = F.view({v, v});
+        REQUIRE(all_close(densify(copy_of(fvv_out)), want));
+        // Rows and columns of an occupied orbital are outside the view and keep their values.
+        auto const after = densify(F);
+        CHECK(after(std::vector<size_t>{0, 0}) == before(std::vector<size_t>{0, 0}));
+        CHECK(after(std::vector<size_t>{1, 4}) == before(std::vector<size_t>{1, 4}));
+    }
+}
+
+// The captured graph replays exactly the eager call: the default pipeline leaves the opaque node as
+// it is, and a second replay over changed inputs sees the change.
+TEST_CASE("TiledRuntimeTensor - captured one-operand einsum replays the eager call", "[ComputeGraph][TiledRuntime]") {
+    auto const            G       = symmetric_tensor<double>("G", {kOcc, kOcc, kVir, kVir}, 51);
+    auto                  H       = symmetric_tensor<double>("H", {kOcc, kVir, kOcc, kVir}, 52);
+    auto                  J       = symmetric_tensor<double>("J", {kVir, kVir}, 53);
+    auto                  eager_J = symmetric_tensor<double>("eager_J", {kVir, kVir}, 53);
+    RuntimeTensor<double> e("e", std::vector<size_t>{}), eager_e("eager_e", std::vector<size_t>{});
+    e.zero();
+    eager_e.zero();
+
+    cg::Graph graph("fock and energy");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("a,b <- i,i,a,b", 1.0, &J, 2.0, G);
+        cg::einsum("<- i,a,i,a", 0.0, &e, 0.5, H);
+    }
+    auto manager = cg::PassManager::create_default();
+    graph.apply(manager);
+
+    for (int replay = 0; replay < 2; ++replay) {
+        graph.execute();
+        cg::einsum("a,b <- i,i,a,b", 1.0, &eager_J, 2.0, G);
+        cg::einsum("<- i,a,i,a", 0.0, &eager_e, 0.5, H);
+        REQUIRE(all_close(densify(J), densify(eager_J)));
+        CHECK(e.data()[0] == eager_e.data()[0]);
+        H.tile({0, 0, 0, 0}).data()[0] += 1.0;
+    }
+}
+
+TEST_CASE("TiledRuntimeTensor - the one-operand tiled forms that are refused", "[ComputeGraph][TiledRuntime]") {
+    auto const A = symmetric_tensor<double>("A", {kOcc, kVir}, 60);
+
+    SECTION("a repeated letter must carry one tile partition") {
+        RuntimeTensor<double> e("e", std::vector<size_t>{});
+        CHECK_THROWS_AS(cg::einsum("<- i,i", 0.0, &e, 1.0, A), std::invalid_argument);
+    }
+    SECTION("an output letter must carry the operand's partition") {
+        TiledRuntimeTensor<double> C("C", Grid{kVir.sizes, kVir.sizes});
+        CHECK_THROWS_AS(cg::einsum("a,i <- i,a", 0.0, &C, 1.0, A), std::invalid_argument);
+    }
+    SECTION("a dense output only for a full reduction") {
+        RuntimeTensor<double> C("C", std::vector<size_t>{4});
+        CHECK_THROWS_AS(cg::einsum("i <- i,a", 0.0, &C, 1.0, A), std::invalid_argument);
+    }
+    SECTION("a full reduction's dense output holds one element") {
+        RuntimeTensor<double> e("e", std::vector<size_t>{2});
+        CHECK_THROWS_AS(cg::einsum("<- i,a", 0.0, &e, 1.0, A), std::invalid_argument);
+    }
+    SECTION("not in place") {
+        auto X = symmetric_tensor<double>("X", {kOcc, kOcc}, 61);
+        CHECK_THROWS_AS(cg::einsum("j,i <- i,j", 0.0, &X, 1.0, X), std::invalid_argument);
+    }
+}

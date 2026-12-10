@@ -7148,11 +7148,132 @@ void einsum(UnaryEinsumFormatString spec, CType *C, AType const &A) {
     einsum(spec, T{0}, C, T{1}, A);
 }
 
+namespace detail {
+
+/**
+ * @brief The tiled one-operand einsum on a parsed spec, eager or captured.
+ *
+ * Captured, a view is handled as by the two-operand tiled einsum: an input view becomes a copy of its
+ * slices into a graph-owned tiled tensor, and an output view a graph-owned copy that is filled from
+ * the view, written, and copied back into the parent's slices. What remains is recorded as one opaque
+ * ``Custom`` node that runs @ref tiled_runtime_unary_einsum, listing C as its last input when
+ * @p c_pf makes it read C.
+ */
+template <typename T, typename AType, typename CType>
+void tiled_unary_einsum_parsed(ParsedUnaryEinsumSpec const &parsed, T c_pf, CType *C, T a_pf, AType const &A) {
+    constexpr bool a_view = std::is_same_v<AType, TiledRuntimeTensorView<T>>;
+    constexpr bool c_view = std::is_same_v<CType, TiledRuntimeTensorView<T>>;
+
+    auto &ctx = CaptureContext::current();
+    if constexpr (a_view || c_view) {
+        if (!ctx.is_capturing()) {
+            WAGGLE_ZONE("unary einsum eager");
+            tiled_runtime_unary_einsum<T>(parsed, c_pf, C, a_pf, A);
+            return;
+        }
+        Graph                       &graph = *ctx.graph();
+        TiledRuntimeTensor<T> const &a     = [&]() -> TiledRuntimeTensor<T> const     &{
+            if constexpr (a_view) {
+                return capture_tiled_view_input<T>(ctx, graph, A, "A");
+            } else {
+                return A;
+            }
+        }();
+        if constexpr (c_view) {
+            // Copied in whatever c_pf is, as for the two-operand einsum: the eager call scales the
+            // view's slice of every tile its parent stores, so the copy must hold those tiles.
+            auto &c = graph.declare_zero_tiled_tensor<T>(fmt::format("{} [view copy, C]", C->parent().name()), C->tile_sizes(),
+                                                         /*intermediate=*/true);
+            capture_tiled_view_copy<T>(ctx, *C, c, /*into_parent=*/false);
+            tiled_unary_einsum_parsed<T>(parsed, c_pf, &c, a_pf, a);
+            capture_tiled_view_copy<T>(ctx, *C, c, /*into_parent=*/true);
+        } else {
+            tiled_unary_einsum_parsed<T>(parsed, c_pf, C, a_pf, a);
+        }
+        return;
+    } else {
+        if (runs_eagerly(ctx, "cg::einsum", C, A)) {
+            WAGGLE_ZONE("unary einsum eager");
+            tiled_runtime_unary_einsum<T>(parsed, c_pf, C, a_pf, A);
+            return;
+        }
+
+        WAGGLE_ZONE("unary einsum capture");
+        auto [a_id, a_slot] = ctx.get_slot(A);
+        auto [c_id, c_slot] = ctx.get_slot(*C);
+
+        auto executor = [parsed, c_pf, a_pf, a_slot, c_slot]() {
+            WAGGLE_ZONE("unary einsum execute");
+            tiled_runtime_unary_einsum<T>(parsed, c_pf, static_cast<CType *>(c_slot->ptr), a_pf, *static_cast<AType const *>(a_slot->ptr));
+        };
+        // Custom and opaque, as the two-operand tiled einsum is when nothing lowers it: no dense pass
+        // may read it as an einsum of single buffers. With no descriptor to say whether it reads C,
+        // C is listed as the last input here when c_pf makes it.
+        std::vector<TensorId> inputs{a_id};
+        if (c_pf != T{0}) {
+            inputs.push_back(c_id);
+        }
+        ctx.record(OpKind::Custom, fmt::format("tiled einsum: {}", parsed.render()), std::move(inputs), {c_id}, std::move(executor));
+    }
+}
+
+} // namespace detail
+
+/**
+ * @brief One-operand einsum over a tiled operand: a relabelling, diagonal, trace, partial trace or
+ *        axis sum of a @ref TiledRuntimeTensor or a view of one.
+ *
+ * @code
+ * cg::einsum("a,b <- i,i,a,b", 0.0, &J, 1.0, G);  // J(a,b) = sum_i G(i,i,a,b), J tiled
+ * cg::einsum(" <- i,j,i,j", 0.0, &e, 1.0, G);      // e a dense rank-0 tensor
+ * @endcode
+ *
+ * ``C = c_pf * C + a_pf * einsum(A)``, with the dense one-operand einsum's semantics applied tile by
+ * tile (see detail::tiled_runtime_unary_einsum): an output tile sums every stored tile of A that
+ * matches it on C's letters, a letter repeated in A reads only the tiles on that diagonal of tiles and
+ * the diagonal inside each, and absent tiles are zero. Every letter must carry one tile partition
+ * wherever it appears. C is tiled, or, when the spec has no output letters, a dense tensor of one
+ * element. Captured, it is recorded as an opaque ``Custom`` node, with a view first copied into a
+ * graph-owned tiled tensor as for the two-operand tiled einsum.
+ *
+ * @param[in]     spec   ``"<output> <- <operand>"``, with no ``;``. The operand may be wrapped in
+ *                       ``conj(...)``.
+ * @param[in]     c_pf   Prefactor on C.
+ * @param[in,out] C      The output: tiled, or a dense one-element tensor for a full reduction.
+ * @param[in]     a_pf   Prefactor on the reduced operand.
+ * @param[in]     A      The tiled operand.
+ * @param[in]     conj_a Conjugate A; a no-op on a real one. ORed with a ``conj(...)`` wrapper.
+ * @throws std::invalid_argument When the spec is malformed, a rank differs from its index count, a
+ *         letter's tile partition differs between the places it appears, a dense C has output letters
+ *         or more than one element, or C and A are the same tiled tensor.
+ * @versionadded{2.0.0}
+ */
+template <TiledTensorConcept AType, typename CType>
+    requires(TiledTensorConcept<CType> || BasicTensorConcept<CType>) && std::is_same_v<typename AType::ValueType, typename CType::ValueType>
+void einsum(UnaryEinsumFormatString spec, typename AType::ValueType c_pf, CType *C, typename AType::ValueType a_pf, AType const &A,
+            bool conj_a = false) {
+    using T                      = typename AType::ValueType;
+    ParsedUnaryEinsumSpec parsed = detail::parse_unary_einsum_or_throw(spec);
+    parsed.conj_a                = IsComplexV<T> && (parsed.conj_a || conj_a);
+    detail::tiled_unary_einsum_parsed<T>(parsed, c_pf, C, a_pf, A);
+}
+
+/// One-operand einsum over a tiled operand with the default prefactors: C is overwritten with einsum(A).
+/// @versionadded{2.0.0}
+template <TiledTensorConcept AType, typename CType>
+    requires(TiledTensorConcept<CType> || BasicTensorConcept<CType>) && std::is_same_v<typename AType::ValueType, typename CType::ValueType>
+void einsum(UnaryEinsumFormatString spec, CType *C, AType const &A) {
+    using T = typename AType::ValueType;
+    einsum(spec, T{0}, C, T{1}, A);
+}
+
 /// Graph-aware one-operand einsum, as ``einsums.einsum(spec, C, A)`` reaches it.
 ///
 /// ``einsums.einsum`` routes here when it is given one operand; see the C++ ``cg::einsum`` with a
 /// single operand for the semantics. A letter may repeat in the operand, as
-/// ``einsum("i,j <- i,j,i,j", D, X)``, numpy's ``"ijij->ij"``.
+/// ``einsum("i,j <- i,j,i,j", D, X)``, numpy's ``"ijij->ij"``. The operand may be tiled, a
+/// ``TiledRuntimeTensor`` or a view of one; the output is then tiled too, or a dense one-element
+/// tensor when the spec has no output letters, as ``einsum("<- i,j,i,j", e, G)``.
 /// @versionadded{2.0.0}
 template <TensorConcept AType, TensorConcept CType>
     requires(std::is_same_v<typename AType::ValueType, typename CType::ValueType>)
@@ -7174,6 +7295,31 @@ APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<std::complex
 APIARY_INSTANTIATE_AS("unary_einsum", einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>, einsums::RuntimeTensorView<std::complex<double>>)
 APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<std::complex<double>>, einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
 APIARY_INSTANTIATE_AS("unary_einsum", einsums::RuntimeTensorView<std::complex<double>>, einsums::RuntimeTensorView<std::complex<double>>)
+// a tiled operand (A, C order): a tiled output, or a dense one-element output for a full reduction
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<float>, einsums::TiledRuntimeTensor<float>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<float>, einsums::TiledRuntimeTensorView<float>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<float>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<float>, einsums::TiledRuntimeTensor<float>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<float>, einsums::TiledRuntimeTensorView<float>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<float>, einsums::GeneralRuntimeTensor<float, std::allocator<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<double>, einsums::TiledRuntimeTensor<double>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<double>, einsums::TiledRuntimeTensorView<double>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<double>, einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<double>, einsums::TiledRuntimeTensor<double>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<double>, einsums::TiledRuntimeTensorView<double>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<double>, einsums::GeneralRuntimeTensor<double, std::allocator<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<std::complex<float>>, einsums::TiledRuntimeTensor<std::complex<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<std::complex<float>>, einsums::TiledRuntimeTensorView<std::complex<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<std::complex<float>>, einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<std::complex<float>>, einsums::TiledRuntimeTensor<std::complex<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<std::complex<float>>, einsums::TiledRuntimeTensorView<std::complex<float>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<std::complex<float>>, einsums::GeneralRuntimeTensor<std::complex<float>, std::allocator<std::complex<float>>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<std::complex<double>>, einsums::TiledRuntimeTensor<std::complex<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<std::complex<double>>, einsums::TiledRuntimeTensorView<std::complex<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensor<std::complex<double>>, einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::TiledRuntimeTensor<std::complex<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::TiledRuntimeTensorView<std::complex<double>>)
+APIARY_INSTANTIATE_AS("unary_einsum", einsums::TiledRuntimeTensorView<std::complex<double>>, einsums::GeneralRuntimeTensor<std::complex<double>, std::allocator<std::complex<double>>>)
 // clang-format on
 void unary_einsum_python(std::string const &spec, CType *C, AType const &A, typename CType::ValueType c_pf = typename CType::ValueType{0},
                          typename AType::ValueType a_pf = typename AType::ValueType{1}, bool conj_a = false) {

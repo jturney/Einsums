@@ -7,7 +7,8 @@
 
 #include <Einsums/Config.hpp>
 
-#include <Einsums/ComputeGraph/Detail/ErasedEinsum.hpp> // ParsedEinsumSpec + dispatch::erased_string_einsum
+#include <Einsums/ComputeGraph/Detail/ErasedEinsum.hpp>     // ParsedEinsumSpec + dispatch::erased_string_einsum
+#include <Einsums/ComputeGraph/Detail/ErasedOperations.hpp> // eager_unary_einsum
 #include <Einsums/ComputeGraph/Detail/TiledPricing.hpp>
 #include <Einsums/Errors/ThrowException.hpp>
 #include <Einsums/Tensor/TiledRuntimeTensor.hpp>
@@ -922,6 +923,146 @@ void tiled_runtime_reduction(ParsedEinsumSpec const &parsed, T c_pf, CType *C, T
         });
     }
     last_tiled_lowering() = "reduction";
+}
+
+/**
+ * @brief Tiled one-operand einsum: ``C = c_pf C + a_pf einsum(A)``, a relabelling, diagonal, trace,
+ *        partial trace or axis sum of a tiled operand, applied tile by tile.
+ *
+ * Each stored tile of A adds into the output tile at its coordinates on C's letters, through the
+ * dense one-operand einsum, so an output tile sums every stored tile of A that matches it on C's
+ * letters and a summed letter runs over all its tiles. A letter repeated in A reads only the tiles
+ * whose coordinates agree on those axes, and takes the diagonal inside each, so those axes must share
+ * one tile partition. Absent tiles of A are zero. The tiles of A are visited in ascending order of
+ * their coordinates, so every output element sums its terms in a fixed order.
+ *
+ * C is tiled (a @ref TiledRuntimeTensor or a view of one) or, when the spec has no output letters, a
+ * dense tensor of one element. A tiled C is handled as by @ref tiled_runtime_einsum: its existing
+ * tiles are scaled by @p c_pf once up front (zeroed when it is 0), and a tile some tile of A reaches is
+ * created when absent; a tile with no elements is created but adds nothing. A dense C is scaled by
+ * @p c_pf once, also when A stores no tile.
+ *
+ * @throws std::invalid_argument If a rank differs from its index count, a letter does not carry one
+ * tile partition everywhere it appears, C is dense but has output letters or more than one element,
+ * or C and A are the same tiled tensor.
+ */
+template <typename T, typename CType, typename AType>
+void tiled_runtime_unary_einsum(ParsedUnaryEinsumSpec const &parsed, T c_pf, CType *C, T a_pf, AType const &A) {
+    constexpr bool c_tiled = TiledTensorConcept<CType>;
+    auto const    &aidx    = parsed.a_indices;
+    auto const    &cidx    = parsed.c_indices;
+    auto const    &a_sizes = tiled_access::sizes(A);
+
+    if (a_sizes.size() != aidx.size()) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum (tiled) '{}': the operand has rank {} but the spec names {} indices",
+                                parsed.raw, a_sizes.size(), aidx.size());
+    }
+    if constexpr (c_tiled) {
+        if (tiled_access::sizes(*C).size() != cidx.size()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum (tiled) '{}': the output has rank {} but the spec names {} indices",
+                                    parsed.raw, tiled_access::sizes(*C).size(), cidx.size());
+        }
+        if (static_cast<void const *>(&tiled_access::stored(*C)) == static_cast<void const *>(&tiled_access::stored(A))) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "cg::einsum (tiled) '{}': the output and the operand are the same tiled tensor; a one-operand einsum "
+                                    "does not run in place",
+                                    parsed.raw);
+        }
+        if (auto const bad = misaligned_reduction_letter(aidx, a_sizes, cidx, tiled_access::sizes(*C)); !bad.empty()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "cg::einsum (tiled) '{}': index '{}' does not carry one tile partition everywhere it appears; aligned "
+                                    "tile partitions are required",
+                                    parsed.raw, bad);
+        }
+    } else {
+        if (!cidx.empty()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "cg::einsum '{}': a tiled operand takes a dense output only for a full reduction (no output letters); "
+                                    "make the output tiled",
+                                    parsed.raw);
+        }
+        if (C->impl().size() != 1) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::einsum '{}': the output of a full reduction must hold one element, not {}",
+                                    parsed.raw, C->impl().size());
+        }
+        if (auto const bad = misaligned_reduction_letter(aidx, a_sizes, {}, {}); !bad.empty()) {
+            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                    "cg::einsum (tiled) '{}': index '{}' does not carry one tile partition everywhere it appears; aligned "
+                                    "tile partitions are required",
+                                    parsed.raw, bad);
+        }
+    }
+
+    // Scale the output once, before any tile adds into it.
+    if constexpr (c_tiled) {
+        std::vector<std::vector<int>> existing;
+        existing.reserve(tiled_access::stored(*C).size());
+        for (auto const &[coord, tile] : tiled_access::stored(*C)) {
+            existing.push_back(coord);
+        }
+        for (auto const &coord : existing) {
+            tiled_access::write(*C, coord, [&](auto &tile) {
+                if (c_pf == T{0}) {
+                    tile.zero();
+                } else if (c_pf != T{1}) {
+                    tile *= c_pf;
+                }
+            });
+        }
+    } else {
+        T &e = C->impl().data()[0];
+        e    = c_pf == T{0} ? T{0} : c_pf * e;
+    }
+
+    // Where each output letter sits in A: its first axis there.
+    std::vector<std::size_t> c_from_a(cidx.size());
+    for (std::size_t k = 0; k < cidx.size(); ++k) {
+        c_from_a[k] = static_cast<std::size_t>(std::ranges::find(aidx, cidx[k]) - aidx.begin());
+    }
+    // Whether a tile of A lies on every repeated letter's diagonal of tiles.
+    auto const on_diagonal = [&](std::vector<int> const &coord) {
+        for (std::size_t p = 0; p < aidx.size(); ++p) {
+            for (std::size_t q = p + 1; q < aidx.size(); ++q) {
+                if (aidx[p] == aidx[q] && coord[p] != coord[q]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    auto const                   &a_stored = tiled_access::stored(A);
+    std::vector<std::vector<int>> a_coords;
+    a_coords.reserve(a_stored.size());
+    for (auto const &[coord, tile] : a_stored) {
+        if (on_diagonal(coord)) {
+            a_coords.push_back(coord);
+        }
+    }
+    std::ranges::sort(a_coords);
+
+    std::vector<int> ccoord(cidx.size());
+    for (auto const &a_coord : a_coords) {
+        tiled_access::read(A, a_coord, a_stored.at(a_coord), [&](auto const &a_tile) {
+            if constexpr (c_tiled) {
+                for (std::size_t k = 0; k < cidx.size(); ++k) {
+                    ccoord[k] = a_coord[c_from_a[k]];
+                }
+                tiled_access::write(*C, ccoord, [&](auto &c_tile) { // infer-and-create
+                    if (a_tile.size() == 0 || c_tile.size() == 0) {
+                        return;
+                    }
+                    // c_pf == 1: the output was scaled above, and a created tile starts zeroed.
+                    eager_unary_einsum<T>(parsed, T{1}, c_tile.impl(), a_pf, a_tile.impl());
+                });
+            } else {
+                if (a_tile.size() == 0) {
+                    return;
+                }
+                eager_unary_einsum<T>(parsed, T{1}, C->impl(), a_pf, a_tile.impl());
+            }
+        });
+    }
 }
 
 EINSUMS_NAMESPACE_END(compute_graph::detail)
