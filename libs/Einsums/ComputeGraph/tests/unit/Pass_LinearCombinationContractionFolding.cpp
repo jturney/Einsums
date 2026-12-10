@@ -649,3 +649,34 @@ TEST_CASE("LCCF - equal-sized groups fold in program order, not hash order", "[C
         }
     }
 }
+
+TEST_CASE("LCCF - reads that repeat a letter are declined, not folded", "[ComputeGraph][Passes][LCCF]") {
+    // out = 2 Σ D(i,j) B(i,k,j,k) - Σ D(i,j) B(k,i,j,k): both reads of B sort to i,j,k,k, but
+    // with k repeated neither is a permutation of the other. Folding them built L with a permute
+    // whose axis map was not a permutation, which threw when the graph ran.
+    auto D = create_random_tensor<double>("D", 3, 3);
+    auto B = create_random_tensor<double>("B", 3, 3, 3, 3);
+
+    double expected = 0.0;
+    for (size_t i = 0; i < 3; i++)
+        for (size_t j = 0; j < 3; j++)
+            for (size_t k = 0; k < 3; k++)
+                expected += 2.0 * D(i, j) * B(i, k, j, k) - D(i, j) * B(k, i, j, k);
+
+    RuntimeTensor<double> const D_rt(D), B_rt(B);
+    RuntimeTensor<double>       out("out", std::vector<size_t>{});
+    out.zero();
+
+    cg::Graph graph("lccf_trace");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("<- i,j ; i,k,j,k", 0.0, &out, 2.0, D_rt, B_rt);
+        cg::einsum("<- i,j ; k,i,j,k", 1.0, &out, -1.0, D_rt, B_rt);
+    }
+    auto [modified, pass] = graph.apply<cg::passes::LinearCombinationContractionFolding>();
+    CHECK_FALSE(modified);
+    CHECK(pass.num_groups() == 0);
+
+    graph.execute();
+    REQUIRE(std::abs(out(std::vector<ptrdiff_t>{}) - expected) < 1e-11);
+}

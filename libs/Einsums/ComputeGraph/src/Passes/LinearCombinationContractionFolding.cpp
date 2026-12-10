@@ -197,6 +197,16 @@ bool LinearCombinationContractionFolding::transform(Graph &graph) {
                       fmt::format("{} members into tensor {}", cands.size(), key.output_id));
             continue;
         }
+        // Equal sorted letters are not enough: a letter repeated within one read (a trace or a
+        // diagonal, "i,k,j,k") leaves no single axis permutation from the canonical read to the
+        // others, and the L build is one permute per member.
+        bool const permutations = std::ranges::all_of(
+            cands, [&](FoldCandidate const &c) { return permutation_of(cands[0].non_shared_indices, c.non_shared_indices).has_value(); });
+        if (!permutations) {
+            note_skip("a member's read of the folded operand repeats a letter, so it is no permutation of the others",
+                      fmt::format("{} members into tensor {}", cands.size(), key.output_id));
+            continue;
+        }
         // Every non-first member must purely accumulate (c_pf == 1) so the
         // reassociation into a single contraction is exact.
         bool tail_accumulates = true;

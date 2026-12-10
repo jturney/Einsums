@@ -81,7 +81,8 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
  *   operand (same tensor id and index pattern) and reading the *other* operand
  *   from the **same** tensor with index patterns that are genuine permutations of
  *   one another (at least one member permuted, else it is duplicate-contraction
- *   territory, not this pass).
+ *   territory, not this pass). A read that repeats a letter (a trace or a diagonal,
+ *   `i,k,j,k`) is no permutation of another read, so its group is declined.
  * - Every non-first member must purely accumulate (`c_prefactor == 1`) so the
  *   reassociation is exact; the first member may seed (overwrite or any prefactor).
  *   A stray overwrite in the tail rejects the group.
