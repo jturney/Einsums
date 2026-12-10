@@ -39,6 +39,9 @@ bool complex_prefactor(Node const &node) {
     if (auto const *d = node.op_data.get_if<TiledEinsumDescriptor>()) {
         return !is_real_valued(d->params.c_pf) || !is_real_valued(d->params.ab_pf);
     }
+    if (auto const *d = node.op_data.get_if<TiledUnaryEinsumDescriptor>()) {
+        return !is_real_valued(d->c_prefactor) || !is_real_valued(d->a_prefactor);
+    }
     if (auto const *d = node.op_data.get_if<PermuteDescriptor>()) {
         return !is_real_valued(d->alpha) || !is_real_valued(d->beta);
     }
@@ -54,6 +57,9 @@ bool conjugates(Node const &node) {
     }
     if (auto const *d = node.op_data.get_if<TiledDotDescriptor>()) {
         return d->conjugated;
+    }
+    if (auto const *d = node.op_data.get_if<TiledUnaryEinsumDescriptor>()) {
+        return d->conj_a;
     }
     return false;
 }

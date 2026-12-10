@@ -875,6 +875,34 @@ struct TiledEinsumDescriptor {
 };
 
 /**
+ * @brief Metadata for a TILED one-operand einsum node (``OpKind::Custom``).
+ *
+ * ``C = c_prefactor*C + a_prefactor*einsum(A)`` over a tiled A records as ``OpKind::Custom`` and
+ * runs tile by tile through ``detail::tiled_runtime_unary_einsum``. This carries what that executor
+ * computes, so DestinationRead can tell whether the node reads C and TiledExpansion can lower it
+ * into one dense @ref OpKind::UnaryEinsum per tile of A. C is tiled, or, with no output indices, a
+ * dense tensor of one element. The executor holds its own copy; a pass that changes these must give
+ * the node a new executor through NodeEdit::set_executor.
+ *
+ * The fields are @ref UnaryEinsumDescriptor's, but the type is distinct for the reason
+ * @ref TiledEinsumDescriptor gives: passes probe ``get_if<UnaryEinsumDescriptor>`` without checking
+ * the node kind and then reason about one buffer per operand, which a tiled operand does not have.
+ *
+ * The operand and output TensorIds are on the node itself.
+ */
+struct TiledUnaryEinsumDescriptor {
+    /// The descriptor's name: its identity inside an @ref OpData and in a saved graph.
+    static constexpr std::string_view descriptor_name = "TiledUnaryEinsumDescriptor";
+    PrefactorScalar                   c_prefactor{double{0}}; ///< Prefactor on the destination (0 = overwrite).
+    PrefactorScalar                   a_prefactor{double{1}}; ///< Prefactor on the reduced operand.
+    std::vector<std::string>          c_indices;              ///< Output index names, each once.
+    std::vector<std::string>          a_indices;              ///< Operand index names, repeats allowed.
+    bool                              conj_a{false};          ///< Whether to conjugate A (a no-op for real types).
+
+    bool operator==(TiledUnaryEinsumDescriptor const &) const = default; ///< Field-wise.
+};
+
+/**
  * @brief Metadata for a copy between a tiled view and a tiled tensor of its extents (``OpKind::Custom``).
  *
  * A captured contraction cannot take a TiledRuntimeTensorView as an operand: a view of a tile is an

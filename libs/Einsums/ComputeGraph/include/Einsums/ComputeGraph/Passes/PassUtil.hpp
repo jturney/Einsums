@@ -188,6 +188,9 @@ inline void hash_range(std::size_t &h, Range const &range) {
     if (auto const *t = nd.op_data.get_if<TiledEinsumDescriptor>()) {
         return is_zero(t->params.c_pf);
     }
+    if (auto const *t = nd.op_data.get_if<TiledUnaryEinsumDescriptor>()) {
+        return is_zero(t->c_prefactor);
+    }
     if (auto const *p = nd.op_data.get_if<PermuteDescriptor>()) {
         return is_zero(p->beta);
     }

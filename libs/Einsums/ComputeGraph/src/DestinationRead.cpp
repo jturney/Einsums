@@ -59,6 +59,9 @@ bool reads_destination(Node const &node) {
     if (auto const *u = node.op_data.get_if<UnaryEinsumDescriptor>()) {
         return !is_zero(u->c_prefactor);
     }
+    if (auto const *u = node.op_data.get_if<TiledUnaryEinsumDescriptor>()) {
+        return !is_zero(u->c_prefactor);
+    }
     if (auto const *w = node.op_data.get_if<DenominatorEinsumDescriptor>()) {
         return !is_zero(w->c_prefactor);
     }
@@ -149,7 +152,7 @@ std::optional<std::size_t> destination_operand_count(Node const &node) {
         return 2; // A, B
     }
     if (node.op_data.holds<PermuteDescriptor>() || node.op_data.holds<TiledPermuteDescriptor>() ||
-        node.op_data.holds<TiledViewCopyDescriptor>()) {
+        node.op_data.holds<TiledUnaryEinsumDescriptor>() || node.op_data.holds<TiledViewCopyDescriptor>()) {
         return 1; // A, or the copy's source
     }
     if (auto const *t = node.op_data.get_if<TiledElementwiseDescriptor>()) {

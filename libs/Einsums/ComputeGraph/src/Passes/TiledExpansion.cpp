@@ -466,6 +466,26 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         return nd;
     };
 
+    // `e = pf * e` on a dense one-element tensor, `e = 0` when pf is 0, exactly as the tiled one-operand
+    // einsum scales a dense full-reduction output before adding into it. Reached through the handle's
+    // rank-erased impl, since the output may be rank 0, which no Scale node takes. It reads e only
+    // when pf is nonzero.
+    auto emit_scalar_scale = [&graph](TensorId r, PrefactorScalar pf, packed_gemm::ScalarType dt, std::string label) {
+        Node nd;
+        nd.id      = graph.reserve_node_id();
+        nd.kind    = OpKind::Custom;
+        nd.label   = std::move(label);
+        nd.inputs  = is_zero(pf) ? std::vector<TensorId>{} : std::vector<TensorId>{r};
+        nd.outputs = {r};
+        use_custom_executor(nd, [anchor = graph.anchor(), r, pf, dt]() {
+            detail::dispatch_scalar_type(dt, [&]<typename T>(T /*tag*/) {
+                T &value = static_cast<einsums::detail::TensorImpl<T> *>(anchor->graph().tensor(r).impl())->data()[0];
+                value    = is_zero(pf) ? T{0} : as<T>(pf) * value;
+            });
+        });
+        return nd;
+    };
+
     // One dense `c_tile = alpha*(a_tile/b_tile) + beta*c_tile`.
     auto emit_tile_divide = [&graph](TensorId at, TensorId bt, TensorId ct, PrefactorScalar alpha, PrefactorScalar beta,
                                      packed_gemm::ScalarType dt, std::string label) {
@@ -602,7 +622,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     // planned. Deciding first and creating second keeps a rejected candidate from
     // leaving new tiles behind, which would change how the runtime applies c_pf.
     struct Plan {
-        enum class Kind : std::uint8_t { Einsum, Scale, Axpy, Divide, Permute, Dot, Reduction, Producer, ViewCopy };
+        enum class Kind : std::uint8_t { Einsum, Scale, Axpy, Divide, Permute, Dot, Reduction, Producer, ViewCopy, UnaryEinsum };
 
         size_t                  index{0};
         Kind                    kind{Kind::Scale};
@@ -646,6 +666,12 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         // Producer: one descriptor per tile in `coords`, and the dense tensors every tile node reads.
         std::vector<OpData>   tile_descriptors;
         std::vector<TensorId> dense_inputs;
+        // UnaryEinsum: the per-tile descriptor (its C prefactor already 1), the A tiles in a_coords in
+        // the order the runtime visits them, and per A tile the C tile in c_coords, or nothing when C
+        // is the dense one-element `result_id`. The C prefactor rides in `beta` and the C tiles it
+        // scales in `leftover`; `coords` holds C tiles created without a node, for a tile with no
+        // elements.
+        UnaryEinsumDescriptor unary;
     };
     std::vector<Plan> plans;
 
@@ -1199,6 +1225,153 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 }
                 // No shared tiles is a valid reduction over nothing: the emitted
                 // node writes exactly the 0 the runtime would.
+                if (planning) {
+                    plans.push_back(std::move(p));
+                }
+                continue;
+            }
+
+            // ── Tiled one-operand einsum: C = c_pf*C + a_pf*einsum(A) ─────────────
+            // Mirrors detail::tiled_runtime_unary_einsum step for step, so the lowered graph matches
+            // the opaque node exactly: every C tile that exists when the node runs is scaled by c_pf
+            // first, then each stored A tile on every repeated letter's diagonal of tiles adds into
+            // the C tile at its coordinates on C's letters (or into the dense one-element C) through
+            // one dense one-operand einsum with C prefactor 1, in ascending order of A coordinates.
+            // Nothing is screened: the runtime creates the C tile a zero A tile reaches.
+            if (auto const *udesc = src.op_data.get_if<TiledUnaryEinsumDescriptor>()) {
+                if (operand_inputs(src).size() != 1 || src.outputs.size() != 1) {
+                    continue;
+                }
+                TensorId const a_id = src.inputs[0];
+                TensorId const c_id = src.outputs[0];
+                auto const    &a_h  = graph.tensor(a_id);
+                auto const    &c_h  = graph.tensor(c_id);
+                if (!a_h.is_tiled || a_h.dtype != c_h.dtype) {
+                    continue;
+                }
+                auto const &aidx = udesc->a_indices;
+                auto const &cidx = udesc->c_indices;
+                TiledView   av, cv;
+                if (!bind_tiled(a_h, a_id, av) || (c_h.is_tiled && !bind_tiled(c_h, c_id, cv))) {
+                    decline("an operand has no backing tiled object");
+                    continue;
+                }
+                // Every check below is one the runtime makes and throws on; declining leaves the
+                // opaque node to throw it.
+                if (av.rank != aidx.size()) {
+                    decline("the operand's rank does not match its indices");
+                    continue;
+                }
+                if (c_h.is_tiled) {
+                    if (cv.rank != cidx.size()) {
+                        decline("the output's rank does not match its indices");
+                        continue;
+                    }
+                    if (graph.buffer_of(a_id) == graph.buffer_of(c_id)) {
+                        decline("the output and the operand are the same tiled tensor");
+                        continue;
+                    }
+                    if (!detail::misaligned_reduction_letter(aidx, *av.sizes, cidx, *cv.sizes).empty()) {
+                        decline("tile partitions for a shared index disagree across operands");
+                        continue;
+                    }
+                } else {
+                    size_t elements = 1;
+                    for (size_t const d : c_h.dims) {
+                        elements *= d;
+                    }
+                    if (!cidx.empty() || elements != 1) {
+                        decline("a dense output that is not the one element of a full reduction");
+                        continue;
+                    }
+                    if (!c_h.has_impl()) {
+                        decline("the reduction's dense output has no rank-erased storage to write");
+                        continue;
+                    }
+                    if (!detail::misaligned_reduction_letter(aidx, *av.sizes, {}, {}).empty()) {
+                        decline("tile partitions for a repeated index disagree");
+                        continue;
+                    }
+                }
+
+                // Where each output letter sits in A: its first axis there, as the runtime places it.
+                std::vector<size_t> c_from_a(cidx.size());
+                for (size_t k = 0; k < cidx.size(); ++k) {
+                    c_from_a[k] = static_cast<size_t>(std::ranges::find(aidx, cidx[k]) - aidx.begin());
+                }
+                auto const on_diagonal = [&aidx](std::vector<int> const &co) {
+                    for (size_t p = 0; p < aidx.size(); ++p) {
+                        for (size_t q = p + 1; q < aidx.size(); ++q) {
+                            if (aidx[p] == aidx[q] && co[p] != co[q]) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                };
+
+                Plan p;
+                p.index     = ni;
+                p.kind      = Plan::Kind::UnaryEinsum;
+                p.touched   = c_h.is_tiled ? std::vector<TensorId>{a_id, c_id} : std::vector<TensorId>{a_id};
+                p.dtype     = c_h.dtype;
+                p.elem_size = c_h.element_size;
+                p.src_a     = av;
+                p.dst       = cv;
+                p.result_id = c_h.is_tiled ? TensorId{0} : c_id;
+                p.beta      = udesc->c_prefactor;
+                p.unary     = UnaryEinsumDescriptor{.c_prefactor = PrefactorScalar{double{1}},
+                                                    .a_prefactor = udesc->a_prefactor,
+                                                    .c_indices   = cidx,
+                                                    .a_indices   = aidx,
+                                                    .conj_a      = udesc->conj_a};
+                // The C tiles the runtime scales up front: those that exist when the node runs, which
+                // against the final sets is every tile C ever holds (see the sweep comment above).
+                std::set<std::vector<int>> reached;
+                // tiles_of's set is ordered, so this is the runtime's ascending order of coordinates.
+                for (auto const &a_co : tiles_of(a_id, av)) {
+                    if (!on_diagonal(a_co)) {
+                        continue;
+                    }
+                    std::vector<int> c_co(cidx.size());
+                    for (size_t k = 0; k < cidx.size(); ++k) {
+                        c_co[k] = a_co[c_from_a[k]];
+                    }
+                    // A tile with no elements adds nothing, and the runtime skips it, though a tiled C
+                    // still gains the tile it reaches.
+                    bool const empty = tile_bytes(av, a_co, 1) == 0 || (c_h.is_tiled && tile_bytes(cv, c_co, 1) == 0);
+                    if (c_h.is_tiled) {
+                        reached.insert(c_co);
+                    }
+                    if (empty) {
+                        if (c_h.is_tiled) {
+                            p.coords.push_back(std::move(c_co));
+                        }
+                        continue;
+                    }
+                    p.a_coords.push_back(a_co);
+                    p.c_coords.push_back(std::move(c_co));
+                }
+                if (c_h.is_tiled && !is_one(p.beta)) {
+                    auto const &pc = tiles_of(c_id, cv);
+                    p.leftover.assign(pc.begin(), pc.end());
+                    for (auto const &co : reached) {
+                        if (!pc.contains(co)) {
+                            p.leftover.push_back(co);
+                        }
+                    }
+                }
+                size_t const scales = c_h.is_tiled ? p.leftover.size() : (is_one(p.beta) ? 0 : 1);
+                if (p.a_coords.empty() && scales == 0 && p.coords.empty()) {
+                    continue; // nothing to write on any execution: leave the no-op alone
+                }
+                if (p.a_coords.size() + scales > _max_nodes) {
+                    decline(fmt::format("projected {} tile nodes exceeds the {}-node budget", p.a_coords.size() + scales, _max_nodes));
+                    continue;
+                }
+                if (c_h.is_tiled) {
+                    tiles_of(c_id, cv).insert(reached.begin(), reached.end());
+                }
                 if (planning) {
                     plans.push_back(std::move(p));
                 }
@@ -2062,6 +2235,23 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             }
             emitted.push_back(emit_tiled_reduction(std::move(as_), std::move(bs), pl.result_id, pl.spec, pl.beta, pl.ab_pf, pl.dtype,
                                                    fmt::format("tile_reduction(x{})", pl.a_coords.size())));
+            break;
+        }
+        case Plan::Kind::UnaryEinsum: {
+            // Scale first, then add, as the runtime does; see the planning comment.
+            if (pl.result_id == 0) {
+                append_scales(pl.dst, pl.leftover, pl.beta, pl.dtype, pl.elem_size, emitted);
+                for (auto const &co : pl.coords) {
+                    (void)pl.dst.tile_id(co); // created and left as the runtime leaves it
+                }
+            } else if (!is_one(pl.beta)) {
+                emitted.push_back(emit_scalar_scale(pl.result_id, pl.beta, pl.dtype, "tile_unary_einsum_scale"));
+            }
+            for (size_t i = 0; i < pl.a_coords.size(); ++i) {
+                TensorId const c = pl.result_id != 0 ? pl.result_id : pl.dst.tile_id(pl.c_coords[i]);
+                emitted.push_back(graph.make_node(OpKind::UnaryEinsum, pl.dtype, OpData{pl.unary}, {pl.src_a.tile_id(pl.a_coords[i])}, {c},
+                                                  fmt::format("tile_unary_einsum({})", fmt::join(pl.a_coords[i], ","))));
+            }
             break;
         }
         case Plan::Kind::Producer:

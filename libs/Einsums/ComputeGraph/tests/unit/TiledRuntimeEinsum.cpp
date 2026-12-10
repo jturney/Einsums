@@ -1160,11 +1160,12 @@ TiledRuntimeTensor<T> symmetric_tensor(std::string const &name, std::vector<Irre
     }
 }
 
-/// True when no node of @p graph is still an unlowered tiled einsum or permute: TiledExpansion
-/// expanded every one rather than declining.
+/// True when no node of @p graph is still an unlowered tiled einsum (of one operand or two) or permute:
+/// TiledExpansion expanded every one rather than declining.
 bool fully_expanded(cg::Graph const &graph) {
     for (auto const &nd : graph.nodes()) {
-        if (nd.op_data.holds<cg::TiledEinsumDescriptor>() || nd.op_data.holds<cg::TiledPermuteDescriptor>()) {
+        if (nd.op_data.holds<cg::TiledEinsumDescriptor>() || nd.op_data.holds<cg::TiledUnaryEinsumDescriptor>() ||
+            nd.op_data.holds<cg::TiledPermuteDescriptor>()) {
             UNSCOPED_INFO("left unexpanded: " << nd.label);
             return false;
         }
@@ -1428,7 +1429,8 @@ TEST_CASE("TiledRuntimeTensor - a captured view output with c_pf 0 zeroes the ti
 namespace {
 
 /// Run the one-operand @p spec on tiled @p A into @p C, eager or captured (and optimized by the default
-/// pipeline), and check C against the dense one-operand einsum of the densified operand.
+/// pipeline, which must lower it in full), and check C against the dense one-operand einsum of the
+/// densified operand.
 template <typename T, typename CType, typename AType>
 void check_unary(char const *spec, T c_pf, CType &C, T a_pf, AType const &A, RuntimeTensor<T> const &a_dense, bool captured) {
     INFO(spec << (captured ? ", captured" : ", eager"));
@@ -1450,6 +1452,7 @@ void check_unary(char const *spec, T c_pf, CType &C, T a_pf, AType const &A, Run
         }
         auto manager = cg::PassManager::create_default();
         graph.apply(manager);
+        CHECK(fully_expanded(graph));
         graph.execute();
     } else {
         cg::einsum(form, c_pf, &C, a_pf, A);
@@ -1606,34 +1609,186 @@ TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - one-operand einsum through views",
     }
 }
 
-// The captured graph replays exactly the eager call: the default pipeline leaves the opaque node as
-// it is, and a second replay over changed inputs sees the change.
-TEST_CASE("TiledRuntimeTensor - captured one-operand einsum replays the eager call", "[ComputeGraph][TiledRuntime]") {
-    auto const            G       = symmetric_tensor<double>("G", {kOcc, kOcc, kVir, kVir}, 51);
-    auto                  H       = symmetric_tensor<double>("H", {kOcc, kVir, kOcc, kVir}, 52);
-    auto                  J       = symmetric_tensor<double>("J", {kVir, kVir}, 53);
-    auto                  eager_J = symmetric_tensor<double>("eager_J", {kVir, kVir}, 53);
-    RuntimeTensor<double> e("e", std::vector<size_t>{}), eager_e("eager_e", std::vector<size_t>{});
-    e.zero();
-    eager_e.zero();
+namespace {
 
-    cg::Graph graph("fock and energy");
+/// Every element of @p got equals the matching element of @p want exactly: no tolerance, for a lowering that must repeat the
+/// eager call's arithmetic.
+template <typename T>
+bool identical(RuntimeTensor<T> const &got, RuntimeTensor<T> const &want) {
+    if (got.size() != want.size()) {
+        UNSCOPED_INFO("sizes " << got.size() << " and " << want.size());
+        return false;
+    }
+    for (size_t e = 0; e < got.size(); ++e) {
+        if (!(got.data()[e] == want.data()[e])) {
+            UNSCOPED_INFO("element " << e << " differs");
+            return false;
+        }
+    }
+    return true;
+}
+
+/// How many stored tiles of @p A a one-operand einsum over @p letters reads: those on every repeated
+/// letter's diagonal of tiles. Counted from the spec, not from the library's walk.
+template <typename T>
+size_t diagonal_tiles(TiledRuntimeTensor<T> const &A, std::vector<char> const &letters) {
+    size_t count = 0;
+    for (auto const &[coord, tile] : A.tiles()) {
+        bool on = true;
+        for (size_t p = 0; p < letters.size(); ++p) {
+            for (size_t q = p + 1; q < letters.size(); ++q) {
+                on = on && (letters[p] != letters[q] || coord[p] == coord[q]);
+            }
+        }
+        count += on ? 1 : 0;
+    }
+    return count;
+}
+
+size_t count_kind(cg::Graph const &graph, cg::OpKind kind) {
+    return static_cast<size_t>(std::ranges::count_if(graph.nodes(), [kind](cg::Node const &nd) { return nd.kind == kind; }));
+}
+
+} // namespace
+
+// Defends: TiledExpansion's lowering of the tiled one-operand einsum repeats the eager kernel's
+// arithmetic, step for step. Every C tile the node finds is scaled first, then each stored tile of A on
+// the diagonal adds into its C tile with C prefactor 1, in ascending order of A's coordinates, so the
+// lowered graph matches the eager call bit for bit, on the first replay and on the next, which starts
+// from what the first left. A lowering that folded c_pf into the first add, or summed the tiles in
+// another order, would differ in the last bits.
+TEMPLATE_LIST_TEST_CASE("TiledRuntimeTensor - lowered one-operand einsum matches the eager call exactly", "[ComputeGraph][TiledRuntime]",
+                        testing::AllScalarTypes) {
+    using T             = TestType;
+    double const c_pf_r = GENERATE(0.0, 1.0, 0.5);
+    T const      c_pf   = testing::prefactor<T>(c_pf_r, c_pf_r == 0.5 ? 0.25 : 0.0);
+    T const      a_pf   = testing::prefactor<T>(0.75, -0.5);
+    INFO("c_pf " << c_pf_r);
+
+    auto const run = [&](char const *spec, std::vector<char> const &letters, TiledRuntimeTensor<T> &A, auto &C, auto &eager_C) {
+        INFO(spec);
+        cg::UnaryEinsumFormatString const form{std::string_view{spec}};
+        cg::Graph                         graph("tiled unary einsum");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum(form, c_pf, &C, a_pf, A);
+        }
+        auto manager = cg::PassManager::create_default();
+        graph.apply(manager);
+        REQUIRE(fully_expanded(graph));
+        CHECK(count_kind(graph, cg::OpKind::UnaryEinsum) == diagonal_tiles(A, letters));
+
+        for (int replay = 0; replay < 2; ++replay) {
+            INFO("replay " << replay);
+            graph.execute();
+            cg::einsum(form, c_pf, &eager_C, a_pf, A);
+            if constexpr (TiledTensorConcept<std::remove_cvref_t<decltype(C)>>) {
+                REQUIRE(tile_set(C) == tile_set(eager_C));
+                REQUIRE(identical(densify(C), densify(eager_C)));
+            } else {
+                REQUIRE(identical(C, eager_C));
+            }
+            // The next replay reads a changed operand, so a stale result cannot pass.
+            auto &first = A.tiles().begin()->second;
+            first.data()[0] += testing::prefactor<T>(0.5, 0.125);
+        }
+    };
+
+    SECTION("a relabelling") {
+        auto A = symmetric_tensor<T>("A", {kOcc, kVir, kVir}, 71);
+        auto C = symmetric_tensor<T>("C", {kVir, kOcc, kVir}, 72), eager_C = symmetric_tensor<T>("eager_C", {kVir, kOcc, kVir}, 72);
+        run("b,i,a <- i,a,b", {'i', 'a', 'b'}, A, C, eager_C);
+    }
+    SECTION("a partial sum over a letter's tiles") {
+        auto A = symmetric_tensor<T>("A", {kOcc, kVir, kVir}, 73);
+        auto C = symmetric_tensor<T>("C", {kVir, kVir}, 74), eager_C = symmetric_tensor<T>("eager_C", {kVir, kVir}, 74);
+        run("a,b <- i,a,b", {'i', 'a', 'b'}, A, C, eager_C);
+    }
+    SECTION("a trace into a tiled output that starts empty") {
+        auto                  G = symmetric_tensor<T>("G", {kOcc, kOcc, kVir, kVir}, 75);
+        TiledRuntimeTensor<T> J("J", Grid{kVir.sizes, kVir.sizes}), eager_J("eager_J", Grid{kVir.sizes, kVir.sizes});
+        run("a,b <- i,i,a,b", {'i', 'i', 'a', 'b'}, G, J, eager_J);
+    }
+    SECTION("a diagonal kept in the output") {
+        auto G = symmetric_tensor<T>("G", {kOcc, kVir, kOcc, kVir}, 76);
+        auto D = symmetric_tensor<T>("D", {kOcc, kVir}, 77), eager_D = symmetric_tensor<T>("eager_D", {kOcc, kVir}, 77);
+        run("i,a <- i,a,i,a", {'i', 'a', 'i', 'a'}, G, D, eager_D);
+    }
+    SECTION("a full trace into a dense rank-0 scalar") {
+        auto             G = symmetric_tensor<T>("G", {kOcc, kVir, kOcc, kVir}, 78);
+        RuntimeTensor<T> e("e", std::vector<size_t>{}), eager_e("eager_e", std::vector<size_t>{});
+        e.data()[0] = eager_e.data()[0] = testing::prefactor<T>(0.25, 0.5);
+        run("<- i,j,i,j", {'i', 'j', 'i', 'j'}, G, e, eager_e);
+    }
+    SECTION("a matrix trace into a one-element rank-1 output") {
+        auto             M = symmetric_tensor<T>("M", {kVir, kVir}, 79);
+        RuntimeTensor<T> e("e", std::vector<size_t>{1}), eager_e("eager_e", std::vector<size_t>{1});
+        e.data()[0] = eager_e.data()[0] = testing::prefactor<T>(-0.5, 0.25);
+        run("<- a,a", {'a', 'a'}, M, e, eager_e);
+    }
+}
+
+// An operand that stores no tile still scales the output by c_pf, once: the lowering keeps the scale
+// although it emits no einsum.
+TEST_CASE("TiledRuntimeTensor - lowered one-operand einsum over an empty operand only scales", "[ComputeGraph][TiledRuntime]") {
+    TiledRuntimeTensor<double> const A("A", Grid{kOcc.sizes, kVir.sizes}); // stores no tile
+    double const                     c_pf = GENERATE(0.0, 0.5);
+
+    SECTION("into a tiled output") {
+        auto      J = symmetric_tensor<double>("J", {kVir}, 81), eager_J = symmetric_tensor<double>("eager_J", {kVir}, 81);
+        cg::Graph graph("empty operand");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("a <- i,a", c_pf, &J, 2.0, A);
+        }
+        auto manager = cg::PassManager::create_default();
+        graph.apply(manager);
+        REQUIRE(fully_expanded(graph));
+        CHECK(count_kind(graph, cg::OpKind::UnaryEinsum) == 0);
+        graph.execute();
+        cg::einsum("a <- i,a", c_pf, &eager_J, 2.0, A);
+        REQUIRE(tile_set(J) == tile_set(eager_J));
+        REQUIRE(identical(densify(J), densify(eager_J)));
+    }
+    SECTION("into a dense scalar") {
+        RuntimeTensor<double> e("e", std::vector<size_t>{});
+        e.data()[0] = 3.0;
+        cg::Graph graph("empty operand");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("<- i,a", c_pf, &e, 2.0, A);
+        }
+        auto manager = cg::PassManager::create_default();
+        graph.apply(manager);
+        REQUIRE(fully_expanded(graph));
+        graph.execute();
+        CHECK(e.data()[0] == c_pf * 3.0);
+    }
+}
+
+// Defends: a node TiledExpansion declines keeps running the eager kernel. Over the pass's node budget
+// the opaque node stays in the graph, still carrying its descriptor, and computes what the eager call
+// does.
+TEST_CASE("TiledRuntimeTensor - a declined one-operand einsum runs the eager kernel", "[ComputeGraph][TiledRuntime]") {
+    auto const G = symmetric_tensor<double>("G", {kOcc, kOcc, kVir, kVir}, 85);
+    auto       J = symmetric_tensor<double>("J", {kVir, kVir}, 86), eager_J = symmetric_tensor<double>("eager_J", {kVir, kVir}, 86);
+
+    cg::Graph graph("declined");
     {
         cg::CaptureGuard const guard(graph);
-        cg::einsum("a,b <- i,i,a,b", 1.0, &J, 2.0, G);
-        cg::einsum("<- i,a,i,a", 0.0, &e, 0.5, H);
+        cg::einsum("a,b <- i,i,a,b", 0.5, &J, 2.0, G);
     }
-    auto manager = cg::PassManager::create_default();
-    graph.apply(manager);
+    REQUIRE(diagonal_tiles(G, {'i', 'i', 'a', 'b'}) > 1);
+    cg::PassManager pm;
+    pm.add(std::make_shared<cg::passes::TiledExpansion>(1, -1.0, cg::passes::Densify::Auto, cg::passes::FuseTiles::Never));
+    graph.apply(pm);
+    REQUIRE_FALSE(fully_expanded(graph));
+    CHECK(count_kind(graph, cg::OpKind::UnaryEinsum) == 0);
 
-    for (int replay = 0; replay < 2; ++replay) {
-        graph.execute();
-        cg::einsum("a,b <- i,i,a,b", 1.0, &eager_J, 2.0, G);
-        cg::einsum("<- i,a,i,a", 0.0, &eager_e, 0.5, H);
-        REQUIRE(all_close(densify(J), densify(eager_J)));
-        CHECK(e.data()[0] == eager_e.data()[0]);
-        H.tile({0, 0, 0, 0}).data()[0] += 1.0;
-    }
+    graph.execute();
+    cg::einsum("a,b <- i,i,a,b", 0.5, &eager_J, 2.0, G);
+    REQUIRE(tile_set(J) == tile_set(eager_J));
+    REQUIRE(identical(densify(J), densify(eager_J)));
 }
 
 TEST_CASE("TiledRuntimeTensor - the one-operand tiled forms that are refused", "[ComputeGraph][TiledRuntime]") {

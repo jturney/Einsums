@@ -7155,9 +7155,10 @@ namespace detail {
  *
  * Captured, a view is handled as by the two-operand tiled einsum: an input view becomes a copy of its
  * slices into a graph-owned tiled tensor, and an output view a graph-owned copy that is filled from
- * the view, written, and copied back into the parent's slices. What remains is recorded as one opaque
- * ``Custom`` node that runs @ref tiled_runtime_unary_einsum, listing C as its last input when
- * @p c_pf makes it read C.
+ * the view, written, and copied back into the parent's slices. What remains is recorded as one
+ * ``Custom`` node that runs @ref tiled_runtime_unary_einsum and carries a
+ * @ref TiledUnaryEinsumDescriptor, which TiledExpansion lowers into one dense one-operand einsum per
+ * tile.
  */
 template <typename T, typename AType, typename CType>
 void tiled_unary_einsum_parsed(ParsedUnaryEinsumSpec const &parsed, T c_pf, CType *C, T a_pf, AType const &A) {
@@ -7202,18 +7203,22 @@ void tiled_unary_einsum_parsed(ParsedUnaryEinsumSpec const &parsed, T c_pf, CTyp
         auto [a_id, a_slot] = ctx.get_slot(A);
         auto [c_id, c_slot] = ctx.get_slot(*C);
 
+        // The reference TiledExpansion's lowering reproduces, and what runs when it declines.
         auto executor = [parsed, c_pf, a_pf, a_slot, c_slot]() {
             WAGGLE_ZONE("unary einsum execute");
             tiled_runtime_unary_einsum<T>(parsed, c_pf, static_cast<CType *>(c_slot->ptr), a_pf, *static_cast<AType const *>(a_slot->ptr));
         };
-        // Custom and opaque, as the two-operand tiled einsum is when nothing lowers it: no dense pass
-        // may read it as an einsum of single buffers. With no descriptor to say whether it reads C,
-        // C is listed as the last input here when c_pf makes it.
-        std::vector<TensorId> inputs{a_id};
-        if (c_pf != T{0}) {
-            inputs.push_back(c_id);
-        }
-        ctx.record(OpKind::Custom, fmt::format("tiled einsum: {}", parsed.render()), std::move(inputs), {c_id}, std::move(executor));
+        // Custom, with a TiledUnaryEinsumDescriptor rather than the dense UnaryEinsumDescriptor, for the
+        // reason the two-operand tiled einsum gives: no dense pass may read it as an einsum of single
+        // buffers, while TiledExpansion and DestinationRead need the spec and the prefactors. The
+        // descriptor is what lists C as the trailing input when c_pf makes the node read it.
+        TiledUnaryEinsumDescriptor desc;
+        desc.c_prefactor = PrefactorScalar{c_pf};
+        desc.a_prefactor = PrefactorScalar{a_pf};
+        desc.c_indices   = parsed.c_indices;
+        desc.a_indices   = parsed.a_indices;
+        desc.conj_a      = parsed.conj_a;
+        ctx.record(OpKind::Custom, fmt::format("tiled einsum: {}", parsed.render()), {a_id}, {c_id}, std::move(executor), std::move(desc));
     }
 }
 
@@ -7233,8 +7238,9 @@ void tiled_unary_einsum_parsed(ParsedUnaryEinsumSpec const &parsed, T c_pf, CTyp
  * matches it on C's letters, a letter repeated in A reads only the tiles on that diagonal of tiles and
  * the diagonal inside each, and absent tiles are zero. Every letter must carry one tile partition
  * wherever it appears. C is tiled, or, when the spec has no output letters, a dense tensor of one
- * element. Captured, it is recorded as an opaque ``Custom`` node, with a view first copied into a
- * graph-owned tiled tensor as for the two-operand tiled einsum.
+ * element. Captured, it is recorded as one ``Custom`` node carrying a @ref TiledUnaryEinsumDescriptor,
+ * which TiledExpansion lowers into one dense one-operand einsum per tile of A, with a view first
+ * copied into a graph-owned tiled tensor as for the two-operand tiled einsum.
  *
  * @param[in]     spec   ``"<output> <- <operand>"``, with no ``;``. The operand may be wrapped in
  *                       ``conj(...)``.

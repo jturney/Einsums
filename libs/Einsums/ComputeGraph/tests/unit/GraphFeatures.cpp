@@ -13,6 +13,7 @@
 #include <Einsums/Options/Get.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
+#include <Einsums/Tensor/TiledRuntimeTensor.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/TensorUtilities/CreateZeroTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
@@ -580,6 +581,44 @@ TEST_CASE("Graph - a node lists its destination as an input exactly when it read
         for (auto const &entry : graph.manifest().entries()) {
             CHECK(entry.id != p_id);
         }
+    }
+
+    // A tiled one-operand einsum is a Custom node, so only its descriptor says whether it reads C.
+    // Before it carried one, the capture listed C by hand and verify could not check the list.
+    SECTION("a tiled one-operand einsum lists C exactly when c_pf is nonzero") {
+        TiledRuntimeTensor<double> G("G", std::vector<std::vector<int>>{{2, 1}, {2, 1}});
+        G.tile({0, 0}).materialize();
+        G.tile({1, 1}).materialize();
+        auto const capture = [&](cg::Graph &graph, auto &C, char const *spec, double c_pf) {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum(cg::UnaryEinsumFormatString{std::string_view{spec}}, c_pf, &C, 1.0, G);
+        };
+        for (double const c_pf : {0.0, 1.0}) {
+            INFO("c_pf " << c_pf);
+            TiledRuntimeTensor<double> J("J", std::vector<std::vector<int>>{{2, 1}});
+            RuntimeTensor<double>      e("e", std::vector<size_t>{});
+            cg::Graph                  tiled("tiled output"), scalar("scalar output");
+            capture(tiled, J, "j <- i,j", c_pf);
+            capture(scalar, e, "<- i,i", c_pf);
+            for (cg::Graph const *graph : {&tiled, &scalar}) {
+                REQUIRE(graph->num_nodes() == 1);
+                auto const &node = graph->nodes().front();
+                REQUIRE(node.op_data.holds<cg::TiledUnaryEinsumDescriptor>());
+                CHECK(node.inputs.size() == (c_pf == 0.0 ? 1U : 2U));
+                CHECK(cg::reads_destination(node) == (c_pf != 0.0));
+                CHECK(cg::destination_operand_count(node) == std::optional<std::size_t>{1});
+                CHECK(cg::operand_inputs(node).size() == 1);
+                CHECK(graph->verify().empty());
+            }
+        }
+
+        TiledRuntimeTensor<double> J("J", std::vector<std::vector<int>>{{2, 1}});
+        cg::Graph                  graph("dropped read");
+        capture(graph, J, "j <- i,j", 1.0);
+        cg::detail::GraphBackdoor::nodes(graph).front().inputs.pop_back();
+        auto const problems = graph.verify();
+        REQUIRE(problems.size() == 1);
+        CHECK_THAT(problems.front(), Catch::Matchers::ContainsSubstring("reads its destination but lists 1 input(s)"));
     }
 
     SECTION("the same kinds without a descriptor are left to their lists") {
