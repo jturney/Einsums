@@ -16,11 +16,9 @@
 #include <Einsums/TensorBase/HashFunctions.hpp>
 #include <Einsums/TensorBase/Options.hpp>
 #include <Einsums/TensorBase/TensorBase.hpp>
-#include <Einsums/TypeSupport/Lockable.hpp>
 
 #include <complex>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -116,8 +114,7 @@ APIARY_INSTANTIATE_AS("TiledRuntimeTensorC", TiledRuntimeTensor<std::complex<flo
 APIARY_INSTANTIATE_AS("TiledRuntimeTensorZ", TiledRuntimeTensor<std::complex<double>>)
     // clang-format on
     TiledRuntimeTensor : public tensor_base::CoreTensor,
-                         public tensor_base::TiledTensorNoExtra,
-                         public design_pats::Lockable<std::recursive_mutex> {
+                         public tensor_base::TiledTensorNoExtra {
   public:
     /// The dense tensor type stored for each populated tile.
     using StoredType = RuntimeTensor<T>;

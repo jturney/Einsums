@@ -5,6 +5,8 @@
 
 #include <Einsums/Tensor/TiledRuntimeTensor.hpp>
 
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <Einsums/Testing.hpp>
@@ -81,4 +83,33 @@ TEST_CASE("TiledRuntimeTensor tiles follow the tensor's layout", "[tensor][tiled
         CHECK(created.stride(0) == (row_major ? 4U : 1U));
         CHECK(created.stride(1) == (row_major ? 1U : 2U));
     }
+}
+
+// A defaulted copy or move of TiledRuntimeTensor was once deleted without a word, by a mutex base
+// nothing locked; a move that may throw also makes a std::vector of tiled tensors copy every tile
+// when it grows.
+static_assert(std::is_copy_assignable_v<einsums::TiledRuntimeTensor<double>>);
+static_assert(std::is_move_assignable_v<einsums::TiledRuntimeTensor<double>>);
+static_assert(std::is_nothrow_move_constructible_v<einsums::TiledRuntimeTensor<double>>);
+static_assert(std::is_nothrow_move_assignable_v<einsums::TiledRuntimeTensor<double>>);
+
+TEST_CASE("TiledRuntimeTensor copies and assigns its grid and tiles", "[tensor][tiled]") {
+    einsums::TiledRuntimeTensor<double> a("a", std::vector<std::vector<int>>{{1, 2}, {2}});
+    auto                               &tile = a.tile({1, 0});
+    tile.materialize();
+    tile.data()[3] = 4.0;
+
+    einsums::TiledRuntimeTensor<double> b("b", std::vector<std::vector<int>>{{3}});
+    b = a;
+    REQUIRE(b.tile_sizes() == a.tile_sizes());
+    REQUIRE(b.has_tile({1, 0}));
+    CHECK(b.tile({1, 0}).data()[3] == 4.0);
+    // A copy owns its tiles.
+    b.tile({1, 0}).data()[3] = 5.0;
+    CHECK(a.tile({1, 0}).data()[3] == 4.0);
+
+    einsums::TiledRuntimeTensor<double> c("c", std::vector<std::vector<int>>{{3}});
+    c = std::move(b);
+    CHECK(c.tile_sizes() == a.tile_sizes());
+    CHECK(c.tile({1, 0}).data()[3] == 5.0);
 }
