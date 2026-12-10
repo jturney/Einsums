@@ -11,6 +11,7 @@
 #include <Einsums/ComputeGraph/Graph.hpp>
 #include <Einsums/ComputeGraph/Operations.hpp>
 #include <Einsums/ComputeGraph/Optimizer.hpp>
+#include <Einsums/ComputeGraph/Passes/Materialization.hpp>
 #include <Einsums/ComputeGraph/Passes/TiledExpansion.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
@@ -234,10 +235,71 @@ TEST_CASE("A node that uses a backed tiled tensor whole is refused at execute", 
         CHECK_THROWS_WITH(graph.execute(), Catch::Matchers::ContainsSubstring("uses tiled tensor 'A' whole"));
     }
     SECTION("when tiled expansion declined it") {
+        // A tiled element transform has no tile form, so it stays whole over C, and the einsum
+        // writing C cannot expand either without leaving that reader with no writer.
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::element_transform(&C, [](double x) { return x * x; });
+        }
+        auto            expansion = std::make_shared<cg::passes::TiledExpansion>();
         cg::PassManager manager;
-        manager.add(std::make_shared<cg::passes::TiledExpansion>(/*max_nodes=*/0));
+        manager.add(expansion);
         graph.apply(manager);
+        CHECK(expansion->num_expanded() == 0);
         CHECK_THROWS_WITH(graph.execute(), Catch::Matchers::ContainsSubstring("tiled expansion declined this node"));
+    }
+}
+
+// Large coupled-cluster runs must not fail, so the node budget, which leaves an over-large tiled
+// node whole, cannot apply to a backed tiled tensor, whose nodes cannot run whole. Nor to any node
+// linked to one: R = A B followed by E = R D declined for its size would strand R and leave the
+// node reading A whole.
+TEST_CASE("The node budget does not apply to nodes linked to a backed tiled tensor", "[TensorIO][Backing][Tiled]") {
+    TempFile const tmp("budget.etn");
+    Coords const   all{{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+    auto const     a = filled("A", all, 1.0);
+    {
+        TensorFile file(tmp.path, TensorFile::Mode::Write);
+        file.write("A", a);
+    }
+    auto const B = filled("B", all, 2.0);
+    auto const D = filled("D", all, 3.0);
+
+    auto const run = [&](bool backed) {
+        cg::Graph                  graph("budget");
+        TiledRuntimeTensor<double> A = backed ? TiledRuntimeTensor<double>("A", grid) : filled("A", all, 1.0);
+        TiledRuntimeTensor<double> R("R", grid);
+        TiledRuntimeTensor<double> E("E", grid);
+        if (backed) {
+            graph.annotate_backing(A, tensor_io::etn_backing(tmp.path, "A"));
+        }
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ij <- ik ; kj", &R, A, B);
+            cg::einsum("ij <- ik ; kj", &E, R, D);
+        }
+        // Each contraction has eight tile pairs, far over a budget of one.
+        auto expansion =
+            std::make_shared<cg::passes::TiledExpansion>(/*max_nodes=*/1, -1.0, cg::passes::Densify::Never, cg::passes::FuseTiles::Never);
+        cg::PassManager manager;
+        manager.add(expansion);
+        manager.add(std::make_shared<cg::passes::Materialization>());
+        graph.apply(manager);
+        if (backed) {
+            CHECK(expansion->num_expanded() == 2);
+            CHECK(expansion->num_declined() == 0);
+        } else {
+            CHECK(expansion->num_expanded() == 0);
+        }
+        graph.execute();
+        auto const product = testing::reference_einsum("ij <- ik ; kj", dense(a), dense(B));
+        testing::require_tensors_close(dense(E), testing::reference_einsum("ij <- ik ; kj", product, dense(D)));
+    };
+    SECTION("backed, both contractions expand") {
+        run(true);
+    }
+    SECTION("held in memory, both stay whole") {
+        run(false);
     }
 }
 

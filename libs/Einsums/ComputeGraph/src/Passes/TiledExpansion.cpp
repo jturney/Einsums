@@ -689,6 +689,53 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     };
     std::vector<Plan> plans;
 
+    // The nodes the node budget does not apply to. A backed tiled tensor's tiles are filled one
+    // at a time for tile nodes, so every node using it has to expand, however many tiles it
+    // has: one left whole cannot run. And not only the nodes that touch it: a node expands only
+    // if every node sharing its tiled tensors does, so a declined node anywhere among the tiled
+    // tensors linked to a backed one, through the nodes that read and write them, would leave
+    // the backed tensor's own nodes whole. Each group of linked tiled tensors is found by union
+    // and find over the nodes, and a node is exempt when its tiled tensors fall in a group
+    // holding a backed one.
+    std::unordered_map<TensorId, TensorId> group_of;
+    auto const                             find_group = [&group_of](TensorId tid) {
+        TensorId root = tid;
+        while (group_of.contains(root) && group_of.at(root) != root) {
+            root = group_of.at(root);
+        }
+        return root;
+    };
+    auto const tiled_ids_of = [&graph](Node const &node) {
+        std::vector<TensorId> ids;
+        for (auto const *list : {&node.inputs, &node.outputs}) {
+            for (TensorId const tid : *list) {
+                TensorId const buffer = graph.buffer_of(tid);
+                if (auto const *handle = graph.find_tensor(buffer); handle != nullptr && handle->is_tiled) {
+                    ids.push_back(buffer);
+                }
+            }
+        }
+        return ids;
+    };
+    for (size_t ni = 0; ni < n; ++ni) {
+        auto const ids = tiled_ids_of(nodes[ni]);
+        for (TensorId const tid : ids) {
+            group_of.try_emplace(tid, tid);
+        }
+        for (size_t k = 1; k < ids.size(); ++k) {
+            group_of[find_group(ids[k])] = find_group(ids[0]);
+        }
+    }
+    std::unordered_set<TensorId> backed_groups;
+    for (auto const &[tid, parent] : group_of) {
+        if (tiled_backing_of(graph, tid) != nullptr) {
+            backed_groups.insert(find_group(tid));
+        }
+    }
+    auto const exempt_from_budget = [&](Node const &node) {
+        return std::ranges::any_of(tiled_ids_of(node), [&](TensorId tid) { return backed_groups.contains(find_group(tid)); });
+    };
+
     // Two sweeps over the same walk. Sweep 0 only advances the tile sets, so by
     // its end `predicted` holds each tensor's final set. Sweep 1 re-walks and
     // builds the plans against those final sets (its own inserts are no-ops).
@@ -726,6 +773,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 report(2, fmt::format("declining '{}': {}", src.label, why));
                 EINSUMS_LOG_DEBUG("TiledExpansion: declining node {} - {}", src.id, why);
             };
+            bool const exempt      = !backed_groups.empty() && exempt_from_budget(src);
+            auto const over_budget = [&](size_t count) { return !exempt && count > _max_nodes; };
 
             // ── A producer registered outside the library ────────────────────────
             // Its codec says which tiles it writes and how to write one alone, so it becomes one
@@ -769,7 +818,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                     decline("its tiles hook names a tile outside the output's grid");
                     continue;
                 }
-                if (written->size() > _max_nodes) {
+                if (over_budget(written->size())) {
                     decline(fmt::format("projected {} tiles exceeds the {}-node budget", written->size(), _max_nodes));
                     continue;
                 }
@@ -844,7 +893,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                     if (coords.empty()) {
                         continue; // no tiles on any execution: the op is a no-op, leave it alone
                     }
-                    if (coords.size() > _max_nodes) {
+                    if (over_budget(coords.size())) {
                         decline(fmt::format("projected {} tiles exceeds the {}-node budget", coords.size(), _max_nodes));
                         continue;
                     }
@@ -906,7 +955,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                     if (coords.empty() && pc.empty()) {
                         continue;
                     }
-                    if (coords.size() + pc.size() > _max_nodes) {
+                    if (over_budget(coords.size() + pc.size())) {
                         decline(fmt::format("projected {} tiles exceeds the {}-node budget", coords.size() + pc.size(), _max_nodes));
                         continue;
                     }
@@ -965,7 +1014,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 if (coords.empty()) {
                     continue;
                 }
-                if (coords.size() > _max_nodes) {
+                if (over_budget(coords.size())) {
                     decline(fmt::format("projected {} tiles exceeds the {}-node budget", coords.size(), _max_nodes));
                     continue;
                 }
@@ -1030,7 +1079,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 if (coords.empty()) {
                     continue;
                 }
-                if (coords.size() > _max_nodes) {
+                if (over_budget(coords.size())) {
                     decline(fmt::format("projected {} tiles exceeds the {}-node budget", coords.size(), _max_nodes));
                     continue;
                 }
@@ -1146,7 +1195,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 if (p.a_coords.empty() && p.leftover.empty()) {
                     continue; // nothing stored anywhere: a no-op, leave it alone
                 }
-                if (p.a_coords.size() + p.leftover.size() > _max_nodes) {
+                if (over_budget(p.a_coords.size() + p.leftover.size())) {
                     decline(
                         fmt::format("projected {} tiles exceeds the {}-node budget", p.a_coords.size() + p.leftover.size(), _max_nodes));
                     continue;
@@ -1379,7 +1428,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 if (p.a_coords.empty() && scales == 0 && p.coords.empty()) {
                     continue; // nothing to write on any execution: leave the no-op alone
                 }
-                if (p.a_coords.size() + scales > _max_nodes) {
+                if (over_budget(p.a_coords.size() + scales)) {
                     decline(fmt::format("projected {} tile nodes exceeds the {}-node budget", p.a_coords.size() + scales, _max_nodes));
                     continue;
                 }
@@ -1552,7 +1601,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             if (total == 0) {
                 continue;
             }
-            if (total > _max_nodes) {
+            if (over_budget(total)) {
                 decline(fmt::format("projected {} tile combinations exceeds the {}-node budget", total, _max_nodes));
                 continue;
             }

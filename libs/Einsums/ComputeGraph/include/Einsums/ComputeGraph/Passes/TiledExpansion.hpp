@@ -253,7 +253,11 @@ enum class FuseTiles : std::uint8_t {
  *   and per-node graph bookkeeping is on the order of microseconds, so a large
  *   grid can cost more in overhead than the contraction saves. The pass declines
  *   above @p max_nodes rather than guessing. A gate cannot be subtly wrong the way
- *   a cost heuristic can.
+ *   a cost heuristic can. The budget does not apply to a node whose tiled tensors
+ *   are linked, through the nodes that read and write them, to a backed tiled
+ *   tensor (@ref TensorHandle::tiled_backing): such a tensor's tiles are filled
+ *   one at a time for tile nodes, so a node left whole over it cannot run, and a
+ *   declined node anywhere among the linked tensors would leave it whole.
  * - **Sparsity is decided at pass time.** For an operand written earlier in the
  *   same graph that means a prediction (see above), which holds only while every
  *   writer is one this pass understands.
@@ -279,7 +283,8 @@ enum class FuseTiles : std::uint8_t {
  */
 class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
   public:
-    /// @param max_nodes Decline to expand when the projected node count exceeds this.
+    /// @param max_nodes Decline to expand when the projected node count exceeds this, unless the
+    ///        node is linked to a backed tiled tensor.
     /// @param zero_tile_tolerance Screen a contraction's operand tiles out when
     ///        their Frobenius norm is ``<=`` this. Negative, the default, disables
     ///        screening: no tile is inspected and the emitted node set is
