@@ -10,7 +10,9 @@
 #include <Einsums/Config/Namespace.hpp>
 
 #include <cstddef>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
 
@@ -332,7 +334,10 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
         return NodeFeatures{} | NodeFeature::PermutationOperators | NodeFeature::Conjugation | NodeFeature::ComplexPrefactor |
                NodeFeature::Grouped | NodeFeature::ControlFlow | NodeFeature::Tiled | NodeFeature::RawScalar;
     }
-    void reset_stats() override { _stats = {}; }
+    void reset_stats() override {
+        _stats = {};
+        _block_reports.clear();
+    }
 
     /// @copydoc OptimizerPass::explain
     [[nodiscard]] std::vector<std::string> explain() const override;
@@ -363,6 +368,27 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
     /// available and nothing had written them since.
     [[nodiscard]] size_t num_gathers_reused() const { return _stats.num_gathers_reused; }
 
+    /**
+     * @brief The blocks one expanded tiled contraction's tile pairs form.
+     *
+     * A block is a set of tile pairs that, gathered, make one GEMM (see detail::TilePairBlock). This
+     * is analysis only: what the pass emits does not depend on it yet.
+     * @versionadded{2.0.0}
+     */
+    struct BlockReport {
+        std::string         node;           ///< The tiled contraction's label.
+        std::size_t         pairs{0};       ///< Tile pairs it runs.
+        std::size_t         blocks{0};      ///< Blocks those pairs form.
+        std::size_t         complete{0};    ///< Blocks every key combination of which is a pair.
+        double              tiles_us{0.0};  ///< Estimated microseconds, one GEMM per tile pair.
+        double              blocks_us{0.0}; ///< Estimated microseconds, one gathered GEMM per block.
+        std::vector<size_t> m, n, k;        ///< Each block's GEMM extents, in block order.
+        std::string         no_blocks;      ///< Why there are no blocks, when there are none.
+    };
+
+    /// One report per tiled contraction this run expanded, in the order they were emitted.
+    [[nodiscard]] std::vector<BlockReport> const &block_reports() const { return _block_reports; }
+
   protected:
     bool transform(Graph &graph) override;
 
@@ -389,7 +415,8 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
         size_t num_fused{0};
         size_t num_gathers_reused{0};
     };
-    Stats _stats{};
+    Stats                    _stats{};
+    std::vector<BlockReport> _block_reports;
 };
 
 EINSUMS_NAMESPACE_END(compute_graph::passes)

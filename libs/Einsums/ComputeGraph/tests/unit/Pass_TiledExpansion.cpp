@@ -19,6 +19,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <tuple>
@@ -2022,5 +2023,156 @@ TEST_CASE("TiledExpansion - a densified gather covers a tile a later node create
             INFO("replay " << replay);
             einsums::testing::require_tensors_close(dense(T), expected);
         }
+    }
+}
+
+namespace {
+
+/// A rank-4 tensor over @p spaces ('o' or 'v') holding every tile allowed in an abelian group whose
+/// irreps multiply as the XOR of their labels: the four coordinates XOR to zero.
+TiledRuntimeTensor<double> symmetric4(std::string const &name, std::string_view spaces, std::vector<int> const &occ,
+                                      std::vector<int> const &vir, std::vector<int> const &leave_out = {}) {
+    Grid g;
+    for (char s : spaces) {
+        g.push_back(s == 'o' ? occ : vir);
+    }
+    int const                  n = static_cast<int>(occ.size());
+    TiledRuntimeTensor<double> t(name, g);
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            for (int c = 0; c < n; ++c) {
+                std::vector<int> const co{a, b, c, a ^ b ^ c};
+                if (co == leave_out) {
+                    continue;
+                }
+                auto &tile = t.tile(co);
+                tile.materialize();
+                for (size_t i = 0; i < tile.size(); ++i) {
+                    tile.data()[i] = std::sin(0.3 * a + 0.2 * b + 0.1 * c + 0.01 * static_cast<double>(i));
+                }
+            }
+        }
+    }
+    return t;
+}
+
+/// Per pair irrep h, the elements of the index pairs (x, y) whose irreps multiply to h.
+std::vector<size_t> pair_extents(std::vector<int> const &x, std::vector<int> const &y) {
+    std::vector<size_t> out(x.size(), 0);
+    for (size_t h = 0; h < x.size(); ++h) {
+        for (size_t p = 0; p < x.size(); ++p) {
+            out[h] += static_cast<size_t>(x[p] * y[p ^ h]);
+        }
+    }
+    return out;
+}
+
+std::vector<std::array<size_t, 3>> block_shapes(cg::passes::TiledExpansion::BlockReport const &r) {
+    std::vector<std::array<size_t, 3>> out;
+    for (size_t b = 0; b < r.blocks; ++b) {
+        out.push_back({r.m[b], r.n[b], r.k[b]});
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+std::vector<std::array<size_t, 3>> dpd_shapes(std::vector<size_t> const &m, std::vector<size_t> const &n, std::vector<size_t> const &k) {
+    std::vector<std::array<size_t, 3>> out;
+    for (size_t h = 0; h < m.size(); ++h) {
+        out.push_back({m[h], n[h], k[h]});
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+} // namespace
+
+// The blocks are found from the tile pairs alone, and in an abelian group they are the pair
+// irreps: one block per irrep, each complete, with the extents a DPD code's matrices have. The
+// analysis changes nothing the pass emits.
+TEST_CASE("TiledExpansion - tile pairs group into one block per pair irrep", "[ComputeGraph][Passes][Tiled]") {
+    std::vector<int> const occ{2, 1, 1, 2};
+    std::vector<int> const vir{2, 1, 2, 1};
+    auto const             oo = pair_extents(occ, occ);
+    auto const             vv = pair_extents(vir, vir);
+    auto const             ov = pair_extents(occ, vir);
+
+    auto const run = [&](auto const &capture, std::string_view a_spaces, std::string_view b_spaces, std::string_view c_spaces) {
+        auto      A = symmetric4("A", a_spaces, occ, vir);
+        auto      B = symmetric4("B", b_spaces, occ, vir);
+        auto      C = symmetric4("C", c_spaces, occ, vir);
+        cg::Graph graph("blocks");
+        {
+            cg::CaptureGuard const guard(graph);
+            capture(C, A, B);
+        }
+        auto expansion =
+            std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, cg::passes::Densify::Never, cg::passes::FuseTiles::Never);
+        cg::PassManager manager;
+        manager.add(expansion);
+        graph.apply(manager);
+        REQUIRE(expansion->block_reports().size() == 1);
+        auto const report = expansion->block_reports().front();
+        // Analysis only: still one node per tile pair.
+        CHECK(expansion->num_tile_nodes() == report.pairs);
+        return report;
+    };
+
+    SECTION("particle ladder: rows ij, columns ab, contracted ef") {
+        auto const r =
+            run([](auto &C, auto const &A, auto const &B) { cg::einsum("ijab <- ijef ; abef", &C, A, B); }, "oovv", "vvvv", "oovv");
+        CHECK(r.pairs == 4 * 4 * 4 * 4);
+        CHECK(r.blocks == 4);
+        CHECK(r.complete == 4);
+        CHECK(block_shapes(r) == dpd_shapes(oo, vv, vv));
+        CHECK(r.no_blocks.empty());
+    }
+    SECTION("ring: rows ia, columns jb, contracted kc, read out of storage order") {
+        auto const r =
+            run([](auto &C, auto const &A, auto const &B) { cg::einsum("ijab <- ikac ; kbjc", &C, A, B); }, "oovv", "ovov", "oovv");
+        CHECK(r.blocks == 4);
+        CHECK(r.complete == 4);
+        CHECK(block_shapes(r) == dpd_shapes(ov, ov, ov));
+    }
+    SECTION("an index summed within one operand has no GEMM shape") {
+        auto      A = symmetric4("A", "oovv", occ, vir);
+        auto      B = symmetric4("B", "vvvv", occ, vir);
+        auto      C = symmetric4("C", "oovv", occ, vir);
+        cg::Graph graph("trace");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ijab <- ijef ; abeg", &C, A, B);
+        }
+        auto expansion =
+            std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, cg::passes::Densify::Never, cg::passes::FuseTiles::Never);
+        cg::PassManager manager;
+        manager.add(expansion);
+        graph.apply(manager);
+        REQUIRE(expansion->block_reports().size() == 1);
+        auto const &r = expansion->block_reports().front();
+        CHECK(r.blocks == 0);
+        CHECK(r.no_blocks == "an index is summed within one operand");
+    }
+    SECTION("a block missing an allowed tile is incomplete") {
+        // A file that leaves out a zero block: A's (i,j,e,f) = (0,1,2,3) tile, in pair irrep 1.
+        auto      A = symmetric4("A", "oovv", occ, vir, {0, 1, 2, 3});
+        auto      B = symmetric4("B", "vvvv", occ, vir);
+        auto      C = symmetric4("C", "oovv", occ, vir);
+        cg::Graph graph("hole");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ijab <- ijef ; abef", &C, A, B);
+        }
+        auto expansion =
+            std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, cg::passes::Densify::Never, cg::passes::FuseTiles::Never);
+        cg::PassManager manager;
+        manager.add(expansion);
+        graph.apply(manager);
+        REQUIRE(expansion->block_reports().size() == 1);
+        auto const &r = expansion->block_reports().front();
+        // The missing tile meets every B tile (a,b,2,3), one per column key of its block.
+        CHECK(r.pairs == 4 * 4 * 4 * 4 - 4);
+        CHECK(r.blocks == 4);
+        CHECK(r.complete == 3);
     }
 }

@@ -195,6 +195,16 @@ std::vector<std::string> TiledExpansion::explain() const {
             "TiledExpansion: declined {} tiled op(s) (over node budget, tile sparsity undecidable, or shared with another graph)",
             _stats.num_declined));
     }
+    for (auto const &r : _block_reports) {
+        if (r.blocks == 0) {
+            out.push_back(fmt::format("TiledExpansion: '{}': {} tile pair(s), no blocks: {}", r.node, r.pairs,
+                                      r.no_blocks.empty() ? "no tile pairs" : r.no_blocks));
+            continue;
+        }
+        out.push_back(fmt::format("TiledExpansion: '{}': {} tile pair(s) form {} block(s), {} complete; one GEMM per block "
+                                  "estimated {:.1f} us against {:.1f} us per tile pair",
+                                  r.node, r.pairs, r.blocks, r.complete, r.blocks_us, r.tiles_us));
+    }
     return out;
 }
 
@@ -660,6 +670,10 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         /// the gather/scatter traffic.
         double est_tiled_us{0.0};
         double est_dense_us{0.0};
+        /// The blocks the tile pairs form (see detail::tile_blocks), and why there are none when
+        /// the contraction has no GEMM shape to group by.
+        std::vector<detail::TilePairBlock> blocks;
+        std::string                        no_blocks;
         // Scale / Axpy / Divide / Permute
         PrefactorScalar               alpha{double{1}};
         PrefactorScalar               beta{double{0}}; ///< Divide / Permute
@@ -1651,6 +1665,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
 
             Plan                             plan;
             std::map<std::vector<int>, bool> written; // output coord -> already written once
+            std::vector<std::vector<int>>    pair_ucoords;
             for (size_t s = 0; s < total; ++s) {
                 size_t           rem = s;
                 std::vector<int> ucoord(nu);
@@ -1699,7 +1714,28 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 plan.b_coords.push_back(bcoord);
                 plan.c_coords.push_back(ccoord);
                 plan.c_pfs.push_back(node_c_pf);
+                pair_ucoords.push_back(std::move(ucoord));
                 written[ccoord] = true;
+            }
+
+            // The blocks those pairs form: which tiles would make one GEMM if gathered together.
+            {
+                auto const repeats = [](std::vector<std::string> const &idx) {
+                    std::set<std::string> const once(idx.begin(), idx.end());
+                    return once.size() != idx.size();
+                };
+                if (repeats(aidx) || repeats(bidx) || repeats(cidx)) {
+                    plan.no_blocks = "an operand repeats an index";
+                } else {
+                    std::vector<bool> in_b(nu, false);
+                    for (auto const &nm : bidx) {
+                        in_b[pos(nm)] = true;
+                    }
+                    plan.blocks = detail::tile_blocks(_cost_model, shape, in_b, pair_ucoords);
+                    if (plan.blocks.empty() && !pair_ucoords.empty()) {
+                        plan.no_blocks = "an index is summed within one operand";
+                    }
+                }
             }
 
             // The densified alternative: one contraction over the FULL extents, plus the
@@ -2180,6 +2216,19 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
 
         switch (pl.kind) {
         case Plan::Kind::Einsum: {
+            {
+                BlockReport report{.node = nodes[pl.index].label, .pairs = pl.a_coords.size(), .no_blocks = pl.no_blocks};
+                for (auto const &blk : pl.blocks) {
+                    ++report.blocks;
+                    report.complete += blk.complete ? 1 : 0;
+                    report.tiles_us += blk.tiles_us;
+                    report.blocks_us += blk.block_us;
+                    report.m.push_back(blk.m);
+                    report.n.push_back(blk.n);
+                    report.k.push_back(blk.k);
+                }
+                _block_reports.push_back(std::move(report));
+            }
             // Whichever lowering the cost model prices lower. Densifying does more
             // arithmetic but pays one launch instead of thousands, so the comparison
             // has to be in time; the class documentation records why a gate on the

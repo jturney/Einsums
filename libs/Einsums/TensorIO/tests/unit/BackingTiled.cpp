@@ -492,21 +492,40 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print)
     // integral block, and that the integrals held whole beside them would overrun.
     std::uint64_t const budget = scratch_bytes + 2 * t2_bytes + largest_block;
     // FreeInsertion's floor would keep these small tiles held; at benzene's sizes it is noise.
-    cg::PassManager manager;
-    auto            defaults = cg::PassManager::create_default();
+    cg::PassManager                             manager;
+    std::shared_ptr<cg::passes::TiledExpansion> expansion;
+    auto                                        defaults = cg::PassManager::create_default();
     for (auto const &pass : defaults.passes()) {
         if (pass->name() == "FreeInsertion") {
             manager.add(std::make_shared<cg::passes::FreeInsertion>(0));
         } else {
             manager.add(pass);
         }
+        if (auto tiled = std::dynamic_pointer_cast<cg::passes::TiledExpansion>(pass)) {
+            expansion = tiled;
+        }
     }
+    REQUIRE(expansion != nullptr);
     REQUIRE(scratch_bytes + 2 * t2_bytes + integral_bytes > budget);
     manager.set_max_memory(fmt::format("{}b", budget));
     graph.apply(manager);
 
     std::uint64_t const integral_peak = scheduled_peak(graph, "V_");
     CHECK(integral_peak <= largest_block);
+
+    // Every contraction's tile pairs form one complete block per irrep: the GEMMs a DPD code runs.
+    std::size_t contractions = 0;
+    for (auto const &report : expansion->block_reports()) {
+        INFO(report.node);
+        CHECK(report.blocks == irreps.occ.size());
+        CHECK(report.complete == report.blocks);
+        ++contractions;
+        if (print) {
+            fmt::print("{}: '{}': {} pairs in {} blocks, est {:.1f} us blocked against {:.1f} us per tile\n", tag, report.node,
+                       report.pairs, report.blocks, report.blocks_us, report.tiles_us);
+        }
+    }
+    CHECK(contractions == 4);
 
     auto expected_t2 = testing::reference_of(dense4(t2_0));
     for (int replay = 0; replay < 2; ++replay) {

@@ -50,6 +50,51 @@ struct TiledContractionShape {
  */
 [[nodiscard]] EINSUMS_EXPORT double densified_cost_us(CostModel const &model, TiledContractionShape const &shape);
 
+/**
+ * @brief One block of a tiled contraction: the tile pairs that together make one GEMM.
+ *
+ * A contraction's indices split into row indices (in C and A only), column indices (in C and B
+ * only), contracted indices (in A and B, not C) and batch indices (in all three). A tile pair has a
+ * row key, a column key and a contracted key, its tile coordinates on those indices, each taken
+ * together with its batch coordinates. Joining the three keys of every pair, the connected sets
+ * are the blocks: a block's pairs contract its row tiles against its column tiles over its
+ * contracted tiles, so gathering them makes one GEMM of the block's extents. Under an abelian point
+ * group a block is the set of tiles of one pair irrep, found here with no notion of irreps.
+ *
+ * @versionadded{2.0.0}
+ */
+struct TilePairBlock {
+    std::size_t rows{0};  ///< Distinct row keys.
+    std::size_t cols{0};  ///< Distinct column keys.
+    std::size_t ks{0};    ///< Distinct contracted keys.
+    std::size_t pairs{0}; ///< Tile pairs in the block.
+    std::size_t m{0};     ///< The block GEMM's row extent: the row keys' elements, summed.
+    std::size_t n{0};     ///< Its column extent.
+    std::size_t k{0};     ///< Its contracted extent.
+    std::size_t batch{1}; ///< Elements of the batch tiles the block shares: that many GEMMs of m x n x k.
+    /// Whether every (row, column, contracted) key combination is a pair the block holds, so the
+    /// gathered GEMM does no arithmetic the tile pairs would not. Under an abelian point group a
+    /// block is complete when every symmetry-allowed tile is stored.
+    bool   complete{false};
+    double tiles_us{0.0}; ///< Estimated microseconds for the block's pairs run one GEMM each.
+    double block_us{0.0}; ///< Estimated microseconds for gathering it, one GEMM, and scattering the result.
+};
+
+/**
+ * @brief The blocks a tiled contraction's tile pairs form.
+ *
+ * @param[in] model   Prices each block both ways.
+ * @param[in] shape   The contraction's index roles and tile partition, as the pricing above takes them.
+ * @param[in] in_b    Per unique index, whether B carries it.
+ * @param[in] ucoords One entry per tile pair the contraction runs: its tile coordinate on each unique index.
+ * @return The blocks, in the order their first pair appears in @p ucoords; empty when an index is
+ *         summed within one operand (in neither C nor the other operand), which no GEMM expresses.
+ * @versionadded{2.0.0}
+ */
+[[nodiscard]] EINSUMS_EXPORT std::vector<TilePairBlock> tile_blocks(CostModel const &model, TiledContractionShape const &shape,
+                                                                    std::vector<bool> const             &in_b,
+                                                                    std::vector<std::vector<int>> const &ucoords);
+
 /// @brief How the most recent eager tiled einsum on this thread ran: "per_tile", "densified", or
 ///        "grid_walk" (a spec whose output letters the inputs do not cover). Test introspection only,
 ///        like @c dispatch::last_dispatch_route.
