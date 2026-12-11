@@ -4080,6 +4080,11 @@ class APIARY_EXPOSE APIARY_MODULE("graph") APIARY_NOCOPY APIARY_NOMOVE EINSUMS_E
     /// leftover-scale rule (einsum's c_pf, direct_division's and permute's
     /// beta apply to every stored tile, so stale tiles from a previous
     /// iteration are zeroed, not kept).
+    ///
+    /// Once TiledExpansion lowers the ops on it to per-tile nodes, each tile
+    /// is deferred and zeroed on its own: allocated before its first writer,
+    /// freed after its last reader or placed in MemoryPlanning's arena, and
+    /// zeroed unless that writer overwrites it whole.
     template <typename T>
     APIARY_EXPOSE APIARY_INSTANTIATE_MEMBER_AS("declare_zero_tiled_tensor", T = float)
     APIARY_INSTANTIATE_MEMBER_AS("declare_zero_tiled_tensor", T = double)

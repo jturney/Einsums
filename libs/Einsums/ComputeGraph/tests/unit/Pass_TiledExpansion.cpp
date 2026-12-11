@@ -2352,6 +2352,181 @@ TEST_CASE("TiledExpansion - densify and block buffers are held from their gather
 
 namespace {
 
+/// How many bytes the tiles of @p t hold.
+std::uint64_t tile_bytes(TiledRuntimeTensor<double> const &t) {
+    std::uint64_t bytes = 0;
+    for (auto const &[co, tile] : t.tiles()) {
+        bytes += tile.size() * sizeof(double);
+    }
+    return bytes;
+}
+
+bool is_lifecycle_node(cg::Node const &n) {
+    return n.kind == cg::OpKind::Materialize || n.kind == cg::OpKind::Initialize || n.kind == cg::OpKind::Free;
+}
+
+} // namespace
+
+// A tiled intermediate the graph declares is deferred and zeroed when materialized. Expansion used
+// to allocate each of its tiles when it minted the tile, at pass time, so the whole intermediate was
+// held from then until the first replay freed it tile by tile, and the memory planner could never
+// place a tile. Each tile is now deferred and zeroed as the tensor is: allocated before its first
+// writer, freed after its last reader (or placed in the planner's arena), and zeroed only when its
+// first writer reads it. Arena storage is not zeroed, so under the default pipeline a tile whose
+// first write accumulates gives a wrong answer without the zero.
+TEST_CASE("TiledExpansion - a declared tiled intermediate is allocated and freed one tile at a time", "[ComputeGraph][Passes][Tiled]") {
+    std::vector<int> const occ{2, 1, 1, 2};
+    std::vector<int> const vir{2, 1, 2, 1};
+    auto const             mode            = GENERATE(kPerTile, cg::passes::Densify::Blocks, cg::passes::Densify::Always);
+    bool const             overwrite_first = GENERATE(true, false);
+    bool const             full_pipeline   = GENERATE(false, true);
+    INFO((full_pipeline ? "default pipeline" : "lifecycle passes only"));
+    INFO((mode == kPerTile                      ? "per tile"
+          : mode == cg::passes::Densify::Blocks ? "blocks"
+                                                : "densified")
+         << (overwrite_first ? ", W first overwritten" : ", W first accumulated into"));
+
+    auto const Voooo = symmetric4("Voooo", "oooo", occ, vir);
+    auto const Voovv = symmetric4("Voovv", "oovv", occ, vir);
+    auto const T2    = symmetric4("T2", "oovv", occ, vir);
+    auto       R     = symmetric4("R", "oovv", occ, vir);
+    poison(R);
+
+    cg::Graph graph("tiled_intermediate");
+    auto     &W = graph.declare_zero_tiled_tensor<double>("W", std::vector<std::vector<int>>{occ, occ, occ, occ}, /*intermediate=*/true);
+    {
+        cg::CaptureGuard const guard(graph);
+        if (overwrite_first) {
+            cg::permute("klij <- klij", 0.0, &W, 1.0, Voooo);
+        }
+        cg::einsum("klij <- klef ; ijef", 1.0, &W, 0.5, Voovv, T2);
+        cg::einsum("ijab <- klij ; klab", 0.0, &R, 1.0, W, T2);
+    }
+    auto const      expansion = std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, mode, kNoFuse);
+    cg::PassManager manager;
+    if (full_pipeline) {
+        auto const defaults = cg::PassManager::create_default();
+        for (auto const &pass : defaults.passes()) {
+            if (pass->name() == "TiledExpansion") {
+                manager.add(expansion);
+            } else {
+                manager.add(pass);
+            }
+        }
+    } else {
+        manager.add(expansion);
+        manager.add(std::make_shared<cg::passes::Materialization>());
+        manager.add(std::make_shared<cg::passes::FreeInsertion>(0));
+    }
+    graph.apply(manager);
+    REQUIRE(expansion->num_expanded() == (overwrite_first ? 3U : 2U));
+
+    // Each tile of W is materialized before the first node that touches it and freed after the last.
+    REQUIRE_FALSE(W.tiles().empty());
+    auto const &nodes = graph.nodes();
+    for (auto const &[co, tile] : W.tiles()) {
+        cg::TensorId const id = graph.find_tensor_id_by_ptr(&tile);
+        REQUIRE(id != 0);
+        INFO("W tile " << id);
+        size_t materialize = nodes.size(), free = nodes.size(), first = nodes.size(), last = 0;
+        bool   zeroed = false;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            auto const &n       = nodes[i];
+            bool const  touches = std::ranges::find(n.inputs, id) != n.inputs.end() || std::ranges::find(n.outputs, id) != n.outputs.end();
+            if (!touches) {
+                continue;
+            }
+            if (n.kind == cg::OpKind::Materialize) {
+                materialize = i;
+            } else if (n.kind == cg::OpKind::Initialize) {
+                zeroed = true;
+            } else if (n.kind == cg::OpKind::Free) {
+                free = i;
+            } else if (!is_lifecycle_node(n)) {
+                first = std::min(first, i);
+                last  = std::max(last, i);
+            }
+        }
+        REQUIRE(first < nodes.size());
+        CHECK(materialize < first);
+        // The default pipeline's memory planner places the tiles in its arena instead of freeing them.
+        if (!full_pipeline) {
+            CHECK(free > last);
+            CHECK(free < nodes.size());
+        }
+        // Accumulated into first, a tile must start at zero; overwritten first per tile, it need not.
+        if (!overwrite_first) {
+            CHECK(zeroed);
+        } else if (mode == kPerTile) {
+            CHECK_FALSE(zeroed);
+        }
+    }
+
+    auto const w0 =
+        overwrite_first ? testing::reference_of(dense4(Voooo)) : testing::reference_of(create_zero_tensor<double>("zero", 6, 6, 6, 6));
+    auto const W_ref = reference_einsum("klij <- klef ; ijef", 1.0, w0, 0.5, dense4(Voovv), dense4(T2));
+    auto const R_ref = reference_einsum("ijab <- klij ; klab", W_ref, dense4(T2));
+    for (int replay = 0; replay < 2; ++replay) {
+        INFO("replay " << replay);
+        graph.execute();
+        // What the replay holds throughout is the caller's tensors it uses; no tile of W is among them.
+        if (!full_pipeline) {
+            CHECK(graph.last_run().resident_bytes ==
+                  (overwrite_first ? tile_bytes(Voooo) : 0) + tile_bytes(Voovv) + tile_bytes(T2) + tile_bytes(R));
+        }
+        einsums::testing::require_tensors_close(dense4(R), R_ref);
+        poison(R);
+    }
+}
+
+// The elementwise executors read their destination: an axpy, fused or one tile at a time, adds into
+// each tile. The first axpy into a declared tiled intermediate therefore needs each tile at zero on
+// every replay, not holding the previous replay's sum or whatever the memory planner's arena held.
+TEST_CASE("TiledExpansion - an axpy into a declared tiled intermediate starts from zero on every replay", "[ComputeGraph][Passes][Tiled]") {
+    Grid const g{{3, 2, 3}, {2, 3}};
+    auto const fuse          = GENERATE(kNoFuse, cg::passes::FuseTiles::Always);
+    bool const full_pipeline = GENERATE(false, true);
+    INFO((fuse == kNoFuse ? "one node per tile" : "fused") << (full_pipeline ? ", default pipeline" : ", lifecycle passes only"));
+    auto X = make_tiled("X", g, full_coords(g));
+    auto Y = make_tiled("Y", g, full_coords(g));
+    fill_det(X, 1.0);
+
+    cg::Graph graph("tiled_axpy");
+    auto     &S = graph.declare_zero_tiled_tensor<double>("S", g, /*intermediate=*/true);
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::axpy(2.0, X, &S);
+        cg::permute("ij <- ij", 0.0, &Y, 1.0, S);
+    }
+    auto const      expansion = std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, kPerTile, fuse);
+    cg::PassManager manager;
+    if (full_pipeline) {
+        auto const defaults = cg::PassManager::create_default();
+        for (auto const &pass : defaults.passes()) {
+            if (pass->name() == "TiledExpansion") {
+                manager.add(expansion);
+            } else {
+                manager.add(pass);
+            }
+        }
+    } else {
+        manager.add(expansion);
+        manager.add(std::make_shared<cg::passes::Materialization>());
+        manager.add(std::make_shared<cg::passes::FreeInsertion>(0));
+    }
+    graph.apply(manager);
+    REQUIRE(expansion->num_expanded() == 2);
+
+    auto const expected = reference_permute("ij <- ij", 0.0, create_zero_tensor<double>("zero", 8, 5), 2.0, to_dense(X, 8, 5));
+    for (int replay = 0; replay < 3; ++replay) {
+        INFO("replay " << replay);
+        graph.execute();
+        require_close(Y, expected, 8, 5);
+    }
+}
+
+namespace {
+
 /// A cost model in which a GEMM costs its flops at 1 GFLOP/s, memory nothing, every call @p call_us
 /// and every buffer allocated @p alloc_us: the expected choices of the tests below follow from the
 /// arithmetic by hand.

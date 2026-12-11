@@ -650,6 +650,26 @@ bool Materialization::transform(Graph &graph) {
             return handle.tensor_ptr != nullptr && compute_graph::detail::written_in_memory(graph, handle.tensor_ptr) ? handle.init_kind
                                                                                                                       : InitKind::FromDisk;
         }
+        // A tensor declared at zero need not be zeroed when the first node to touch it writes every
+        // element and reads none: an einsum that does not accumulate, or a permute with no beta, into
+        // the tensor itself. This is what lets a tile of a declared tiled tensor skip its zero when
+        // its first write overwrites it. Any other first node keeps the zero.
+        if (handle.init_kind == InitKind::Zero && !handle.backing && handle.tensor_ptr != nullptr) {
+            TensorId const tid = graph.find_tensor_id_by_ptr(handle.tensor_ptr);
+            auto const    *use = tid != 0 ? graph.usage().find_owner(tid) : nullptr;
+            if (use != nullptr && use->first_use() != TensorUsage::npos) {
+                Node const &first   = graph.nodes()[use->first_use()];
+                auto const *einsum  = first.op_data.get_if<EinsumDescriptor>();
+                auto const *permute = first.op_data.get_if<PermuteDescriptor>();
+                bool const  overwrite =
+                    (einsum != nullptr && is_zero(einsum->c_prefactor)) || (permute != nullptr && is_zero(permute->beta));
+                bool const reads = std::ranges::any_of(first.inputs, [&](TensorId in) { return graph.buffer_of(in) == tid; });
+                bool const whole = first.outputs.size() == 1 && first.outputs.front() == tid;
+                if (overwrite && !reads && whole) {
+                    return InitKind::None;
+                }
+            }
+        }
         return handle.init_kind;
     };
 

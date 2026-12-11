@@ -421,6 +421,12 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         bool       ok     = true;
         auto const stored = tiled_backing_of(graph, owner);
         out.backed        = stored != nullptr;
+        // A tiled tensor the graph declared (declare_zero_tiled_tensor) is deferred and zeroed when it is
+        // materialized. Its tiles are left deferred and zeroed in the same way, so each is allocated
+        // before its first writer and, for scratch, freed after its last reader, as the whole tensor
+        // was before expansion; zeroed, a tile's first write in each replay sees an absent tile.
+        bool const deferred =
+            stored == nullptr && h.alloc_state == AllocState::Deferred && h.init_kind == InitKind::Zero && !h.caller_bound;
         detail::dispatch_scalar_type(h.dtype, [&]<typename T>(T /*tag*/) {
             auto *t = static_cast<TiledRuntimeTensor<T> *>(h.tensor_ptr);
             if (t == nullptr) {
@@ -448,7 +454,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 }
                 return static_cast<double>(linear_algebra::norm(linear_algebra::Norm::FROBENIUS, tile));
             };
-            out.tile_id = [t, owner, intermediate = h.is_intermediate, stored, &tile_ids, &graph](std::vector<int> const &co) {
+            out.tile_id = [t, owner, intermediate = h.is_intermediate, stored, deferred, &tile_ids, &graph](std::vector<int> const &co) {
                 auto key = std::make_pair(owner, co);
                 auto it  = tile_ids.find(key);
                 if (it != tile_ids.end()) {
@@ -457,13 +463,17 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 auto &tile = t->tile(co); // infer-and-create, matching the runtime
                 // A backed tile stays deferred: its backing fills it before the first node that
                 // reads it, as for any backed tensor, and the memory passes free it after the last.
-                if (!stored) {
+                if (!stored && !deferred) {
                     tile.materialize();
                 }
                 // A tile of graph-owned scratch is scratch too, so a write no node reads can die.
                 auto handle            = make_handle(tile, 0);
                 handle.is_intermediate = intermediate;
-                TensorId const id      = graph.register_tensor(std::move(handle));
+                if (deferred) {
+                    handle.alloc_state = AllocState::Deferred;
+                    handle.init_kind   = InitKind::Zero;
+                }
+                TensorId const id = graph.register_tensor(std::move(handle));
                 tile_ids.emplace(std::move(key), id);
                 if (stored) {
                     graph.annotate_backing(id, stored->tile(co));
