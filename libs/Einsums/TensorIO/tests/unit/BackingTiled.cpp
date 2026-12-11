@@ -11,6 +11,7 @@
 #include <Einsums/ComputeGraph/Graph.hpp>
 #include <Einsums/ComputeGraph/Operations.hpp>
 #include <Einsums/ComputeGraph/Optimizer.hpp>
+#include <Einsums/ComputeGraph/Passes/FreeInsertion.hpp>
 #include <Einsums/ComputeGraph/Passes/Materialization.hpp>
 #include <Einsums/ComputeGraph/Passes/TiledExpansion.hpp>
 #include <Einsums/Tensor/RuntimeTensor.hpp>
@@ -342,4 +343,223 @@ TEST_CASE("annotate_backing refuses a tiled tensor or storage it could not pair"
         refused(graph.declare_runtime_tensor<double>("T", {3, 3}), tensor_io::etn_backing(tmp.path, "T", true),
                 "already holds a tiled tensor");
     }
+}
+
+namespace {
+
+/// One symmetry group's shape: how many occupied and virtual functions each irrep has. The irreps
+/// of D2h and its subgroups multiply as the XOR of their labels, so a tile of a totally symmetric
+/// tensor is nonzero only when its coordinates XOR to zero.
+struct Irreps {
+    std::vector<int> occ;
+    std::vector<int> vir;
+};
+
+/// A rank-4 tensor over @p spaces ('o' or 'v'), declaring every symmetry-allowed tile, filled when
+/// @p fill says so.
+TiledRuntimeTensor<double> symmetric(Irreps const &irreps, std::string const &name, std::string_view spaces, double salt, bool fill) {
+    Grid g;
+    for (char s : spaces) {
+        g.push_back(s == 'o' ? irreps.occ : irreps.vir);
+    }
+    int const                  n = static_cast<int>(irreps.occ.size());
+    TiledRuntimeTensor<double> t(name, g);
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            for (int c = 0; c < n; ++c) {
+                auto &tile = t.tile(std::vector<int>{a, b, c, a ^ b ^ c});
+                if (!fill) {
+                    continue;
+                }
+                tile.materialize();
+                double const seed = salt + 0.37 * a + 0.11 * b + 0.05 * c;
+                for (size_t i = 0; i < tile.size(); ++i) {
+                    tile.data()[i] = 0.1 * std::sin(seed + 0.25 * static_cast<double>(i));
+                }
+            }
+        }
+    }
+    return t;
+}
+
+std::uint64_t tile_bytes(TiledRuntimeTensor<double> const &t) {
+    std::uint64_t bytes = 0;
+    for (auto const &[co, tile] : t.tiles()) {
+        bytes += tile.size() * sizeof(double);
+    }
+    return bytes;
+}
+
+/// The dense picture of a rank-4 tiled tensor, absent tiles zero.
+Tensor<double, 4> dense4(TiledRuntimeTensor<double> const &t) {
+    auto        out = create_zero_tensor<double>("dense", t.dim(0), t.dim(1), t.dim(2), t.dim(3));
+    auto const &off = t.tile_offsets();
+    for (auto const &[co, tile] : t.tiles()) {
+        if (!tile.is_materialized()) {
+            continue;
+        }
+        for (size_t p = 0; p < tile.dim(0); ++p) {
+            for (size_t q = 0; q < tile.dim(1); ++q) {
+                for (size_t r = 0; r < tile.dim(2); ++r) {
+                    for (size_t s = 0; s < tile.dim(3); ++s) {
+                        out(off[0][co[0]] + p, off[1][co[1]] + q, off[2][co[2]] + r, off[3][co[3]] + s) =
+                            tile(std::vector<size_t>{p, q, r, s});
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// The most bytes of tensors whose names start with @p prefix that the graph's schedule holds at
+/// once, walking its Materialize and Free nodes in the order the sequential executor runs them.
+std::uint64_t scheduled_peak(cg::Graph const &graph, std::string_view prefix) {
+    std::int64_t live = 0;
+    std::int64_t peak = 0;
+    for (auto const &n : graph.nodes()) {
+        if (n.kind != cg::OpKind::Materialize && n.kind != cg::OpKind::Free) {
+            continue;
+        }
+        auto const *desc = n.op_data.get_if<cg::AllocDescriptor>();
+        auto const *h    = desc != nullptr ? graph.find_tensor(graph.buffer_of(desc->tensor_id)) : nullptr;
+        if (h == nullptr || !h->name.starts_with(prefix)) {
+            continue;
+        }
+        live += (n.kind == cg::OpKind::Materialize ? 1 : -1) * static_cast<std::int64_t>(h->total_bytes());
+        peak = std::max(peak, live);
+    }
+    return static_cast<std::uint64_t>(peak);
+}
+
+/// One iteration of a CC-like doubles update over symmetry-blocked tensors: the integral blocks
+/// are read-backed, the amplitudes update-backed, and W and R are the caller's intermediates. The
+/// terms have the index shapes of CCD's: a W intermediate, the particle and hole ladders, a ring.
+/// Each replay is checked against a reference, and what each replay read and held is checked
+/// against the schedule: every tile read once, and the integrals held at most one block at a time.
+void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print) {
+    TempFile const ints_file("cc_ints_" + tag + ".etn");
+    TempFile const amps_file("cc_amps_" + tag + ".etn");
+    auto const     v_oooo = symmetric(irreps, "V_oooo", "oooo", 1.0, true);
+    auto const     v_oovv = symmetric(irreps, "V_oovv", "oovv", 2.0, true);
+    auto const     v_ovov = symmetric(irreps, "V_ovov", "ovov", 3.0, true);
+    auto const     v_vvvv = symmetric(irreps, "V_vvvv", "vvvv", 4.0, true);
+    auto const     t2_0   = symmetric(irreps, "T2", "oovv", 5.0, true);
+    {
+        TensorFile ints(ints_file.path, TensorFile::Mode::Write);
+        for (auto const *v : {&v_oooo, &v_oovv, &v_ovov, &v_vvvv}) {
+            ints.write(v->name(), *v);
+        }
+        TensorFile amps(amps_file.path, TensorFile::Mode::Write);
+        amps.write("T2", t2_0);
+    }
+
+    cg::Graph graph("cc_like");
+    auto      Voooo = symmetric(irreps, "V_oooo", "oooo", 0.0, false);
+    auto      Voovv = symmetric(irreps, "V_oovv", "oovv", 0.0, false);
+    auto      Vovov = symmetric(irreps, "V_ovov", "ovov", 0.0, false);
+    auto      Vvvvv = symmetric(irreps, "V_vvvv", "vvvv", 0.0, false);
+    auto      T2    = symmetric(irreps, "T2", "oovv", 0.0, false);
+    auto      W     = symmetric(irreps, "W", "oooo", 0.0, false);
+    auto      R     = symmetric(irreps, "R", "oovv", 0.0, false);
+    for (auto *v : {&Voooo, &Voovv, &Vovov, &Vvvvv}) {
+        graph.annotate_backing(*v, tensor_io::etn_backing(ints_file.path, v->name()));
+    }
+    graph.annotate_backing(T2, tensor_io::etn_backing(amps_file.path, "T2", false, {}, true));
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::permute("klij <- klij", 0.0, &W, 1.0, Voooo);
+        cg::einsum("klij <- klef ; ijef", 1.0, &W, 0.5, Voovv, T2);
+        cg::permute("ijab <- ijab", 0.0, &R, 1.0, Voovv);
+        cg::einsum("ijab <- ijef ; abef", 1.0, &R, 0.5, T2, Vvvvv);
+        cg::einsum("ijab <- klij ; klab", 1.0, &R, 0.5, W, T2);
+        cg::einsum("ijab <- ikac ; kbjc", 1.0, &R, -1.0, T2, Vovov);
+        cg::permute("ijab <- ijab", 1.0, &T2, 0.1, R);
+    }
+
+    std::uint64_t integral_bytes = 0;
+    std::uint64_t largest_block  = 0;
+    std::size_t   integral_tiles = 0;
+    for (auto const *v : {&v_oooo, &v_oovv, &v_ovov, &v_vvvv}) {
+        integral_bytes += tile_bytes(*v);
+        largest_block = std::max(largest_block, tile_bytes(*v));
+        integral_tiles += v->tiles().size();
+    }
+    std::uint64_t const t2_bytes      = tile_bytes(t2_0);
+    std::uint64_t const scratch_bytes = tile_bytes(symmetric(irreps, "W", "oooo", 0.0, true)) + t2_bytes;
+
+    // A budget that holds the intermediates, the amplitudes' current and next values, and one
+    // integral block, and that the integrals held whole beside them would overrun.
+    std::uint64_t const budget = scratch_bytes + 2 * t2_bytes + largest_block;
+    // FreeInsertion's floor would keep these small tiles held; at benzene's sizes it is noise.
+    cg::PassManager manager;
+    auto            defaults = cg::PassManager::create_default();
+    for (auto const &pass : defaults.passes()) {
+        if (pass->name() == "FreeInsertion") {
+            manager.add(std::make_shared<cg::passes::FreeInsertion>(0));
+        } else {
+            manager.add(pass);
+        }
+    }
+    REQUIRE(scratch_bytes + 2 * t2_bytes + integral_bytes > budget);
+    manager.set_max_memory(fmt::format("{}b", budget));
+    graph.apply(manager);
+
+    std::uint64_t const integral_peak = scheduled_peak(graph, "V_");
+    CHECK(integral_peak <= largest_block);
+
+    auto expected_t2 = testing::reference_of(dense4(t2_0));
+    for (int replay = 0; replay < 2; ++replay) {
+        graph.execute();
+        auto const   &run           = graph.last_run();
+        std::uint64_t integral_read = 0;
+        std::uint64_t max_reads     = 0;
+        for (auto const &b : run.backings) {
+            max_reads = std::max(max_reads, b.reads);
+            if (b.tensor.starts_with("V_")) {
+                integral_read += b.reads;
+            }
+        }
+        // No tile is read twice in a replay, and every integral tile is read.
+        CHECK(run.backings.size() == integral_tiles + T2.tiles().size());
+        CHECK(max_reads == 1);
+        CHECK(integral_read == integral_tiles);
+        // W and R were allocated when expansion minted their tiles; the amplitudes are held twice,
+        // the value the replay started from and the next one; the integrals come and go.
+        CHECK(run.resident_bytes == scratch_bytes);
+        CHECK(run.peak_bytes <= 2 * t2_bytes + integral_peak);
+        CHECK(run.peak_bytes + run.resident_bytes <= budget);
+        if (print) {
+            fmt::print("{}: {} integral tiles ({} bytes, largest block {}); {} nodes; replay {}: peak {} + resident {} of budget {}, "
+                       "integrals held at most {} bytes, {} reads, at most {} per tile\n",
+                       tag, integral_tiles, integral_bytes, largest_block, graph.nodes().size(), replay, run.peak_bytes, run.resident_bytes,
+                       budget, integral_peak, integral_read, max_reads);
+        }
+
+        auto const t2_in = expected_t2;
+        auto const w     = testing::reference_einsum("klij <- klef ; ijef", 1.0, dense4(v_oooo), 0.5, dense4(v_oovv), t2_in);
+        auto       r     = testing::reference_einsum("ijab <- ijef ; abef", 1.0, dense4(v_oovv), 0.5, t2_in, dense4(v_vvvv));
+        r                = testing::reference_einsum("ijab <- klij ; klab", 1.0, r, 0.5, w, t2_in);
+        r                = testing::reference_einsum("ijab <- ikac ; kbjc", 1.0, r, -1.0, t2_in, dense4(v_ovov));
+        expected_t2      = testing::reference_permute("ijab <- ijab", 1.0, t2_in, 0.1, r);
+
+        TensorFile                 file(amps_file.path, TensorFile::Mode::Read);
+        TiledRuntimeTensor<double> now("T2", Grid{{1}});
+        file.read("T2", now);
+        testing::require_tensors_close(dense4(now), expected_t2);
+    }
+}
+
+} // namespace
+
+TEST_CASE("A CC-like iteration over symmetry-blocked tiles reads each tile once and holds one integral block",
+          "[TensorIO][Backing][Tiled]") {
+    // C2v: four irreps, a sixteenth of D2h's tile pairs, so the suite stays quick.
+    cc_like_iteration(Irreps{.occ = {2, 1, 1, 2}, .vir = {2, 1, 2, 1}}, "c2v", false);
+}
+
+// The measurement the design called for, at D2h's eight irreps: some 25,600 nodes, about half a
+// minute. Run it by its tag.
+TEST_CASE("Tile residency and re-reads of a CC-like iteration in D2h", "[.][TensorIO][Backing][Tiled][residency]") {
+    cc_like_iteration(Irreps{.occ = {2, 1, 1, 1, 1, 2, 1, 1}, .vir = {2, 2, 1, 1, 1, 2, 2, 1}}, "d2h", true);
 }
