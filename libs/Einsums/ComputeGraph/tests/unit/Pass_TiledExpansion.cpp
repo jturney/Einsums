@@ -1295,6 +1295,7 @@ TEST_CASE("TiledExpansion - densified result matches the per-tile lowering", "[C
         }
         cg::PassManager pm;
         pm.add(std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, densify, kNoFuse));
+        pm.add(std::make_shared<cg::passes::Materialization>());
         REQUIRE(graph.apply(pm));
         n_einsum = nodes_of_kind(graph, cg::OpKind::Einsum);
         n_gather = nodes_of_kind(graph, cg::OpKind::TileGather);
@@ -1345,6 +1346,7 @@ TEST_CASE("TiledExpansion - densifying creates no tile the per-tile path would n
     cg::PassManager pm;
     auto            pass = std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, cg::passes::Densify::Always, kNoFuse);
     pm.add(pass);
+    pm.add(std::make_shared<cg::passes::Materialization>());
     REQUIRE(graph.apply(pm));
     REQUIRE(pass->num_densified() == 1);
     graph.execute();
@@ -1645,6 +1647,7 @@ TEST_CASE("TiledExpansion - an operand gathered twice is gathered once", "[Compu
         cg::PassManager pm;
         auto            pass = std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, densify, kNoFuse);
         pm.add(pass);
+        pm.add(std::make_shared<cg::passes::Materialization>());
         REQUIRE(graph.apply(pm));
         n_gather = nodes_of_kind(graph, cg::OpKind::TileGather);
         reused   = pass->num_gathers_reused();
@@ -1697,6 +1700,7 @@ TEST_CASE("TiledExpansion - a gathered operand that is written is gathered again
         cg::PassManager pm;
         auto            pass = std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, densify, kNoFuse);
         pm.add(pass);
+        pm.add(std::make_shared<cg::passes::Materialization>());
         REQUIRE(graph.apply(pm));
         n_gather = nodes_of_kind(graph, cg::OpKind::TileGather);
         reused   = pass->num_gathers_reused();
@@ -1937,7 +1941,17 @@ TEST_CASE("TiledExpansion - a result whose tiles expansion allocated is not coun
         cg::CaptureGuard const guard(graph);
         cg::einsum("ij <- ik ; kj", &C, A, B);
     }
-    auto manager = cg::PassManager::create_default();
+    // Per tile, whatever the host's cost model would choose: densify buffers are counted in the
+    // peak too, which is not what this case is about.
+    auto const      defaults = cg::PassManager::create_default();
+    cg::PassManager manager;
+    for (auto const &pass : defaults.passes()) {
+        if (pass->name() == "TiledExpansion") {
+            manager.add(std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, kPerTile, cg::passes::FuseTiles::Auto));
+        } else {
+            manager.add(pass);
+        }
+    }
     graph.apply(manager);
 
     CHECK(std::ranges::none_of(graph.nodes(),
@@ -2254,6 +2268,7 @@ TEST_CASE("TiledExpansion - Densify::Blocks lowers each block to one GEMM", "[Co
     auto expansion = std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, cg::passes::Densify::Blocks, cg::passes::FuseTiles::Never);
     cg::PassManager manager;
     manager.add(expansion);
+    manager.add(std::make_shared<cg::passes::Materialization>());
     graph.apply(manager);
 
     REQUIRE(expansion->block_reports().size() == 1);
@@ -2285,5 +2300,56 @@ TEST_CASE("TiledExpansion - Densify::Blocks lowers each block to one GEMM", "[Co
         }
         graph.execute();
         einsums::testing::require_tensors_close(dense4(C), expected);
+    }
+}
+
+// Densify and block buffers are deferred intermediates: allocated before their gather, freed
+// after their last reader. Whole-tensor densify holds the three dense buffers at its one einsum;
+// the blocked lowering holds one block's three matrices at a time, the largest of which is the
+// peak, where holding them all for the replay would be their sum.
+TEST_CASE("TiledExpansion - densify and block buffers are held from their gather to their last reader", "[ComputeGraph][Passes][Tiled]") {
+    std::vector<int> const occ{2, 1, 1, 2};
+    std::vector<int> const vir{2, 1, 2, 1};
+    auto const             mode = GENERATE(cg::passes::Densify::Always, cg::passes::Densify::Blocks);
+    INFO((mode == cg::passes::Densify::Blocks ? "blocks" : "densified"));
+
+    auto const A = symmetric4("A", "oovv", occ, vir);
+    auto const B = symmetric4("B", "vvvv", occ, vir);
+    auto       C = symmetric4("C", "oovv", occ, vir);
+    poison(C);
+
+    cg::Graph graph("buffer_lifetimes");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("ijab <- ijef ; abef", 0.0, &C, 1.0, A, B);
+    }
+    auto            expansion = std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, mode, cg::passes::FuseTiles::Never);
+    cg::PassManager manager;
+    manager.add(expansion);
+    manager.add(std::make_shared<cg::passes::Materialization>());
+    manager.add(std::make_shared<cg::passes::FreeInsertion>(0));
+    graph.apply(manager);
+
+    REQUIRE(expansion->block_reports().size() == 1);
+    auto const &r = expansion->block_reports().front();
+    // Each tile of A, B and C sits in exactly one block, so the blocks' matrices together hold as
+    // many elements as the three tiled tensors do.
+    size_t largest = 0, tiles = 0;
+    for (size_t b = 0; b < r.blocks; ++b) {
+        size_t const bytes = (r.m[b] * r.k[b] + r.n[b] * r.k[b] + r.m[b] * r.n[b]) * sizeof(double);
+        largest            = std::max(largest, bytes);
+        tiles += bytes;
+    }
+    size_t const dense = (6 * 6 * 6 * 6 + 6 * 6 * 6 * 6 + 6 * 6 * 6 * 6) * sizeof(double);
+
+    for (int replay = 0; replay < 2; ++replay) {
+        INFO("replay " << replay);
+        graph.execute();
+        auto const &run = graph.last_run();
+        CHECK(run.peak_bytes == (mode == cg::passes::Densify::Blocks ? largest : dense));
+        // The tiles, held throughout; no buffer is.
+        CHECK(run.resident_bytes == tiles);
+        einsums::testing::require_tensors_close(dense4(C), reference_einsum("ijab <- ijef ; abef", dense4(A), dense4(B)));
+        poison(C);
     }
 }

@@ -35,6 +35,8 @@
 #include <utility>
 #include <vector>
 
+#include "ExprHelpers.hpp"
+
 EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
 
 namespace {
@@ -1850,10 +1852,10 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     // result back. Chosen when the tiles are too small to be worth a dispatch
     // each; see the gate at the emit site.
     //
-    // The buffers are plain heap tensors whose lifetime is handed to the graph via
-    // adopt(), because they must outlive this pass and be alive for every replay.
-    // They are registered as ordinary tensors so the dense contraction is a normal
-    // Einsum node that later passes can reason about, rather than an opaque blob.
+    // The buffers are deferred graph intermediates (see declare_buffer below), so the dense
+    // contraction is a normal Einsum node that later passes can reason about, and each buffer
+    // is held only between its first writer and its last reader.
+    //
     // A dense gather already emitted and still valid at this point in the emission.
     // One tiled operand is typically contracted many times in a row -- the CCSD
     // residual gathers t1 into a dense buffer 33 times and t2 eleven times -- and
@@ -1870,9 +1872,6 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         std::vector<TensorId>        sources;
         std::unordered_set<TensorId> source_set;
         TensorId                     buffer{0};
-        /// How the tiles are placed: empty for a dense gather, which places each where it sits in
-        /// the whole tensor; a block gather names the matrix's axis order.
-        std::string layout;
     };
     std::vector<GatheredBuffer> gathered;
 
@@ -1976,6 +1975,18 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         return w;
     };
 
+    // A buffer for a gather, a contraction or a permute is a deferred graph intermediate
+    // (expr::declare_scratch), so Materialization allocates it before its first writer and
+    // FreeInsertion frees it after its last reader. Executors find it through the graph at execute
+    // time, never through the object, so a slot a later pass redirects is followed.
+    auto declare_buffer = [&graph]<typename T>(T /*tag*/, std::string name, std::vector<size_t> const &dims) -> TensorId {
+        TensorId const id = expr::declare_scratch(graph, std::move(name), packed_gemm::get_scalar_type<T>(), dims);
+        if (id == 0) {
+            EINSUMS_THROW_EXCEPTION(std::runtime_error, "TiledExpansion: graph '{}' could not register a buffer", graph.name());
+        }
+        return id;
+    };
+
     auto make_dense_gather = [&]<typename T>(T /*tag*/, TiledView const &v, std::vector<size_t> const &dims, char const *what,
                                              std::vector<Node> &out, std::vector<std::vector<int>> const &planned, TensorId source_id = 0,
                                              size_t consumer = 0) -> TensorId {
@@ -2005,15 +2016,13 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             }
         }
         for (auto const &have : gathered) {
-            if (have.dims == dims && have.sources == ins && have.layout.empty()) {
+            if (have.dims == dims && have.sources == ins) {
                 ++_stats.num_gathers_reused;
                 return have.buffer;
             }
         }
 
-        auto *buf = new Dense(fmt::format("densify_{}", what), dims);
-        graph.adopt([buf]() { delete buf; });
-        TensorId const buf_id = graph.register_tensor(make_handle(*buf, 0));
+        TensorId const buf_id = declare_buffer(T{}, fmt::format("densify_{}", what), dims);
 
         Node g;
         g.id              = graph.reserve_node_id();
@@ -2022,7 +2031,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         g.inputs          = ins;
         g.outputs         = {buf_id};
         auto const anchor = graph.anchor();
-        use_custom_executor(g, [anchor, buf, windows = std::move(windows)]() {
+        use_custom_executor(g, [anchor, buf_id, windows = std::move(windows)]() {
+            auto *buf = static_cast<Dense *>(anchor->graph().live_tensor_ptr(buf_id));
             buf->zero();
             T *dest = buf->data();
             for (auto const &w : windows) {
@@ -2045,9 +2055,9 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     // Scatter a dense result buffer back into the given output tiles, each as
     // C_tile = pf * C_tile + dense_slice (pf == 0 is a pure overwrite). Shared by
     // the densified einsum and densified permute lowerings.
-    auto make_dense_scatter = [&]<typename T>(T /*tag*/, GeneralRuntimeTensor<T, std::allocator<T>> *bc, TensorId idc, TiledView const &dst,
-                                              std::vector<size_t> const &dc, std::vector<std::vector<int>> const &c_tiles,
-                                              std::vector<PrefactorScalar> const &c_tile_pf, std::vector<Node> &out) {
+    auto make_dense_scatter = [&]<typename T>(T /*tag*/, TensorId idc, TiledView const &dst, std::vector<size_t> const &dc,
+                                              std::vector<std::vector<int>> const &c_tiles, std::vector<PrefactorScalar> const &c_tile_pf,
+                                              std::vector<Node> &out) {
         using Dense = GeneralRuntimeTensor<T, std::allocator<T>>;
 
         std::vector<TileWindow>      dsts;
@@ -2072,8 +2082,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         }
         sc.outputs        = outs;
         auto const anchor = graph.anchor();
-        use_custom_executor(sc, [anchor, bc, dsts = std::move(dsts), pfs = std::move(pfs)]() {
-            T const *source = bc->data();
+        use_custom_executor(sc, [anchor, idc, dsts = std::move(dsts), pfs = std::move(pfs)]() {
+            T const *source = static_cast<Dense const *>(anchor->graph().live_tensor_ptr(idc))->data();
             for (size_t i = 0; i < dsts.size(); ++i) {
                 auto const &w    = dsts[i];
                 T          *tile = static_cast<Dense *>(anchor->graph().live_tensor_ptr(w.id))->data();
@@ -2132,9 +2142,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         detail::dispatch_scalar_type(pl.dtype, [&]<typename T>(T tag) {
             using Dense = GeneralRuntimeTensor<T, std::allocator<T>>;
 
-            auto *bc = new Dense("densify_c", dc);
-            graph.adopt([bc]() { delete bc; });
-            TensorId const idc = graph.register_tensor(make_handle(*bc, 0));
+            TensorId const idc = declare_buffer(tag, "densify_c", dc);
 
             TensorId const ida = make_dense_gather(tag, pl.src_a, da, "a", out, pl.a_coords, pl.touched[0], pl.index);
             TensorId const idb = make_dense_gather(tag, pl.src_b, db, "b", out, pl.b_coords, pl.touched[1], pl.index);
@@ -2146,7 +2154,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
 
             // Scatter into exactly the tiles the per-tile path would have written,
             // so symmetry-forbidden output blocks are still never created.
-            make_dense_scatter(tag, bc, idc, pl.dst, dc, c_tiles, c_tile_pf, out);
+            make_dense_scatter(tag, idc, pl.dst, dc, c_tiles, c_tile_pf, out);
         });
         return ok;
     };
@@ -2170,9 +2178,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         detail::dispatch_scalar_type(pl.dtype, [&]<typename T>(T tag) {
             using Dense = GeneralRuntimeTensor<T, std::allocator<T>>;
 
-            auto *bc = new Dense("densify_c", dc);
-            graph.adopt([bc]() { delete bc; });
-            TensorId const idc = graph.register_tensor(make_handle(*bc, 0));
+            TensorId const idc = declare_buffer(tag, "densify_c", dc);
 
             TensorId const ida = make_dense_gather(tag, pl.src_a, da, "a", out, pl.a_coords);
 
@@ -2180,7 +2186,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             // applies the real beta per output tile.
             out.push_back(emit_tile_permute(ida, idc, pl.pspec, pl.alpha, PrefactorScalar{double{0}}, pl.dtype, "densified_permute"));
 
-            make_dense_scatter(tag, bc, idc, pl.dst, dc, c_tiles, c_tile_pf, out);
+            make_dense_scatter(tag, idc, pl.dst, dc, c_tiles, c_tile_pf, out);
         });
         return true;
     };
@@ -2256,7 +2262,14 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
 
     // Gather one operand's tiles of a block into a (first x second) matrix. Zeroed first unless the
     // tiles cover it, which they do for a complete block; a hole holds zero, as an absent tile does
-    // in the dense gather. Reused, like the dense gather, while nothing has written the tiles.
+    // in the dense gather.
+    //
+    // Never reused, unlike the dense gather. A buffer lives from its gather to its last reader, so
+    // reusing one holds it across every node in between: the CC-like graph's T2, gathered alike for
+    // its W term and its ladder, kept a second copy of T2 alive across the terms between them. A
+    // block worth grouping spends far longer in its GEMM than in a bandwidth-bound copy of its
+    // operands, so gathering again costs little, and the memory a reuse would hold is what a
+    // budgeted, backed program is short of.
     auto make_block_gather = [&]<typename T>(T /*tag*/, BlockSide const &side, std::set<std::vector<int>> const &tiles,
                                              KeyPlacement const &first, KeyPlacement const &second, size_t rows, size_t cols,
                                              char const *what, std::vector<Node> &out) -> TensorId {
@@ -2282,17 +2295,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             largest = std::max(largest, rn * cn);
         }
         std::vector<size_t> const dims{rows, cols};
-        auto const                layout = fmt::format("block {} | {}", fmt::join(side.order, ","), side.lead);
-        for (auto const &have : gathered) {
-            if (have.dims == dims && have.sources == ins && have.layout == layout) {
-                ++_stats.num_gathers_reused;
-                return have.buffer;
-            }
-        }
-
-        auto *buf = new Dense(fmt::format("block_{}", what), dims);
-        graph.adopt([buf]() { delete buf; });
-        TensorId const buf_id = graph.register_tensor(make_handle(*buf, 0));
+        TensorId const            buf_id = declare_buffer(T{}, fmt::format("block_{}", what), dims);
 
         bool const covered  = tiles.size() == first.size() * second.size();
         bool const permuted = !side.identity();
@@ -2310,8 +2313,9 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         g.inputs          = ins;
         g.outputs         = {buf_id};
         auto const anchor = graph.anchor();
-        use_custom_executor(g, [anchor, buf, windows = std::move(windows), tile_dims = std::move(tile_dims), covered, permuted, scratch,
+        use_custom_executor(g, [anchor, buf_id, windows = std::move(windows), tile_dims = std::move(tile_dims), covered, permuted, scratch,
                                 spec, order = std::move(order)]() {
+            auto *buf = static_cast<Dense *>(anchor->graph().live_tensor_ptr(buf_id));
             if (!covered) {
                 buf->zero();
             }
@@ -2340,11 +2344,6 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             }
         });
         out.push_back(std::move(g));
-        gathered.push_back({.dims       = dims,
-                            .sources    = ins,
-                            .source_set = std::unordered_set<TensorId>(ins.begin(), ins.end()),
-                            .buffer     = buf_id,
-                            .layout     = layout});
         return buf_id;
     };
 
@@ -2422,9 +2421,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 TensorId const ida = make_block_gather(tag, a, a_tiles, rows, ks, m, k, "a", out);
                 TensorId const idb = make_block_gather(tag, b, b_tiles, cols, ks, n, k, "b", out);
 
-                auto *bc = new Dense("block_c", std::vector<size_t>{m, n});
-                graph.adopt([bc]() { delete bc; });
-                TensorId const idc = graph.register_tensor(make_handle(*bc, 0));
+                TensorId const idc = declare_buffer(tag, "block_c", {m, n});
                 // c_pf is 0 here: the scatter applies each tile's own.
                 out.push_back(graph.make_einsum_node(ida, idb, idc, matrix, PrefactorScalar{double{0}}, pl.ab_pf,
                                                      /*conj_a=*/false, /*conj_b=*/false, fmt::format("block_einsum({}x{}x{})", m, n, k)));
@@ -2466,9 +2463,9 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                     return fmt::format("{} <- {}", tile, mat);
                 }();
                 auto const anchor = graph.anchor();
-                use_custom_executor(sc, [anchor, bc, dsts = std::move(dsts), pfs = std::move(c_pfs), tile_dims = std::move(tile_dims),
+                use_custom_executor(sc, [anchor, idc, dsts = std::move(dsts), pfs = std::move(c_pfs), tile_dims = std::move(tile_dims),
                                          permuted, scratch, spec, order = c.order]() {
-                    T const *source = bc->data();
+                    T const *source = static_cast<Dense const *>(anchor->graph().live_tensor_ptr(idc))->data();
                     for (size_t i = 0; i < dsts.size(); ++i) {
                         auto const &w    = dsts[i];
                         T          *tile = static_cast<Dense *>(anchor->graph().live_tensor_ptr(w.id))->data();

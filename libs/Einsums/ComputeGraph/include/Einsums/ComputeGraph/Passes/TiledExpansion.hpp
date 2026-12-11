@@ -297,7 +297,10 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
     ///        a numerical approximation and an accuracy knob.
     /// @param densify Whether small-tile contractions are lowered by densifying.
     ///        @ref Densify::Auto, the default, compares estimated time both ways
-    ///        per contraction and picks the cheaper.
+    ///        per contraction and picks the cheaper. The buffers a densified or
+    ///        blocked lowering gathers into are deferred graph intermediates, so
+    ///        Materialization has to run after this pass, as it does in the
+    ///        default pipeline; FreeInsertion then frees each after its last reader.
     /// @param fuse Whether small-tile elementwise ops collapse into one node.
     ///        @ref FuseTiles::Auto, the default, fuses a group whose tiles cost
     ///        more to dispatch than the memory traffic they do.

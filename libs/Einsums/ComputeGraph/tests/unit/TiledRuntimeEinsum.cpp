@@ -941,6 +941,7 @@ TEST_CASE("TiledRuntimeTensor - TiledExpansion lowers view copies per tile", "[C
         }
         cg::PassManager pm;
         pm.add(std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, mode, cg::passes::FuseTiles::Never));
+        pm.add(std::make_shared<cg::passes::Materialization>());
         REQUIRE(graph.apply(pm));
 
         size_t copies_in = 0, copies_out = 0;
@@ -1053,6 +1054,7 @@ TEST_CASE("TiledRuntimeTensor - densified view reads leave no copy behind", "[Co
     cg::PassManager pm;
     pm.add(std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, cg::passes::Densify::Always, cg::passes::FuseTiles::Never));
     pm.add(std::make_shared<cg::passes::DeadNodeElimination>());
+    pm.add(std::make_shared<cg::passes::Materialization>());
     REQUIRE(graph.apply(pm));
     for (auto const &nd : graph.nodes()) {
         INFO("node: " << nd.label);

@@ -382,6 +382,34 @@ TiledRuntimeTensor<double> symmetric(Irreps const &irreps, std::string const &na
     return t;
 }
 
+/// The bytes of the largest block's three matrices among the iteration's contractions, from the
+/// irreps alone: in an abelian group a contraction's block for pair irrep h is the GEMM of the
+/// index pairs whose irreps multiply to h, rows by contracted keys, columns by contracted keys,
+/// rows by columns.
+std::uint64_t largest_block_matrices(Irreps const &irreps) {
+    auto const pairs = [](std::vector<int> const &x, std::vector<int> const &y) {
+        std::vector<std::uint64_t> out(x.size(), 0);
+        for (std::size_t h = 0; h < x.size(); ++h) {
+            for (std::size_t p = 0; p < x.size(); ++p) {
+                out[h] += static_cast<std::uint64_t>(x[p] * y[p ^ h]);
+            }
+        }
+        return out;
+    };
+    auto const    oo = pairs(irreps.occ, irreps.occ), vv = pairs(irreps.vir, irreps.vir), ov = pairs(irreps.occ, irreps.vir);
+    std::uint64_t most = 0;
+    for (std::size_t h = 0; h < oo.size(); ++h) {
+        auto const gemm = [](std::uint64_t m, std::uint64_t n, std::uint64_t k) { return m * k + n * k + m * n; };
+        for (std::uint64_t const elements : {gemm(oo[h], oo[h], vv[h]),    // klij <- klef ; ijef
+                                             gemm(oo[h], vv[h], vv[h]),    // ijab <- ijef ; abef
+                                             gemm(oo[h], vv[h], oo[h]),    // ijab <- klij ; klab
+                                             gemm(ov[h], ov[h], ov[h])}) { // ijab <- ikac ; kbjc
+            most = std::max(most, elements * sizeof(double));
+        }
+    }
+    return most;
+}
+
 std::uint64_t tile_bytes(TiledRuntimeTensor<double> const &t) {
     std::uint64_t bytes = 0;
     for (auto const &[co, tile] : t.tiles()) {
@@ -492,8 +520,11 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print,
     std::uint64_t const scratch_bytes = tile_bytes(symmetric(irreps, "W", "oooo", 0.0, true)) + t2_bytes;
 
     // A budget that holds the intermediates, the amplitudes' current and next values, and one
-    // integral block, and that the integrals held whole beside them would overrun.
-    std::uint64_t const budget = scratch_bytes + 2 * t2_bytes + largest_block;
+    // integral block, and that the integrals held whole beside them would overrun. Lowered one GEMM
+    // per block, a block's three matrices are held beside its tiles while it runs, so the budget
+    // has room for the largest of them, and no more.
+    std::uint64_t const matrices = blocks ? largest_block_matrices(irreps) : 0;
+    std::uint64_t const budget   = scratch_bytes + 2 * t2_bytes + largest_block + matrices;
     // FreeInsertion's floor would keep these small tiles held; at benzene's sizes it is noise.
     cg::PassManager                             manager;
     std::shared_ptr<cg::passes::TiledExpansion> expansion;
@@ -510,18 +541,14 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print,
     }
     REQUIRE(expansion != nullptr);
     REQUIRE(scratch_bytes + 2 * t2_bytes + integral_bytes > budget);
-    // Block buffers are held for the whole replay, outside the schedule's lifecycle, and overrun
-    // the budget, so only the per-tile lowering is planned against it.
-    if (!blocks) {
-        manager.set_max_memory(fmt::format("{}b", budget));
-    }
+    manager.set_max_memory(fmt::format("{}b", budget));
     graph.apply(manager);
 
-    // For the same reason the residency bounds below hold for the per-tile lowering only.
     std::uint64_t const integral_peak = scheduled_peak(graph, "V_");
-    if (!blocks) {
-        CHECK(integral_peak <= largest_block);
-    }
+    std::uint64_t const buffer_peak   = scheduled_peak(graph, "block_");
+    CHECK(integral_peak <= largest_block);
+    // One block's matrices at a time.
+    CHECK(buffer_peak == matrices);
 
     // Every contraction's tile pairs form one complete block per irrep: the GEMMs a DPD code runs.
     std::size_t contractions = 0;
@@ -557,11 +584,9 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print,
         CHECK(integral_read == integral_tiles);
         // W and R were allocated when expansion minted their tiles; the amplitudes are held twice,
         // the value the replay started from and the next one; the integrals come and go.
-        if (!blocks) {
-            CHECK(run.resident_bytes == scratch_bytes);
-            CHECK(run.peak_bytes <= 2 * t2_bytes + integral_peak);
-            CHECK(run.peak_bytes + run.resident_bytes <= budget);
-        }
+        CHECK(run.resident_bytes == scratch_bytes);
+        CHECK(run.peak_bytes <= 2 * t2_bytes + integral_peak + buffer_peak);
+        CHECK(run.peak_bytes + run.resident_bytes <= budget);
         if (print) {
             fmt::print("{}: {} integral tiles ({} bytes, largest block {}); {} nodes; replay {}: peak {} + resident {} of budget {}, "
                        "integrals held at most {} bytes, {} reads, at most {} per tile\n",
