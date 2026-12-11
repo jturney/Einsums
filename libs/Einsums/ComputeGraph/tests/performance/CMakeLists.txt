@@ -10,6 +10,7 @@ set(ComputeGraphPerfTests
     BenchmarkGraphOverhead.cpp
     BenchmarkOuterProduct.cpp
     BenchmarkPackedGemmSmall.cpp
+    BenchmarkTiledBlocks.cpp
 )
 
 # The machinery around contractions; everything else here is the contraction suite.
