@@ -1964,3 +1964,63 @@ TEST_CASE("TiledExpansion - a result whose tiles expansion allocated is not coun
     }
     einsums::testing::require_tensors_close(got, reference_einsum("ij <- ik ; kj", a, b));
 }
+
+// A densified gather covered the tiles its operand held when the gather was emitted. Planning
+// sees every tile the graph will create, so the per-tile lowering of T's reader includes T[1,0],
+// which the update after it creates; the gather did not, and every replay after the first
+// contracted T without it.
+TEST_CASE("TiledExpansion - a densified gather covers a tile a later node creates", "[ComputeGraph][Passes][Tiled]") {
+    Grid const grid{{2, 1}, {2, 1}};
+    auto const fill = [&](std::string const &name, std::vector<std::vector<int>> const &coords, double salt) {
+        TiledRuntimeTensor<double> t(name, grid);
+        for (auto const &co : coords) {
+            auto &tile = t.tile(co);
+            tile.materialize();
+            for (size_t i = 0; i < tile.size(); ++i) {
+                tile.data()[i] = std::sin(salt + 3.0 * co[0] + co[1] + 0.25 * static_cast<double>(i));
+            }
+        }
+        return t;
+    };
+    auto const dense = [](TiledRuntimeTensor<double> const &t) {
+        auto        out = create_zero_tensor<double>("dense", 3, 3);
+        auto const &off = t.tile_offsets();
+        for (auto const &[co, tile] : t.tiles()) {
+            for (size_t r = 0; r < tile.dim(0); ++r) {
+                for (size_t c = 0; c < tile.dim(1); ++c) {
+                    out(off[0][co[0]] + r, off[1][co[1]] + c) = tile(std::vector<size_t>{r, c});
+                }
+            }
+        }
+        return out;
+    };
+
+    auto const A  = fill("A", {{0, 0}, {1, 0}, {1, 1}}, 1.0);
+    auto const t0 = fill("T", {{0, 0}, {1, 1}}, 2.0);
+    for (auto const densify : {cg::passes::Densify::Never, cg::passes::Densify::Always}) {
+        INFO((densify == cg::passes::Densify::Always ? "densified" : "per tile"));
+        auto                       T = fill("T", {{0, 0}, {1, 1}}, 2.0);
+        TiledRuntimeTensor<double> R("R", grid);
+        cg::Graph                  graph("gains_a_tile");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ij <- ik ; kj", &R, A, T);
+            cg::permute("ij <- ij", 0.0, &T, 0.5, R); // creates T[1,0], since A[1,0] T[0,0] reaches R[1,0]
+        }
+        auto            expansion = std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, densify, cg::passes::FuseTiles::Never);
+        cg::PassManager manager;
+        manager.add(expansion);
+        manager.add(std::make_shared<cg::passes::Materialization>());
+        graph.apply(manager);
+        CHECK(expansion->num_densified() == (densify == cg::passes::Densify::Always ? 2 : 0));
+
+        auto expected = einsums::testing::reference_of(dense(t0));
+        for (int replay = 0; replay < 3; ++replay) {
+            graph.execute();
+            auto const product = reference_einsum("ij <- ik ; kj", dense(A), expected);
+            expected           = reference_permute("ij <- ij", 0.0, product, 0.5, product);
+            INFO("replay " << replay);
+            einsums::testing::require_tensors_close(dense(T), expected);
+        }
+    }
+}

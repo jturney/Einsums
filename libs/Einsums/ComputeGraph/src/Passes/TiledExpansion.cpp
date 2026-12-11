@@ -1936,7 +1936,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     };
 
     auto make_dense_gather = [&]<typename T>(T /*tag*/, TiledView const &v, std::vector<size_t> const &dims, char const *what,
-                                             std::vector<Node> &out, TensorId source_id = 0, size_t consumer = 0) -> TensorId {
+                                             std::vector<Node> &out, std::vector<std::vector<int>> const &planned, TensorId source_id = 0,
+                                             size_t consumer = 0) -> TensorId {
         using Dense = GeneralRuntimeTensor<T, std::allocator<T>>;
 
         std::vector<TileWindow> windows;
@@ -1948,7 +1949,16 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 ins.push_back(windows.back().id);
             }
         } else {
+            // The tiles the operand holds now, and every tile the per-tile lowering would read.
+            // Those include tiles a node later in the graph creates, which the tensor does not hold
+            // yet while this node is emitted; a gather over only the first set ran every replay
+            // after the first without them.
+            std::set<std::vector<int>> coords;
             for (auto const &co : v.coords()) {
+                coords.insert(co);
+            }
+            coords.insert(planned.begin(), planned.end());
+            for (auto const &co : coords) {
                 windows.push_back(window_of(v, co, dims));
                 ins.push_back(windows.back().id);
             }
@@ -2085,8 +2095,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             graph.adopt([bc]() { delete bc; });
             TensorId const idc = graph.register_tensor(make_handle(*bc, 0));
 
-            TensorId const ida = make_dense_gather(tag, pl.src_a, da, "a", out, pl.touched[0], pl.index);
-            TensorId const idb = make_dense_gather(tag, pl.src_b, db, "b", out, pl.touched[1], pl.index);
+            TensorId const ida = make_dense_gather(tag, pl.src_a, da, "a", out, pl.a_coords, pl.touched[0], pl.index);
+            TensorId const idb = make_dense_gather(tag, pl.src_b, db, "b", out, pl.b_coords, pl.touched[1], pl.index);
 
             // One dense contraction. c_pf is 0 because the scatter applies the real
             // one per output tile; ab_pf rides along here as it would per tile.
@@ -2123,7 +2133,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             graph.adopt([bc]() { delete bc; });
             TensorId const idc = graph.register_tensor(make_handle(*bc, 0));
 
-            TensorId const ida = make_dense_gather(tag, pl.src_a, da, "a", out);
+            TensorId const ida = make_dense_gather(tag, pl.src_a, da, "a", out, pl.a_coords);
 
             // One dense permute carrying alpha; beta is 0 here because the scatter
             // applies the real beta per output tile.
