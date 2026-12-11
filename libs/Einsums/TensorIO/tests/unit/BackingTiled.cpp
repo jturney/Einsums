@@ -465,9 +465,9 @@ std::uint64_t scheduled_peak(cg::Graph const &graph, std::string_view prefix) {
 /// terms have the index shapes of CCD's: a W intermediate, the particle and hole ladders, a ring.
 /// Each replay is checked against a reference, and what each replay read and held is checked
 /// against the schedule: every tile read once, and the integrals held at most one block at a time.
-/// @param densify Densify::Blocks replaces the default pipeline's TiledExpansion with one that
-///        lowers every block of tile pairs to one GEMM; anything else keeps the default.
-void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print, cg::passes::Densify densify = cg::passes::Densify::Auto) {
+/// @param densify How the default pipeline's TiledExpansion lowers contractions; fixed here, since
+///        the default prices the choice on the host's cost model.
+void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print, cg::passes::Densify densify) {
     bool const     blocks = densify == cg::passes::Densify::Blocks;
     TempFile const ints_file("cc_ints_" + tag + ".etn");
     TempFile const amps_file("cc_amps_" + tag + ".etn");
@@ -532,8 +532,8 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print,
     for (auto const &pass : defaults.passes()) {
         if (pass->name() == "FreeInsertion") {
             manager.add(std::make_shared<cg::passes::FreeInsertion>(0));
-        } else if (auto tiled = std::dynamic_pointer_cast<cg::passes::TiledExpansion>(pass)) {
-            expansion = blocks ? std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, densify, cg::passes::FuseTiles::Auto) : tiled;
+        } else if (pass->name() == "TiledExpansion") {
+            expansion = std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, densify, cg::passes::FuseTiles::Auto);
             manager.add(expansion);
         } else {
             manager.add(pass);
@@ -556,7 +556,7 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print,
         INFO(report.node);
         CHECK(report.blocks == irreps.occ.size());
         CHECK(report.complete == report.blocks);
-        CHECK(report.grouped == blocks);
+        CHECK(report.grouped == (blocks ? report.blocks : 0));
         ++contractions;
         if (print) {
             fmt::print("{}: '{}': {} pairs in {} blocks, est {:.1f} us blocked against {:.1f} us per tile\n", tag, report.node,
@@ -613,7 +613,7 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print,
 TEST_CASE("A CC-like iteration over symmetry-blocked tiles reads each tile once and holds one integral block",
           "[TensorIO][Backing][Tiled]") {
     // C2v: four irreps, a sixteenth of D2h's tile pairs, so the suite stays quick.
-    cc_like_iteration(Irreps{.occ = {2, 1, 1, 2}, .vir = {2, 1, 2, 1}}, "c2v", false);
+    cc_like_iteration(Irreps{.occ = {2, 1, 1, 2}, .vir = {2, 1, 2, 1}}, "c2v", false, cg::passes::Densify::Never);
 }
 
 // Each block of tile pairs gathered from backed tiles: every tile is still read once per replay,
@@ -625,5 +625,5 @@ TEST_CASE("A CC-like iteration lowered one GEMM per block reads each tile once",
 // The measurement the design called for, at D2h's eight irreps: some 25,600 nodes, about half a
 // minute. Run it by its tag.
 TEST_CASE("Tile residency and re-reads of a CC-like iteration in D2h", "[.][TensorIO][Backing][Tiled][residency]") {
-    cc_like_iteration(Irreps{.occ = {2, 1, 1, 1, 1, 2, 1, 1}, .vir = {2, 2, 1, 1, 1, 2, 2, 1}}, "d2h", true);
+    cc_like_iteration(Irreps{.occ = {2, 1, 1, 1, 1, 2, 1, 1}, .vir = {2, 2, 1, 1, 1, 2, 2, 1}}, "d2h", true, cg::passes::Densify::Never);
 }

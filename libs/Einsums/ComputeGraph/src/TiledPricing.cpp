@@ -6,6 +6,7 @@
 #include <Einsums/ComputeGraph/CostModel.hpp>
 #include <Einsums/ComputeGraph/Detail/TiledPricing.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -26,7 +27,8 @@ double tile_pair_cost_us(CostModel const &model, TiledContractionShape const &sh
             tK *= ext;
         }
     }
-    return model.estimate_total_gemm_time_us(tM, tN, tK, shape.element_size, Target::CPU);
+    std::size_t const bytes = shape.element_size * (tM * tK + tK * tN + tM * tN);
+    return std::max(model.cpu.estimate_gemm_time_us(tM, tN, tK), model.cpu.estimate_memory_time_us(bytes));
 }
 
 double densified_cost_us(CostModel const &model, TiledContractionShape const &shape) {
@@ -49,7 +51,7 @@ double densified_cost_us(CostModel const &model, TiledContractionShape const &sh
 }
 
 std::vector<TilePairBlock> tile_blocks(CostModel const &model, TiledContractionShape const &shape, std::vector<bool> const &in_b,
-                                       std::vector<std::vector<int>> const &ucoords) {
+                                       std::vector<std::vector<int>> const &ucoords, std::array<bool, 3> const &permuted) {
     auto const       &part = *shape.part;
     std::size_t const nu   = part.size();
 
@@ -120,9 +122,10 @@ std::vector<TilePairBlock> tile_blocks(CostModel const &model, TiledContractionS
         return e;
     };
 
-    std::map<std::size_t, std::size_t> block_of; // root -> index into out, in first-pair order
-    std::vector<TilePairBlock>         out;
-    std::vector<std::set<std::size_t>> seen_rows, seen_cols, seen_ks;
+    std::map<std::size_t, std::size_t>                         block_of; // root -> index into out, in first-pair order
+    std::vector<TilePairBlock>                                 out;
+    std::vector<std::set<std::size_t>>                         seen_rows, seen_cols, seen_ks;
+    std::vector<std::set<std::pair<std::size_t, std::size_t>>> seen_a, seen_b, seen_c;
     for (std::size_t p = 0; p < ucoords.size(); ++p) {
         auto const &uc         = ucoords[p];
         auto const [r, c, k]   = pair_nodes[p];
@@ -134,7 +137,13 @@ std::vector<TilePairBlock> tile_blocks(CostModel const &model, TiledContractionS
             seen_rows.emplace_back();
             seen_cols.emplace_back();
             seen_ks.emplace_back();
+            seen_a.emplace_back();
+            seen_b.emplace_back();
+            seen_c.emplace_back();
         }
+        seen_a[b].emplace(r, k);
+        seen_b[b].emplace(c, k);
+        seen_c[b].emplace(r, c);
         TilePairBlock &blk = out[b];
         ++blk.pairs;
         blk.pair_index.push_back(p);
@@ -155,12 +164,22 @@ std::vector<TilePairBlock> tile_blocks(CostModel const &model, TiledContractionS
         blk.cols           = seen_cols[b].size();
         blk.ks             = seen_ks[b].size();
         blk.complete       = blk.pairs == blk.rows * blk.cols * blk.ks;
-        // Gathering A and B into the block's buffers and accumulating C back, priced at bandwidth
-        // as the densified lowering is, around one GEMM of the block's extents per batch element.
-        std::size_t const bytes = shape.element_size * blk.batch * (blk.m * blk.k + blk.k * blk.n + 2 * blk.m * blk.n);
+        blk.a_tiles        = seen_a[b].size();
+        blk.b_tiles        = seen_b[b].size();
+        blk.c_tiles        = seen_c[b].size();
+        // One GEMM of the block's extents per batch element, which carries its call and the
+        // allocation of C's buffer; the gathers read the tiles and write A's and B's matrices, the
+        // scatter reads C's matrix and reads and writes the tiles; the two gathers and the scatter
+        // are nodes of their own, and A's and B's buffers allocations of their own; and every tile
+        // stored out of its matrix's order costs a permute call.
+        auto const       &cpu = model.cpu;
+        std::size_t const mk = blk.m * blk.k, kn = blk.k * blk.n, mn = blk.m * blk.n;
+        std::size_t const bytes = shape.element_size * blk.batch * (2 * (mk + kn) + 3 * mn);
+        std::size_t const perms = (permuted[0] ? blk.a_tiles : 0) + (permuted[1] ? blk.b_tiles : 0) + (permuted[2] ? blk.c_tiles : 0);
         blk.block_us =
             static_cast<double>(blk.batch) * model.estimate_total_gemm_time_us(blk.m, blk.n, blk.k, shape.element_size, Target::CPU) +
-            model.estimate_memory_time_us(bytes, Target::CPU);
+            model.estimate_memory_time_us(bytes, Target::CPU) + 3.0 * cpu.kernel_launch_overhead_us + 2.0 * cpu.alloc_overhead_us +
+            static_cast<double>(perms) * cpu.kernel_launch_overhead_us;
     }
     return out;
 }

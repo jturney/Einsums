@@ -131,6 +131,77 @@ std::vector<size_t> grid_strides(std::vector<int> const &grid) {
     return stride;
 }
 
+/**
+ * @brief The axis orders of a blocked contraction's three matrices.
+ *
+ * A gathers into rows by contracted keys, B into columns by contracted keys, C into rows by
+ * columns. Rows and columns keep the order their letters have in C, so a C tile stored rows first
+ * needs no permute on the way out; contracted letters keep the order they have in A, so A and B
+ * agree on them. Each order lists positions in the operand's own index list.
+ */
+struct MatrixOrders {
+    std::vector<int> a, b, c;
+    size_t           a_lead{0}, b_lead{0}, c_lead{0}; ///< how many leading axes make the matrix's first dimension
+
+    /// Whether A's, B's and C's tiles are stored out of their matrix's axis order.
+    [[nodiscard]] std::array<bool, 3> permuted() const {
+        auto const out_of_order = [](std::vector<int> const &order) {
+            for (size_t w = 0; w < order.size(); ++w) {
+                if (order[w] != static_cast<int>(w)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        return {out_of_order(a), out_of_order(b), out_of_order(c)};
+    }
+};
+
+/// The matrix orders of @p spec, or nothing when its blocks are not plain GEMMs: an index in A, B
+/// and C at once makes each block a batched GEMM, and one summed within one operand is a trace.
+std::optional<MatrixOrders> matrix_orders(ParsedEinsumSpec const &spec) {
+    auto const &cidx    = spec.c_indices;
+    auto const &aidx    = spec.a_indices;
+    auto const &bidx    = spec.b_indices;
+    auto const  find_in = [](std::vector<std::string> const &v, std::string const &nm) {
+        auto const it = std::ranges::find(v, nm);
+        return it == v.end() ? -1 : static_cast<int>(it - v.begin());
+    };
+    MatrixOrders     out;
+    std::vector<int> c_cols;
+    for (size_t i = 0; i < cidx.size(); ++i) {
+        int const ia = find_in(aidx, cidx[i]), ib = find_in(bidx, cidx[i]);
+        if ((ia >= 0) == (ib >= 0)) {
+            return std::nullopt; // in both (batch), or in neither (an output index no input carries)
+        }
+        if (ia >= 0) {
+            out.a.push_back(ia);
+            out.c.push_back(static_cast<int>(i));
+        } else {
+            out.b.push_back(ib);
+            c_cols.push_back(static_cast<int>(i));
+        }
+    }
+    out.a_lead = out.a.size();
+    out.b_lead = out.b.size();
+    out.c_lead = out.c.size();
+    out.c.insert(out.c.end(), c_cols.begin(), c_cols.end());
+    for (size_t i = 0; i < aidx.size(); ++i) {
+        if (find_in(cidx, aidx[i]) < 0) {
+            int const ib = find_in(bidx, aidx[i]);
+            if (ib < 0) {
+                return std::nullopt;
+            }
+            out.a.push_back(static_cast<int>(i));
+            out.b.push_back(ib);
+        }
+    }
+    if (out.b.size() != bidx.size()) {
+        return std::nullopt; // B sums an index of its own
+    }
+    return out;
+}
+
 /// Where in the sub-graph tree one tiled tensor object is used.
 struct TreeUse {
     std::unordered_set<Graph const *> graphs; ///< graphs with a node that reads or writes it
@@ -206,8 +277,8 @@ std::vector<std::string> TiledExpansion::explain() const {
             continue;
         }
         out.push_back(fmt::format("TiledExpansion: '{}': {} tile pair(s) form {} block(s), {} complete; one GEMM per block "
-                                  "estimated {:.1f} us against {:.1f} us per tile pair{}",
-                                  r.node, r.pairs, r.blocks, r.complete, r.blocks_us, r.tiles_us, r.grouped ? "; emitted as blocks" : ""));
+                                  "estimated {:.1f} us against {:.1f} us per tile pair and {:.1f} us densified; {} emitted as blocks",
+                                  r.node, r.pairs, r.blocks, r.complete, r.blocks_us, r.tiles_us, r.dense_us, r.grouped));
     }
     return out;
 }
@@ -678,6 +749,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         /// the contraction has no GEMM shape to group by.
         std::vector<detail::TilePairBlock> blocks;
         std::string                        no_blocks;
+        MatrixOrders                       orders; ///< the blocks' matrix axis orders, when there are blocks
         // Scale / Axpy / Divide / Permute
         PrefactorScalar               alpha{double{1}};
         PrefactorScalar               beta{double{0}}; ///< Divide / Permute
@@ -1728,23 +1800,32 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                     std::set<std::string> const once(idx.begin(), idx.end());
                     return once.size() != idx.size();
                 };
+                auto const batched = std::ranges::any_of(cidx, [&](std::string const &nm) {
+                    return std::ranges::find(aidx, nm) != aidx.end() && std::ranges::find(bidx, nm) != bidx.end();
+                });
+                auto const orders  = matrix_orders(per_tile);
                 if (repeats(aidx) || repeats(bidx) || repeats(cidx)) {
                     plan.no_blocks = "an operand repeats an index";
+                } else if (batched) {
+                    plan.no_blocks = "an index in A, B and C at once makes each block a batched GEMM, which is not grouped";
+                } else if (!orders) {
+                    plan.no_blocks = "an index is summed within one operand";
                 } else {
                     std::vector<bool> in_b(nu, false);
                     for (auto const &nm : bidx) {
                         in_b[pos(nm)] = true;
                     }
-                    plan.blocks = detail::tile_blocks(_cost_model, shape, in_b, pair_ucoords);
-                    if (plan.blocks.empty() && !pair_ucoords.empty()) {
-                        plan.no_blocks = "an index is summed within one operand";
-                    }
+                    plan.orders = *orders;
+                    plan.blocks = detail::tile_blocks(_cost_model, shape, in_b, pair_ucoords, orders->permuted());
                 }
             }
 
             // The densified alternative: one contraction over the FULL extents, plus the
             // cost of marshalling every operand in and the result back out.
-            plan.est_dense_us = detail::densified_cost_us(_cost_model, shape);
+            // In the graph its two gathers and its scatter are nodes of their own, and A's and B's
+            // buffers allocations of their own, as a block's are.
+            plan.est_dense_us = detail::densified_cost_us(_cost_model, shape) + 3.0 * _cost_model.cpu.kernel_launch_overhead_us +
+                                2.0 * _cost_model.cpu.alloc_overhead_us;
 
             // Pre-existing output tiles that received NO contribution are still scaled by
             // c_pf in the runtime. Emitting only the contributing nodes would leave them
@@ -2197,10 +2278,8 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     // contracted keys, C's as row keys by column keys. Each tile occupies a rectangle of its
     // operand's matrix, so placing it is a copy of column runs, as the dense gather's windows are,
     // after the tile is permuted into the matrix's axis order if it is not stored in it.
-    //
-    // A matrix's axis order. Rows and columns keep the order their letters have in C, so a C tile
-    // stored rows first needs no permute on the way out; contracted letters keep the order they
-    // have in A, so A and B agree on them.
+    // The matrices' axis orders are MatrixOrders, fixed at planning so the pricing can count the
+    // tiles that need a permute.
     struct BlockSide {
         TiledView const   *view{nullptr};
         std::vector<int>   order;   ///< the matrix's axes, as positions in the operand's own index list
@@ -2347,48 +2426,24 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         return buf_id;
     };
 
-    // Lower each block of a contraction to a gather of A's and B's tiles, one 2D einsum, and a
-    // scatter into exactly the C tiles the block's pairs write, each as C_tile = c_pf * C_tile + slice
-    // with the prefactor its first write carries. A C tile belongs to one block, since its row key
-    // does, so every tile is scattered once. Returns false, emitting nothing, for a contraction
-    // that has no blocks or has a batch index (in A, B and C at once), whose blocks would be
-    // batched GEMMs.
-    auto emit_blocks = [&](Plan const &pl, std::vector<Node> &out) -> bool {
-        if (pl.blocks.empty()) {
-            return false;
-        }
-        auto const &cidx    = pl.spec.c_indices;
-        auto const &aidx    = pl.spec.a_indices;
-        auto const &bidx    = pl.spec.b_indices;
-        auto const  find_in = [](std::vector<std::string> const &v, std::string const &nm) {
-            auto const it = std::ranges::find(v, nm);
-            return it == v.end() ? -1 : static_cast<int>(it - v.begin());
-        };
-        BlockSide        a{.view = &pl.src_a}, b{.view = &pl.src_b}, c{.view = &pl.dst};
-        std::vector<int> c_cols;
-        for (size_t i = 0; i < cidx.size(); ++i) {
-            int const ia = find_in(aidx, cidx[i]), ib = find_in(bidx, cidx[i]);
-            if (ia >= 0 && ib >= 0) {
-                return false;
-            }
-            if (ia >= 0) {
-                a.order.push_back(ia);
-                c.order.push_back(static_cast<int>(i));
-            } else {
-                b.order.push_back(ib);
-                c_cols.push_back(static_cast<int>(i));
-            }
-        }
-        a.lead = a.order.size();
-        b.lead = b.order.size();
-        c.lead = c.order.size();
-        c.order.insert(c.order.end(), c_cols.begin(), c_cols.end());
-        for (size_t i = 0; i < aidx.size(); ++i) {
-            if (find_in(cidx, aidx[i]) < 0) {
-                a.order.push_back(static_cast<int>(i));
-                b.order.push_back(find_in(bidx, aidx[i]));
-            }
-        }
+    // One tile pair of a contraction, as the per-tile lowering emits it.
+    auto emit_tile_einsum = [&graph](Plan const &pl, size_t i) {
+        return graph.make_einsum_node(pl.src_a.tile_id(pl.a_coords[i]), pl.src_b.tile_id(pl.b_coords[i]), pl.dst.tile_id(pl.c_coords[i]),
+                                      pl.spec, pl.c_pfs[i], pl.ab_pf, /*conj_a=*/false, /*conj_b=*/false,
+                                      fmt::format("tile_einsum({})", fmt::join(pl.c_coords[i], ",")));
+    };
+
+    // Lower the blocks of a contraction that @p group marks to a gather of A's and B's tiles, one 2D
+    // einsum, and a scatter into exactly the C tiles the block's pairs write, each as
+    // C_tile = c_pf * C_tile + slice with the prefactor its first write carries; the other blocks'
+    // pairs stay one node each. A C tile belongs to one block, since its row key does, so every tile
+    // is written by one lowering and scattered once. Only for a plan with blocks, whose matrix orders
+    // planning recorded.
+    auto emit_blocks = [&](Plan const &pl, std::vector<bool> const &group, std::vector<Node> &out) {
+        auto const &o = pl.orders;
+        BlockSide   a{.view = &pl.src_a, .order = o.a, .lead = o.a_lead};
+        BlockSide   b{.view = &pl.src_b, .order = o.b, .lead = o.b_lead};
+        BlockSide   c{.view = &pl.dst, .order = o.c, .lead = o.c_lead};
 
         ParsedEinsumSpec matrix;
         matrix.c_indices = {"m", "n"};
@@ -2398,7 +2453,11 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
 
         detail::dispatch_scalar_type(pl.dtype, [&]<typename T>(T tag) {
             using Dense = GeneralRuntimeTensor<T, std::allocator<T>>;
-            for (auto const &blk : pl.blocks) {
+            for (size_t bi = 0; bi < pl.blocks.size(); ++bi) {
+                if (!group[bi]) {
+                    continue;
+                }
+                auto const                   &blk = pl.blocks[bi];
                 KeyPlacement                  rows, cols, ks;
                 std::set<std::vector<int>>    a_tiles, b_tiles;
                 std::vector<std::vector<int>> c_tiles;
@@ -2504,7 +2563,17 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
                 ++_stats.num_blocks_grouped;
             }
         });
-        return true;
+        // The blocks left per tile, their pairs in the order the per-tile lowering emits them.
+        std::vector<size_t> rest;
+        for (size_t bi = 0; bi < pl.blocks.size(); ++bi) {
+            if (!group[bi]) {
+                rest.insert(rest.end(), pl.blocks[bi].pair_index.begin(), pl.blocks[bi].pair_index.end());
+            }
+        }
+        std::ranges::sort(rest);
+        for (size_t const i : rest) {
+            out.push_back(emit_tile_einsum(pl, i));
+        }
     };
 
     // Scales of a set of output tiles, fused or one per tile. Every leftover set --
@@ -2543,33 +2612,55 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
 
         switch (pl.kind) {
         case Plan::Kind::Einsum: {
+            // Three lowerings, priced by the shared CostModel: one node per tile pair; per block,
+            // a gather, one GEMM and a scatter, block by block, wherever that is cheaper than the
+            // block's pairs; or the whole contraction densified. Densifying does more arithmetic
+            // than the blocks, and the blocks more than the pairs when a block has a hole, but each
+            // pays fewer calls, so the comparison has to be in time; the class documentation
+            // records why a gate on the flop RATIO cannot decide it.
+            std::vector<bool> group(pl.blocks.size(), _densify == Densify::Blocks);
+            double            by_blocks = 0.0;
+            for (size_t bi = 0; bi < pl.blocks.size(); ++bi) {
+                auto const &blk = pl.blocks[bi];
+                if (_densify == Densify::Auto) {
+                    group[bi] = blk.block_us < blk.tiles_us;
+                }
+                by_blocks += group[bi] ? blk.block_us : blk.tiles_us;
+            }
+            bool const has_blocks = !pl.blocks.empty() && std::ranges::any_of(group, std::identity{});
+            bool const dense_ok   = !pl.a_coords.empty() && !any_backed(pl);
+            bool       densify    = dense_ok && _densify == Densify::Always;
+            bool       grouped    = has_blocks && _densify == Densify::Blocks;
+            if (_densify == Densify::Auto) {
+                double const best_other = has_blocks ? std::min(by_blocks, pl.est_tiled_us) : pl.est_tiled_us;
+                densify                 = dense_ok && pl.est_dense_us < best_other;
+                grouped                 = !densify && has_blocks && by_blocks < pl.est_tiled_us;
+            }
             {
                 BlockReport summary{.node = nodes[pl.index].label, .pairs = pl.a_coords.size(), .no_blocks = pl.no_blocks};
-                summary.grouped = _densify == Densify::Blocks && !pl.a_coords.empty() && emit_blocks(pl, emitted);
-                for (auto const &blk : pl.blocks) {
+                for (size_t bi = 0; bi < pl.blocks.size(); ++bi) {
+                    auto const &blk = pl.blocks[bi];
                     ++summary.blocks;
                     summary.complete += blk.complete ? 1 : 0;
+                    summary.grouped += grouped && group[bi] ? 1 : 0;
                     summary.tiles_us += blk.tiles_us;
                     summary.blocks_us += blk.block_us;
                     summary.m.push_back(blk.m);
                     summary.n.push_back(blk.n);
                     summary.k.push_back(blk.k);
                 }
-                bool const grouped = summary.grouped;
+                summary.dense_us = pl.est_dense_us;
                 _block_reports.push_back(std::move(summary));
-                if (grouped) {
-                    report(2, fmt::format("grouped '{}': {} tile contractions -> {} block(s) of gather+einsum+scatter",
-                                          nodes[pl.index].label, pl.a_coords.size(), pl.blocks.size()));
-                    append_scales(pl.dst, pl.leftover, pl.leftover_pf, pl.dtype, pl.elem_size, emitted);
-                    break;
-                }
             }
-            // Whichever lowering the cost model prices lower. Densifying does more
-            // arithmetic but pays one launch instead of thousands, so the comparison
-            // has to be in time; the class documentation records why a gate on the
-            // flop RATIO cannot decide it.
-            bool const densify = !pl.a_coords.empty() && !any_backed(pl) &&
-                                 (_densify == Densify::Always || (_densify == Densify::Auto && pl.est_dense_us < pl.est_tiled_us));
+            if (grouped) {
+                emit_blocks(pl, group, emitted);
+                report(2, fmt::format("grouped '{}': {} of {} block(s) as gather+einsum+scatter, the rest per tile (est {:.1f} us vs "
+                                      "{:.1f} us per tile, {:.1f} us dense)",
+                                      nodes[pl.index].label, std::ranges::count(group, true), pl.blocks.size(), by_blocks, pl.est_tiled_us,
+                                      pl.est_dense_us));
+                append_scales(pl.dst, pl.leftover, pl.leftover_pf, pl.dtype, pl.elem_size, emitted);
+                break;
+            }
             if (densify && emit_densified(pl, emitted)) {
                 ++_stats.num_densified;
                 report(2, fmt::format("densified '{}': {} tile contractions -> gather+einsum+scatter (est {:.1f} us vs {:.1f} us)",
@@ -2579,10 +2670,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             }
             emitted.reserve(pl.a_coords.size() + pl.leftover.size());
             for (size_t i = 0; i < pl.a_coords.size(); ++i) {
-                emitted.push_back(graph.make_einsum_node(pl.src_a.tile_id(pl.a_coords[i]), pl.src_b.tile_id(pl.b_coords[i]),
-                                                         pl.dst.tile_id(pl.c_coords[i]), pl.spec, pl.c_pfs[i], pl.ab_pf,
-                                                         /*conj_a=*/false, /*conj_b=*/false,
-                                                         fmt::format("tile_einsum({})", fmt::join(pl.c_coords[i], ","))));
+                emitted.push_back(emit_tile_einsum(pl, i));
             }
             append_scales(pl.dst, pl.leftover, pl.leftover_pf, pl.dtype, pl.elem_size, emitted);
             break;

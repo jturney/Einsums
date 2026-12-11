@@ -18,8 +18,11 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
 
 /// When to lower a tiled contraction by densifying rather than per tile.
 enum class Densify : std::uint8_t {
-    Never,  ///< Always emit one node per contributing tile combination.
-    Auto,   ///< Let the @ref CostModel decide, per contraction. The default.
+    Never, ///< Always emit one node per contributing tile combination.
+    /// Let the @ref CostModel decide, per contraction, among one node per tile pair, one GEMM per
+    /// block of tile pairs (block by block, where that is cheaper than the block's pairs), and the
+    /// whole contraction densified. The default.
+    Auto,
     Always, ///< Densify whenever the lowering is structurally possible. For tests.
     /// Gather each block of tile pairs (see detail::tile_blocks) into matrices and run one GEMM per
     /// block; a contraction whose pairs form no blocks stays per tile. For tests.
@@ -176,13 +179,20 @@ enum class FuseTiles : std::uint8_t {
  * despite doing strictly more arithmetic, because the dense form reaches
  * ~61 GFLOP/s and 256 tiny contractions reach ~2.
  *
+ * Between the two sits a third lowering: the tile pairs fall into blocks (in an
+ * abelian point group, one per pair irrep), and gathering one block's tiles makes a
+ * single GEMM that does no arithmetic the pairs would not, as a DPD code's matrices do.
+ *
  * The trade is arithmetic for throughput, so which lowering wins is a question
  * about TIME, not about either quantity alone. @ref Densify::Auto asks the shared
- * @ref CostModel: sum @ref CostModel::estimate_total_gemm_time_us over the tile
- * contractions that would be emitted (that estimate already carries the per-call
- * launch and allocation overhead, which is the whole point at this size), against
- * one dense contraction of the same indices plus the gather and scatter traffic at
- * memory bandwidth. Densify only when the second is smaller.
+ * @ref CostModel for three estimates and takes the smallest. Per tile: the tile
+ * contractions' GEMM times, each carrying one call's overhead
+ * (``DeviceProfile::kernel_launch_overhead_us``) and no allocation, since a pair
+ * writes a tile that exists. Per block: each block's one GEMM, its gathers and
+ * scatter as nodes and as traffic at memory bandwidth, its three buffers, and a
+ * permute call per tile stored out of its matrix's order, block by block wherever that
+ * beats the block's own pairs. Densified: one dense contraction of the same indices
+ * with the same node, buffer and traffic charges.
  *
  * @par Fusing small elementwise tiles
  * The elementwise ops have the same node-count problem and none of the tension.
@@ -380,7 +390,8 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
      * @brief The blocks one expanded tiled contraction's tile pairs form.
      *
      * A block is a set of tile pairs that, gathered, make one GEMM (see detail::TilePairBlock). Under
-     * @ref Densify::Blocks each block is lowered that way; otherwise the report is analysis only.
+     * @ref Densify::Blocks every block is lowered that way, and under @ref Densify::Auto each block
+     * whose estimate beats its pairs', when the blocks beat both the pairs and densifying.
      * @versionadded{2.0.0}
      */
     struct BlockReport {
@@ -392,7 +403,8 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
         double              blocks_us{0.0}; ///< Estimated microseconds, one gathered GEMM per block.
         std::vector<size_t> m, n, k;        ///< Each block's GEMM extents, in block order.
         std::string         no_blocks;      ///< Why there are no blocks, when there are none.
-        bool                grouped{false}; ///< Whether the blocks were emitted as one GEMM each.
+        std::size_t         grouped{0};     ///< Blocks emitted as one GEMM each; the rest ran per tile pair.
+        double              dense_us{0.0};  ///< Estimated microseconds for the whole contraction densified.
     };
 
     /// One report per tiled contraction this run expanded, in the order they were emitted.

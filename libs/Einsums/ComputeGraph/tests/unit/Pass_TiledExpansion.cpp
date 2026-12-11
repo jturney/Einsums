@@ -831,9 +831,8 @@ TEST_CASE("TiledExpansion - the emitted tile GEMMs are batchable", "[ComputeGrap
 
 TEST_CASE("TiledExpansion - the default pipeline lowers a tiled contraction", "[ComputeGraph][Passes][Tiled]") {
     // End to end through populate_default: nothing opaque survives and the answer is
-    // unchanged. These tiles are 2x2, so the shared cost model prices four 2x2 GEMMs
-    // above one gather/contract/scatter and the default pipeline densifies. Batching
-    // of the per-tile form is covered by the cases that pin densification off.
+    // unchanged. Which lowering the default picks is priced on the host's cost model, so
+    // it is not pinned here; the cases that fix a lowering or a cost model cover each.
     Grid const g{{2, 2}, {2, 2}};
 
     auto A_ref = make_tiled("A", g, full_coords(g));
@@ -865,9 +864,6 @@ TEST_CASE("TiledExpansion - the default pipeline lowers a tiled contraction", "[
     REQUIRE(graph.apply(pm));
 
     CHECK(nodes_of_kind(graph, cg::OpKind::Custom) == 0);
-    CHECK(nodes_of_kind(graph, cg::OpKind::Einsum) == 1);
-    CHECK(nodes_of_kind(graph, cg::OpKind::TileGather) == 2);
-    CHECK(nodes_of_kind(graph, cg::OpKind::TileScatter) == 1);
 
     graph.execute();
     require_tiles_match(C, C_ref);
@@ -2273,7 +2269,7 @@ TEST_CASE("TiledExpansion - Densify::Blocks lowers each block to one GEMM", "[Co
 
     REQUIRE(expansion->block_reports().size() == 1);
     auto const &r = expansion->block_reports().front();
-    CHECK(r.grouped);
+    CHECK(r.grouped == r.blocks);
     CHECK(r.blocks == occ.size());
     CHECK(expansion->num_blocks_grouped() == occ.size());
     // One GEMM per block and no tile contraction left.
@@ -2351,5 +2347,124 @@ TEST_CASE("TiledExpansion - densify and block buffers are held from their gather
         CHECK(run.resident_bytes == tiles);
         einsums::testing::require_tensors_close(dense4(C), reference_einsum("ijab <- ijef ; abef", dense4(A), dense4(B)));
         poison(C);
+    }
+}
+
+namespace {
+
+/// A cost model in which a GEMM costs its flops at 1 GFLOP/s, memory nothing, every call @p call_us
+/// and every buffer allocated @p alloc_us: the expected choices of the tests below follow from the
+/// arithmetic by hand.
+cg::CostModel calls_at(double call_us, double alloc_us = 0.0) {
+    auto model                          = cg::CostModel::flop_count();
+    model.cpu.kernel_launch_overhead_us = call_us;
+    model.cpu.alloc_overhead_us         = alloc_us;
+    return model;
+}
+
+} // namespace
+
+// Densify::Auto prices one node per tile pair, one GEMM per block, and the whole contraction
+// densified, and takes the cheapest. On the C2v ladder the four blocks hold 5.904 us of arithmetic
+// whichever way they run, and densifying costs 93.312 us of it; a pair pays one call, a block four
+// (two gathers, its GEMM, a scatter), the densified contraction four. With calls free the pairs
+// tie the blocks and stay as they are; at 1 us a call the 256 pairs cost 261.9 us against 21.9 us
+// as blocks and 97.3 us densified; at 30 us the densified 213.3 us beats the blocks' 485.9 us.
+// Densifying pays three nodes beyond its GEMM, so at 6.5 us a call it costs 119.3 us against the
+// blocks' 109.9 us (priced as one call it would win at 99.8 us). A tile pair writes into a tile that
+// exists and pays no allocation, so at 1 us a call and 1000 us an allocation the pairs' 261.9 us
+// beat the blocks, which allocate three buffers each, and the densified contraction, which
+// allocates three (charged one per pair, the pairs would lose to densifying).
+TEST_CASE("TiledExpansion - Densify::Auto chooses among per tile, blocks and densified", "[ComputeGraph][Passes][Tiled]") {
+    std::vector<int> const occ{2, 1, 1, 2};
+    std::vector<int> const vir{2, 1, 2, 1};
+
+    struct Expect {
+        double call_us;
+        double alloc_us;
+        size_t grouped;
+        size_t densified;
+        size_t tile_einsums;
+    };
+    std::array<Expect, 5> const cases{Expect{0.0, 0.0, 0, 0, 256}, Expect{1.0, 0.0, 4, 0, 0}, Expect{30.0, 0.0, 0, 1, 0},
+                                      Expect{6.5, 0.0, 4, 0, 0}, Expect{1.0, 1000.0, 0, 0, 256}};
+    auto const                 &want = cases[static_cast<size_t>(GENERATE(0, 1, 2, 3, 4))];
+    INFO("call " << want.call_us << " us, allocation " << want.alloc_us << " us");
+
+    auto const A = symmetric4("A", "oovv", occ, vir);
+    auto const B = symmetric4("B", "vvvv", occ, vir);
+    auto       C = symmetric4("C", "oovv", occ, vir);
+    poison(C);
+
+    cg::Graph graph("auto_choice");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("ijab <- ijef ; abef", 0.0, &C, 1.0, A, B);
+    }
+    auto expansion = std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, cg::passes::Densify::Auto, cg::passes::FuseTiles::Never,
+                                                                  calls_at(want.call_us, want.alloc_us));
+    cg::PassManager manager;
+    manager.add(expansion);
+    manager.add(std::make_shared<cg::passes::Materialization>());
+    graph.apply(manager);
+
+    REQUIRE(expansion->block_reports().size() == 1);
+    auto const &r = expansion->block_reports().front();
+    CHECK(r.grouped == want.grouped);
+    CHECK(expansion->num_blocks_grouped() == want.grouped);
+    CHECK(expansion->num_densified() == want.densified);
+    CHECK(std::ranges::count_if(graph.nodes(), [](cg::Node const &n) { return n.label.starts_with("tile_einsum"); }) ==
+          static_cast<std::ptrdiff_t>(want.tile_einsums));
+
+    graph.execute();
+    einsums::testing::require_tensors_close(dense4(C), reference_einsum("ijab <- ijef ; abef", dense4(A), dense4(B)));
+}
+
+// One contraction can run some blocks as GEMMs and leave others per tile. A and B hold the 2 x 2
+// tiles of their top-left corner and the lone tile (2,2), so the pairs form an eight-pair block and a
+// one-pair block. Stored jk, B is laid out as its matrix is, columns by contracted index, and at 1 us
+// a call the eight pairs cost 16 + 8 us against 16 + 4 us grouped, and the lone pair 2 + 1 us
+// against 2 + 4 us: 23 us mixed, against 27 us per tile and 58 us densified. Stored kj, each of the
+// block's four B tiles costs a permute call on its way in, so the block ties its pairs at 24 us and
+// stays per tile.
+TEST_CASE("TiledExpansion - Densify::Auto groups the blocks that pay and leaves the rest per tile", "[ComputeGraph][Passes][Tiled]") {
+    Grid const                          g{{10, 10, 10}, {10, 10, 10}};
+    std::vector<std::vector<int>> const stored{{0, 0}, {0, 1}, {1, 0}, {1, 1}, {2, 2}};
+    auto                                A = make_tiled("A", g, stored);
+    auto                                B = make_tiled("B", g, stored);
+    auto                                C = make_tiled("C", g, {});
+    fill_det(A, 1.0);
+    fill_det(B, 2.0);
+    bool const kj = GENERATE(false, true);
+    INFO("B stored " << (kj ? "kj" : "jk"));
+
+    cg::Graph graph("mixed");
+    {
+        cg::CaptureGuard const guard(graph);
+        if (kj) {
+            cg::einsum("ij <- ik ; kj", &C, A, B);
+        } else {
+            cg::einsum("ij <- ik ; jk", &C, A, B);
+        }
+    }
+    auto expansion =
+        std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, cg::passes::Densify::Auto, cg::passes::FuseTiles::Never, calls_at(1.0));
+    cg::PassManager manager;
+    manager.add(expansion);
+    manager.add(std::make_shared<cg::passes::Materialization>());
+    graph.apply(manager);
+
+    REQUIRE(expansion->block_reports().size() == 1);
+    auto const &r = expansion->block_reports().front();
+    CHECK(r.blocks == 2);
+    CHECK(r.grouped == (kj ? 0 : 1));
+    CHECK(expansion->num_densified() == 0);
+    CHECK(std::ranges::count_if(graph.nodes(), [](cg::Node const &n) { return n.label.starts_with("block_einsum"); }) == (kj ? 0 : 1));
+    CHECK(std::ranges::count_if(graph.nodes(), [](cg::Node const &n) { return n.label.starts_with("tile_einsum"); }) == (kj ? 9 : 1));
+
+    for (int replay = 0; replay < 2; ++replay) {
+        INFO("replay " << replay);
+        graph.execute();
+        require_close(C, reference_einsum(kj ? "ij <- ik ; kj" : "ij <- ik ; jk", to_dense(A, 30, 30), to_dense(B, 30, 30)), 30, 30);
     }
 }

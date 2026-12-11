@@ -7,6 +7,7 @@
 
 #include <Einsums/Config.hpp>
 
+#include <array>
 #include <cstddef>
 #include <vector>
 
@@ -36,7 +37,9 @@ struct TiledContractionShape {
  *
  * Summed over every contributing pair, this is what running the contraction tile by tile costs;
  * each estimate carries a call's fixed overhead, which is what makes many small tiles lose to one
- * dense contraction. Shared by TiledExpansion and the eager tiled einsum, so both price alike.
+ * dense contraction. That overhead is ``DeviceProfile::kernel_launch_overhead_us``, the cost of an
+ * einsum call as machine tuning measures it, and no allocation: a tile pair writes into a tile that
+ * already exists. Shared by TiledExpansion and the eager tiled einsum, so both price alike.
  */
 [[nodiscard]] EINSUMS_EXPORT double tile_pair_cost_us(CostModel const &model, TiledContractionShape const &shape,
                                                       std::vector<int> const &ucoord);
@@ -75,10 +78,16 @@ struct TilePairBlock {
     /// Whether every (row, column, contracted) key combination is a pair the block holds, so the
     /// gathered GEMM does no arithmetic the tile pairs would not. Under an abelian point group a
     /// block is complete when every symmetry-allowed tile is stored.
-    bool                     complete{false};
-    double                   tiles_us{0.0}; ///< Estimated microseconds for the block's pairs run one GEMM each.
-    double                   block_us{0.0}; ///< Estimated microseconds for gathering it, one GEMM, and scattering the result.
-    std::vector<std::size_t> pair_index;    ///< The block's pairs, as positions in the list it was built from, ascending.
+    bool        complete{false};
+    std::size_t a_tiles{0};    ///< Distinct A tiles the block gathers.
+    std::size_t b_tiles{0};    ///< Distinct B tiles.
+    std::size_t c_tiles{0};    ///< Distinct C tiles it scatters into.
+    double      tiles_us{0.0}; ///< Estimated microseconds for the block's pairs run one GEMM each.
+    /// Estimated microseconds for the block as the graph lowers it: two gather nodes, one GEMM and a
+    /// scatter node, three buffers allocated, the gathers' and the scatter's traffic, and a permute
+    /// call for each tile stored out of its matrix's axis order.
+    double                   block_us{0.0};
+    std::vector<std::size_t> pair_index; ///< The block's pairs, as positions in the list it was built from, ascending.
 };
 
 /**
@@ -88,13 +97,16 @@ struct TilePairBlock {
  * @param[in] shape   The contraction's index roles and tile partition, as the pricing above takes them.
  * @param[in] in_b    Per unique index, whether B carries it.
  * @param[in] ucoords One entry per tile pair the contraction runs: its tile coordinate on each unique index.
+ * @param[in] permuted Whether A's, B's and C's tiles are stored out of their block matrix's axis order,
+ *            so that each is permuted on its way into or out of the matrix.
  * @return The blocks, in the order their first pair appears in @p ucoords; empty when an index is
  *         summed within one operand (in neither C nor the other operand), which no GEMM expresses.
  * @versionadded{2.0.0}
  */
 [[nodiscard]] EINSUMS_EXPORT std::vector<TilePairBlock> tile_blocks(CostModel const &model, TiledContractionShape const &shape,
                                                                     std::vector<bool> const             &in_b,
-                                                                    std::vector<std::vector<int>> const &ucoords);
+                                                                    std::vector<std::vector<int>> const &ucoords,
+                                                                    std::array<bool, 3> const           &permuted);
 
 /// @brief How the most recent eager tiled einsum on this thread ran: "per_tile", "densified", or
 ///        "grid_walk" (a spec whose output letters the inputs do not cover). Test introspection only,

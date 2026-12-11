@@ -123,9 +123,9 @@ end so their annotations describe the final node set:
     including a loop or setup body's own handle for the same buffer.
 ``TiledExpansion``
     Lower tiled operations into per-tile dense nodes so every pass below can read them.
-    Whether a tiled contraction is densified and whether a tiled elementwise op is
-    fused into one node are left to the cost model (``Densify::Auto`` and
-    ``FuseTiles::Auto``).
+    Whether a tiled contraction runs one node per tile pair, one GEMM per block of tile
+    pairs, or densified, and whether a tiled elementwise op is fused into one node, are
+    left to the cost model (``Densify::Auto`` and ``FuseTiles::Auto``).
 ``SpacePropagation``
     Infer the index spaces of intermediates from their producers' operands.
 ``CrossSpaceValidation``
