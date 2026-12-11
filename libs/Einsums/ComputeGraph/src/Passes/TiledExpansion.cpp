@@ -2379,6 +2379,22 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
     graph.replace_nodes(remove, std::move(inserts));
     graph.topological_sort();
 
+    // A parent's handle records whether its tiles were held when it was registered, and minting
+    // allocates every tile of an unbacked tensor. A parent whose tiles are now all held is held: left
+    // Deferred, Materialization would give it a materialize() that allocates nothing, and the replay
+    // would count it at the parent's dense extent, which a tensor of symmetry blocks never holds.
+    std::set<TensorId> parents;
+    for (auto const &entry : tile_ids) {
+        parents.insert(entry.first.first);
+    }
+    for (TensorId const owner : parents) {
+        TensorHandle const &handle = graph.tensor(owner);
+        if (handle.alloc_state == AllocState::Deferred && handle.ops != nullptr && handle.ops->is_materialized != nullptr &&
+            handle.ops->is_materialized(handle.live_ptr())) {
+            graph.mark_materialized(owner);
+        }
+    }
+
     EINSUMS_LOG_INFO("TiledExpansion: expanded {} tiled einsum(s) into {} per-tile nodes ({} declined)", _stats.num_expanded,
                      _stats.num_tile_nodes, _stats.num_declined);
     report(1, fmt::format("expanded {} tiled op(s) into {} node(s) ({} densified, {} elementwise group(s) fused, {} gather(s) reused), "

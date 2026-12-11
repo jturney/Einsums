@@ -18,6 +18,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <tuple>
@@ -1904,4 +1905,62 @@ TEST_CASE("TiledExpansion - a loop body's scratch materialized in the parent sta
         graph.execute();
         require_close(Y, Y_ref, 4, 4);
     }
+}
+
+// Minting allocates every tile of an unbacked tensor, so once a tiled result's tiles are all
+// minted its handle is held. Left Deferred, Materialization gave the parent a materialize() that
+// allocated nothing, and the replay counted that parent at its dense extent: a block-diagonal
+// result was reported in peak_bytes at four times what its tiles hold, and a replay well inside
+// its memory budget was reported as over it.
+TEST_CASE("TiledExpansion - a result whose tiles expansion allocated is not counted at its dense extent", "[ComputeGraph][Passes][Tiled]") {
+    Grid const                 grid{{8, 8, 8, 8}, {8, 8, 8, 8}};
+    TiledRuntimeTensor<double> A("A", grid);
+    TiledRuntimeTensor<double> B("B", grid);
+    TiledRuntimeTensor<double> C("C", grid);
+    for (int k = 0; k < 4; ++k) {
+        std::vector<int> const co{k, k};
+        for (auto *t : {&A, &B}) {
+            auto &tile = t->tile(co);
+            tile.materialize();
+            for (size_t i = 0; i < tile.size(); ++i) {
+                tile.data()[i] = std::sin(0.3 * k + 0.01 * static_cast<double>(i) + (t == &A ? 0.0 : 1.0));
+            }
+        }
+        static_cast<void>(C.tile(co)); // declared, not yet held
+    }
+    REQUIRE_FALSE(C.is_materialized());
+
+    cg::Graph graph("block_diagonal");
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("ij <- ik ; kj", &C, A, B);
+    }
+    auto manager = cg::PassManager::create_default();
+    graph.apply(manager);
+
+    CHECK(std::ranges::none_of(graph.nodes(),
+                               [](cg::Node const &n) { return n.kind == cg::OpKind::Materialize && n.label == "materialize(C)"; }));
+    graph.execute();
+
+    std::uint64_t const dense_bytes = 32 * 32 * sizeof(double);
+    CHECK(graph.last_run().peak_bytes < dense_bytes);
+    // The tiles were allocated when expansion minted them, so they are what the replay holds throughout.
+    CHECK(graph.last_run().resident_bytes >= 4 * 64 * sizeof(double));
+
+    auto expected = create_zero_tensor<double>("expected", 32, 32);
+    auto a        = create_zero_tensor<double>("a", 32, 32);
+    auto b        = create_zero_tensor<double>("b", 32, 32);
+    auto got      = create_zero_tensor<double>("got", 32, 32);
+    for (int k = 0; k < 4; ++k) {
+        std::vector<int> const co{k, k};
+        for (size_t r = 0; r < 8; ++r) {
+            for (size_t c = 0; c < 8; ++c) {
+                std::vector<size_t> const at{r, c};
+                a(8 * k + r, 8 * k + c)   = A.tile(co)(at);
+                b(8 * k + r, 8 * k + c)   = B.tile(co)(at);
+                got(8 * k + r, 8 * k + c) = C.tile(co)(at);
+            }
+        }
+    }
+    einsums::testing::require_tensors_close(got, reference_einsum("ij <- ik ; kj", a, b));
 }
