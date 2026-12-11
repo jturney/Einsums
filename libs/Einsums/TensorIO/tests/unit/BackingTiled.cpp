@@ -437,7 +437,10 @@ std::uint64_t scheduled_peak(cg::Graph const &graph, std::string_view prefix) {
 /// terms have the index shapes of CCD's: a W intermediate, the particle and hole ladders, a ring.
 /// Each replay is checked against a reference, and what each replay read and held is checked
 /// against the schedule: every tile read once, and the integrals held at most one block at a time.
-void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print) {
+/// @param densify Densify::Blocks replaces the default pipeline's TiledExpansion with one that
+///        lowers every block of tile pairs to one GEMM; anything else keeps the default.
+void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print, cg::passes::Densify densify = cg::passes::Densify::Auto) {
+    bool const     blocks = densify == cg::passes::Densify::Blocks;
     TempFile const ints_file("cc_ints_" + tag + ".etn");
     TempFile const amps_file("cc_amps_" + tag + ".etn");
     auto const     v_oooo = symmetric(irreps, "V_oooo", "oooo", 1.0, true);
@@ -498,20 +501,27 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print)
     for (auto const &pass : defaults.passes()) {
         if (pass->name() == "FreeInsertion") {
             manager.add(std::make_shared<cg::passes::FreeInsertion>(0));
+        } else if (auto tiled = std::dynamic_pointer_cast<cg::passes::TiledExpansion>(pass)) {
+            expansion = blocks ? std::make_shared<cg::passes::TiledExpansion>(4096, -1.0, densify, cg::passes::FuseTiles::Auto) : tiled;
+            manager.add(expansion);
         } else {
             manager.add(pass);
-        }
-        if (auto tiled = std::dynamic_pointer_cast<cg::passes::TiledExpansion>(pass)) {
-            expansion = tiled;
         }
     }
     REQUIRE(expansion != nullptr);
     REQUIRE(scratch_bytes + 2 * t2_bytes + integral_bytes > budget);
-    manager.set_max_memory(fmt::format("{}b", budget));
+    // Block buffers are held for the whole replay, outside the schedule's lifecycle, and overrun
+    // the budget, so only the per-tile lowering is planned against it.
+    if (!blocks) {
+        manager.set_max_memory(fmt::format("{}b", budget));
+    }
     graph.apply(manager);
 
+    // For the same reason the residency bounds below hold for the per-tile lowering only.
     std::uint64_t const integral_peak = scheduled_peak(graph, "V_");
-    CHECK(integral_peak <= largest_block);
+    if (!blocks) {
+        CHECK(integral_peak <= largest_block);
+    }
 
     // Every contraction's tile pairs form one complete block per irrep: the GEMMs a DPD code runs.
     std::size_t contractions = 0;
@@ -519,6 +529,7 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print)
         INFO(report.node);
         CHECK(report.blocks == irreps.occ.size());
         CHECK(report.complete == report.blocks);
+        CHECK(report.grouped == blocks);
         ++contractions;
         if (print) {
             fmt::print("{}: '{}': {} pairs in {} blocks, est {:.1f} us blocked against {:.1f} us per tile\n", tag, report.node,
@@ -526,6 +537,7 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print)
         }
     }
     CHECK(contractions == 4);
+    CHECK(expansion->num_blocks_grouped() == (blocks ? 4 * irreps.occ.size() : 0));
 
     auto expected_t2 = testing::reference_of(dense4(t2_0));
     for (int replay = 0; replay < 2; ++replay) {
@@ -545,9 +557,11 @@ void cc_like_iteration(Irreps const &irreps, std::string const &tag, bool print)
         CHECK(integral_read == integral_tiles);
         // W and R were allocated when expansion minted their tiles; the amplitudes are held twice,
         // the value the replay started from and the next one; the integrals come and go.
-        CHECK(run.resident_bytes == scratch_bytes);
-        CHECK(run.peak_bytes <= 2 * t2_bytes + integral_peak);
-        CHECK(run.peak_bytes + run.resident_bytes <= budget);
+        if (!blocks) {
+            CHECK(run.resident_bytes == scratch_bytes);
+            CHECK(run.peak_bytes <= 2 * t2_bytes + integral_peak);
+            CHECK(run.peak_bytes + run.resident_bytes <= budget);
+        }
         if (print) {
             fmt::print("{}: {} integral tiles ({} bytes, largest block {}); {} nodes; replay {}: peak {} + resident {} of budget {}, "
                        "integrals held at most {} bytes, {} reads, at most {} per tile\n",
@@ -575,6 +589,12 @@ TEST_CASE("A CC-like iteration over symmetry-blocked tiles reads each tile once 
           "[TensorIO][Backing][Tiled]") {
     // C2v: four irreps, a sixteenth of D2h's tile pairs, so the suite stays quick.
     cc_like_iteration(Irreps{.occ = {2, 1, 1, 2}, .vir = {2, 1, 2, 1}}, "c2v", false);
+}
+
+// Each block of tile pairs gathered from backed tiles: every tile is still read once per replay,
+// before the gather that lists it, and the amplitudes written back through the block scatters.
+TEST_CASE("A CC-like iteration lowered one GEMM per block reads each tile once", "[TensorIO][Backing][Tiled]") {
+    cc_like_iteration(Irreps{.occ = {2, 1, 1, 2}, .vir = {2, 1, 2, 1}}, "c2v_blocks", false, cg::passes::Densify::Blocks);
 }
 
 // The measurement the design called for, at D2h's eight irreps: some 25,600 nodes, about half a

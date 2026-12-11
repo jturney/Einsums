@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -1998,8 +1999,8 @@ TEST_CASE("TiledExpansion - a densified gather covers a tile a later node create
 
     auto const A  = fill("A", {{0, 0}, {1, 0}, {1, 1}}, 1.0);
     auto const t0 = fill("T", {{0, 0}, {1, 1}}, 2.0);
-    for (auto const densify : {cg::passes::Densify::Never, cg::passes::Densify::Always}) {
-        INFO((densify == cg::passes::Densify::Always ? "densified" : "per tile"));
+    for (auto const densify : {cg::passes::Densify::Never, cg::passes::Densify::Always, cg::passes::Densify::Blocks}) {
+        INFO((densify == cg::passes::Densify::Always ? "densified" : densify == cg::passes::Densify::Blocks ? "blocks" : "per tile"));
         auto                       T = fill("T", {{0, 0}, {1, 1}}, 2.0);
         TiledRuntimeTensor<double> R("R", grid);
         cg::Graph                  graph("gains_a_tile");
@@ -2014,6 +2015,9 @@ TEST_CASE("TiledExpansion - a densified gather covers a tile a later node create
         manager.add(std::make_shared<cg::passes::Materialization>());
         graph.apply(manager);
         CHECK(expansion->num_densified() == (densify == cg::passes::Densify::Always ? 2 : 0));
+        // The pairs (i,k,j) meet in one block, (0,0,0) (1,0,0) (1,1,1) and the (1,1,0) the update
+        // adds, which leaves A[0,1] and T[0,1] as holes.
+        CHECK(expansion->num_blocks_grouped() == (densify == cg::passes::Densify::Blocks ? 1 : 0));
 
         auto expected = einsums::testing::reference_of(dense(t0));
         for (int replay = 0; replay < 3; ++replay) {
@@ -2174,5 +2178,112 @@ TEST_CASE("TiledExpansion - tile pairs group into one block per pair irrep", "[C
         CHECK(r.pairs == 4 * 4 * 4 * 4 - 4);
         CHECK(r.blocks == 4);
         CHECK(r.complete == 3);
+    }
+}
+
+namespace {
+
+/// A rank-4 tiled tensor as one dense tensor; absent tiles are zero.
+Tensor<double, 4> dense4(TiledRuntimeTensor<double> const &t) {
+    auto        out = create_zero_tensor<double>("dense", t.dim(0), t.dim(1), t.dim(2), t.dim(3));
+    auto const &off = t.tile_offsets();
+    for (auto const &[co, tile] : t.tiles()) {
+        for (size_t p = 0; p < tile.dim(0); ++p) {
+            for (size_t q = 0; q < tile.dim(1); ++q) {
+                for (size_t r = 0; r < tile.dim(2); ++r) {
+                    for (size_t s = 0; s < tile.dim(3); ++s) {
+                        out(off[0][co[0]] + p, off[1][co[1]] + q, off[2][co[2]] + r, off[3][co[3]] + s) =
+                            tile(std::vector<size_t>{p, q, r, s});
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Every element of every tile set to NaN, so a tile the lowering should write and does not shows.
+void poison(TiledRuntimeTensor<double> &t) {
+    for (auto &[co, tile] : t.tiles()) {
+        for (size_t i = 0; i < tile.size(); ++i) {
+            tile.data()[i] = std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+}
+
+} // namespace
+
+// Under Densify::Blocks each block of tile pairs is gathered into matrices, contracted by one GEMM
+// and scattered back. The ladder's tiles are stored in their matrices' axis order and are copied
+// as they are; the ring's are not, and are permuted on the way in and out.
+TEST_CASE("TiledExpansion - Densify::Blocks lowers each block to one GEMM", "[ComputeGraph][Passes][Tiled]") {
+    std::vector<int> const occ{2, 1, 1, 2};
+    std::vector<int> const vir{2, 1, 2, 1};
+
+    struct Term {
+        std::string spec, a, b, c;
+    };
+    std::array<Term, 2> const terms{Term{"ijab <- ijef ; abef", "oovv", "vvvv", "oovv"},
+                                    Term{"ijab <- ikac ; kbjc", "oovv", "ovov", "oovv"}};
+    auto const               &term = terms[static_cast<size_t>(GENERATE(0, 1))];
+    // Tiles absent from A: none, or one allowed tile, which leaves a hole in its block.
+    bool const             hole      = GENERATE(false, true);
+    std::vector<int> const leave_out = hole ? std::vector<int>{0, 1, 2, 3} : std::vector<int>{};
+    // The C prefactor: 0 overwrites whatever C held, including NaN; otherwise C accumulates.
+    double const c_pf = GENERATE(0.0, 0.5);
+    INFO(term.spec << ", A missing " << leave_out.size() << " coordinates, c_pf " << c_pf);
+
+    auto const A = symmetric4("A", term.a, occ, vir, leave_out);
+    auto const B = symmetric4("B", term.b, occ, vir);
+    auto       C = symmetric4("C", term.c, occ, vir);
+    if (c_pf == 0.0) {
+        poison(C);
+    }
+    auto const c0 = dense4(C);
+
+    cg::Graph graph("blocks");
+    {
+        cg::CaptureGuard const guard(graph);
+        // Capture takes a literal spec, so each term is spelled here.
+        if (term.spec == "ijab <- ijef ; abef") {
+            cg::einsum("ijab <- ijef ; abef", c_pf, &C, 2.0, A, B);
+        } else {
+            cg::einsum("ijab <- ikac ; kbjc", c_pf, &C, 2.0, A, B);
+        }
+    }
+    auto expansion = std::make_shared<cg::passes::TiledExpansion>(1 << 20, -1.0, cg::passes::Densify::Blocks, cg::passes::FuseTiles::Never);
+    cg::PassManager manager;
+    manager.add(expansion);
+    graph.apply(manager);
+
+    REQUIRE(expansion->block_reports().size() == 1);
+    auto const &r = expansion->block_reports().front();
+    CHECK(r.grouped);
+    CHECK(r.blocks == occ.size());
+    CHECK(expansion->num_blocks_grouped() == occ.size());
+    // One GEMM per block and no tile contraction left.
+    size_t einsums = 0;
+    for (auto const &nd : graph.nodes()) {
+        einsums += nd.kind == cg::OpKind::Einsum ? 1 : 0;
+        CHECK_FALSE(nd.label.starts_with("tile_einsum"));
+    }
+    CHECK(einsums == occ.size());
+
+    auto const expected = c_pf == 0.0 ? reference_einsum(term.spec, 2.0, dense4(A), dense4(B)) //
+                                      : reference_einsum(term.spec, c_pf, c0, 2.0, dense4(A), dense4(B));
+    for (int replay = 0; replay < 2; ++replay) {
+        INFO("replay " << replay);
+        if (replay == 1) {
+            // Each replay starts from what C held before the first, so both check the same sum.
+            auto const restore = symmetric4("C", term.c, occ, vir);
+            for (auto &[co, tile] : C.tiles()) {
+                auto const &from = restore.tiles().at(co);
+                for (size_t i = 0; i < tile.size(); ++i) {
+                    tile.data()[i] = c_pf == 0.0 ? std::numeric_limits<double>::quiet_NaN() : from.data()[i];
+                }
+            }
+        }
+        graph.execute();
+        einsums::testing::require_tensors_close(dense4(C), expected);
     }
 }

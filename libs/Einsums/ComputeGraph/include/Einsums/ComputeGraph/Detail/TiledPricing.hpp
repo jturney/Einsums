@@ -75,9 +75,10 @@ struct TilePairBlock {
     /// Whether every (row, column, contracted) key combination is a pair the block holds, so the
     /// gathered GEMM does no arithmetic the tile pairs would not. Under an abelian point group a
     /// block is complete when every symmetry-allowed tile is stored.
-    bool   complete{false};
-    double tiles_us{0.0}; ///< Estimated microseconds for the block's pairs run one GEMM each.
-    double block_us{0.0}; ///< Estimated microseconds for gathering it, one GEMM, and scattering the result.
+    bool                     complete{false};
+    double                   tiles_us{0.0}; ///< Estimated microseconds for the block's pairs run one GEMM each.
+    double                   block_us{0.0}; ///< Estimated microseconds for gathering it, one GEMM, and scattering the result.
+    std::vector<std::size_t> pair_index;    ///< The block's pairs, as positions in the list it was built from, ascending.
 };
 
 /**

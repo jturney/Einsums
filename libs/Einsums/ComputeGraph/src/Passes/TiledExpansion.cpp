@@ -18,6 +18,7 @@
 #include <Einsums/LinearAlgebra.hpp>
 #include <Einsums/Logging.hpp>
 #include <Einsums/Tensor/TiledRuntimeTensor.hpp>
+#include <Einsums/TensorPermute/Permute.hpp>
 
 #include <fmt/format.h>
 
@@ -25,6 +26,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -202,8 +204,8 @@ std::vector<std::string> TiledExpansion::explain() const {
             continue;
         }
         out.push_back(fmt::format("TiledExpansion: '{}': {} tile pair(s) form {} block(s), {} complete; one GEMM per block "
-                                  "estimated {:.1f} us against {:.1f} us per tile pair",
-                                  r.node, r.pairs, r.blocks, r.complete, r.blocks_us, r.tiles_us));
+                                  "estimated {:.1f} us against {:.1f} us per tile pair{}",
+                                  r.node, r.pairs, r.blocks, r.complete, r.blocks_us, r.tiles_us, r.grouped ? "; emitted as blocks" : ""));
     }
     return out;
 }
@@ -1868,6 +1870,9 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         std::vector<TensorId>        sources;
         std::unordered_set<TensorId> source_set;
         TensorId                     buffer{0};
+        /// How the tiles are placed: empty for a dense gather, which places each where it sits in
+        /// the whole tensor; a block gather names the matrix's axis order.
+        std::string layout;
     };
     std::vector<GatheredBuffer> gathered;
 
@@ -2000,7 +2005,7 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
             }
         }
         for (auto const &have : gathered) {
-            if (have.dims == dims && have.sources == ins) {
+            if (have.dims == dims && have.sources == ins && have.layout.empty()) {
                 ++_stats.num_gathers_reused;
                 return have.buffer;
             }
@@ -2180,6 +2185,331 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         return true;
     };
 
+    // ── Blocked lowering ─────────────────────────────────────────────────────
+    // One block of tile pairs (see detail::tile_blocks) is one GEMM once its tiles sit side by side:
+    // A's tiles as a matrix of the block's row keys by its contracted keys, B's as column keys by
+    // contracted keys, C's as row keys by column keys. Each tile occupies a rectangle of its
+    // operand's matrix, so placing it is a copy of column runs, as the dense gather's windows are,
+    // after the tile is permuted into the matrix's axis order if it is not stored in it.
+    //
+    // A matrix's axis order. Rows and columns keep the order their letters have in C, so a C tile
+    // stored rows first needs no permute on the way out; contracted letters keep the order they
+    // have in A, so A and B agree on them.
+    struct BlockSide {
+        TiledView const   *view{nullptr};
+        std::vector<int>   order;   ///< the matrix's axes, as positions in the operand's own index list
+        size_t             lead{0}; ///< how many of them make the matrix's first dimension
+        [[nodiscard]] bool identity() const {
+            for (size_t w = 0; w < order.size(); ++w) {
+                if (order[w] != static_cast<int>(w)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        /// The tile's coordinates on the matrix's first dimension (first) or its second.
+        [[nodiscard]] std::vector<int> key(std::vector<int> const &co, bool first) const {
+            std::vector<int> out;
+            for (size_t w = first ? 0 : lead; w < (first ? lead : order.size()); ++w) {
+                out.push_back(co[static_cast<size_t>(order[w])]);
+            }
+            return out;
+        }
+        /// Elements of a tile along those axes.
+        [[nodiscard]] size_t extent(std::vector<int> const &co, bool first) const {
+            size_t e = 1;
+            for (size_t w = first ? 0 : lead; w < (first ? lead : order.size()); ++w) {
+                auto const ax = static_cast<size_t>(order[w]);
+                e *= static_cast<size_t>((*view->sizes)[ax][static_cast<size_t>(co[ax])]);
+            }
+            return e;
+        }
+        /// The tile's extents, in its own axis order.
+        [[nodiscard]] std::vector<size_t> dims(std::vector<int> const &co) const {
+            std::vector<size_t> d(view->rank);
+            for (size_t ax = 0; ax < view->rank; ++ax) {
+                d[ax] = static_cast<size_t>((*view->sizes)[ax][static_cast<size_t>(co[ax])]);
+            }
+            return d;
+        }
+        /// The permute spec between the tile's axes and the matrix's, letters standing for axes.
+        [[nodiscard]] std::pair<std::string, std::string> letters() const {
+            std::string tile, matrix;
+            for (size_t ax = 0; ax < order.size(); ++ax) {
+                tile.push_back(static_cast<char>('a' + ax));
+                matrix.push_back(static_cast<char>('a' + order[ax]));
+            }
+            return {tile, matrix};
+        }
+    };
+    /// A key's offset along a matrix dimension and its extent there; keys in ascending order, so a
+    /// matrix's layout is a function of the tiles it holds.
+    using KeyPlacement    = std::map<std::vector<int>, std::pair<size_t, size_t>>;
+    auto const place_keys = [](KeyPlacement &keys) {
+        size_t total = 0;
+        for (auto &[k, at] : keys) {
+            at.first = total;
+            total += at.second;
+        }
+        return total;
+    };
+
+    // Gather one operand's tiles of a block into a (first x second) matrix. Zeroed first unless the
+    // tiles cover it, which they do for a complete block; a hole holds zero, as an absent tile does
+    // in the dense gather. Reused, like the dense gather, while nothing has written the tiles.
+    auto make_block_gather = [&]<typename T>(T /*tag*/, BlockSide const &side, std::set<std::vector<int>> const &tiles,
+                                             KeyPlacement const &first, KeyPlacement const &second, size_t rows, size_t cols,
+                                             char const *what, std::vector<Node> &out) -> TensorId {
+        using Dense = GeneralRuntimeTensor<T, std::allocator<T>>;
+
+        std::vector<TileWindow>          windows;
+        std::vector<std::vector<size_t>> tile_dims;
+        std::vector<TensorId>            ins;
+        size_t                           largest = 0;
+        for (auto const &co : tiles) {
+            auto const &[r0, rn] = first.at(side.key(co, true));
+            auto const &[c0, cn] = second.at(side.key(co, false));
+            TileWindow w;
+            w.id   = side.view->tile_id(co);
+            w.base = r0 + c0 * rows;
+            w.run  = rn;
+            w.runs = cn;
+            w.extent.push_back(cn);
+            w.step.push_back(rows);
+            windows.push_back(w);
+            ins.push_back(w.id);
+            tile_dims.push_back(side.dims(co));
+            largest = std::max(largest, rn * cn);
+        }
+        std::vector<size_t> const dims{rows, cols};
+        auto const                layout = fmt::format("block {} | {}", fmt::join(side.order, ","), side.lead);
+        for (auto const &have : gathered) {
+            if (have.dims == dims && have.sources == ins && have.layout == layout) {
+                ++_stats.num_gathers_reused;
+                return have.buffer;
+            }
+        }
+
+        auto *buf = new Dense(fmt::format("block_{}", what), dims);
+        graph.adopt([buf]() { delete buf; });
+        TensorId const buf_id = graph.register_tensor(make_handle(*buf, 0));
+
+        bool const covered  = tiles.size() == first.size() * second.size();
+        bool const permuted = !side.identity();
+        auto       scratch  = std::make_shared<std::vector<T>>(permuted ? largest : 0);
+        auto const spec     = [&] {
+            auto const [tile, matrix] = side.letters();
+            return fmt::format("{} <- {}", matrix, tile);
+        }();
+        std::vector<int> order = side.order;
+
+        Node g;
+        g.id              = graph.reserve_node_id();
+        g.kind            = OpKind::TileGather;
+        g.label           = fmt::format("block_gather({})", what);
+        g.inputs          = ins;
+        g.outputs         = {buf_id};
+        auto const anchor = graph.anchor();
+        use_custom_executor(g, [anchor, buf, windows = std::move(windows), tile_dims = std::move(tile_dims), covered, permuted, scratch,
+                                spec, order = std::move(order)]() {
+            if (!covered) {
+                buf->zero();
+            }
+            T *dest = buf->data();
+            for (size_t i = 0; i < windows.size(); ++i) {
+                auto const &w    = windows[i];
+                T          *tile = static_cast<Dense *>(anchor->graph().live_tensor_ptr(w.id))->data();
+                T const    *src  = tile;
+                if (permuted) {
+                    std::vector<size_t> matrix_dims(order.size());
+                    for (size_t ax = 0; ax < order.size(); ++ax) {
+                        matrix_dims[ax] = tile_dims[i][static_cast<size_t>(order[ax])];
+                    }
+                    einsums::detail::TensorImpl<T> const from(tile, tile_dims[i], false);
+                    einsums::detail::TensorImpl<T>       into(scratch->data(), matrix_dims, false);
+                    tensor_permute::permute(spec, T{0}, &into, T{1}, from);
+                    src = scratch->data();
+                }
+                for_each_run(w, [&](size_t buffer_offset, size_t tile_offset) {
+                    T       *d = dest + buffer_offset;
+                    T const *s = src + tile_offset;
+                    for (size_t k = 0; k < w.run; ++k) {
+                        d[k] = s[k];
+                    }
+                });
+            }
+        });
+        out.push_back(std::move(g));
+        gathered.push_back({.dims       = dims,
+                            .sources    = ins,
+                            .source_set = std::unordered_set<TensorId>(ins.begin(), ins.end()),
+                            .buffer     = buf_id,
+                            .layout     = layout});
+        return buf_id;
+    };
+
+    // Lower each block of a contraction to a gather of A's and B's tiles, one 2D einsum, and a
+    // scatter into exactly the C tiles the block's pairs write, each as C_tile = c_pf * C_tile + slice
+    // with the prefactor its first write carries. A C tile belongs to one block, since its row key
+    // does, so every tile is scattered once. Returns false, emitting nothing, for a contraction
+    // that has no blocks or has a batch index (in A, B and C at once), whose blocks would be
+    // batched GEMMs.
+    auto emit_blocks = [&](Plan const &pl, std::vector<Node> &out) -> bool {
+        if (pl.blocks.empty()) {
+            return false;
+        }
+        auto const &cidx    = pl.spec.c_indices;
+        auto const &aidx    = pl.spec.a_indices;
+        auto const &bidx    = pl.spec.b_indices;
+        auto const  find_in = [](std::vector<std::string> const &v, std::string const &nm) {
+            auto const it = std::ranges::find(v, nm);
+            return it == v.end() ? -1 : static_cast<int>(it - v.begin());
+        };
+        BlockSide        a{.view = &pl.src_a}, b{.view = &pl.src_b}, c{.view = &pl.dst};
+        std::vector<int> c_cols;
+        for (size_t i = 0; i < cidx.size(); ++i) {
+            int const ia = find_in(aidx, cidx[i]), ib = find_in(bidx, cidx[i]);
+            if (ia >= 0 && ib >= 0) {
+                return false;
+            }
+            if (ia >= 0) {
+                a.order.push_back(ia);
+                c.order.push_back(static_cast<int>(i));
+            } else {
+                b.order.push_back(ib);
+                c_cols.push_back(static_cast<int>(i));
+            }
+        }
+        a.lead = a.order.size();
+        b.lead = b.order.size();
+        c.lead = c.order.size();
+        c.order.insert(c.order.end(), c_cols.begin(), c_cols.end());
+        for (size_t i = 0; i < aidx.size(); ++i) {
+            if (find_in(cidx, aidx[i]) < 0) {
+                a.order.push_back(static_cast<int>(i));
+                b.order.push_back(find_in(bidx, aidx[i]));
+            }
+        }
+
+        ParsedEinsumSpec matrix;
+        matrix.c_indices = {"m", "n"};
+        matrix.a_indices = {"m", "k"};
+        matrix.b_indices = {"n", "k"};
+        matrix.raw       = matrix.render();
+
+        detail::dispatch_scalar_type(pl.dtype, [&]<typename T>(T tag) {
+            using Dense = GeneralRuntimeTensor<T, std::allocator<T>>;
+            for (auto const &blk : pl.blocks) {
+                KeyPlacement                  rows, cols, ks;
+                std::set<std::vector<int>>    a_tiles, b_tiles;
+                std::vector<std::vector<int>> c_tiles;
+                std::vector<PrefactorScalar>  c_pfs;
+                std::set<std::vector<int>>    c_seen;
+                for (size_t const p : blk.pair_index) {
+                    auto const &ac = pl.a_coords[p], &bc = pl.b_coords[p], &cc = pl.c_coords[p];
+                    rows.try_emplace(a.key(ac, true), 0, a.extent(ac, true));
+                    ks.try_emplace(a.key(ac, false), 0, a.extent(ac, false));
+                    cols.try_emplace(b.key(bc, true), 0, b.extent(bc, true));
+                    a_tiles.insert(ac);
+                    b_tiles.insert(bc);
+                    if (c_seen.insert(cc).second) {
+                        c_tiles.push_back(cc);
+                        c_pfs.push_back(pl.c_pfs[p]);
+                    }
+                }
+                size_t const m = place_keys(rows), n = place_keys(cols), k = place_keys(ks);
+
+                TensorId const ida = make_block_gather(tag, a, a_tiles, rows, ks, m, k, "a", out);
+                TensorId const idb = make_block_gather(tag, b, b_tiles, cols, ks, n, k, "b", out);
+
+                auto *bc = new Dense("block_c", std::vector<size_t>{m, n});
+                graph.adopt([bc]() { delete bc; });
+                TensorId const idc = graph.register_tensor(make_handle(*bc, 0));
+                // c_pf is 0 here: the scatter applies each tile's own.
+                out.push_back(graph.make_einsum_node(ida, idb, idc, matrix, PrefactorScalar{double{0}}, pl.ab_pf,
+                                                     /*conj_a=*/false, /*conj_b=*/false, fmt::format("block_einsum({}x{}x{})", m, n, k)));
+
+                std::vector<TileWindow>          dsts;
+                std::vector<std::vector<size_t>> tile_dims;
+                std::vector<TensorId>            outs;
+                size_t                           largest = 0;
+                for (auto const &cc : c_tiles) {
+                    auto const &[r0, rn] = rows.at(c.key(cc, true));
+                    auto const &[c0, cn] = cols.at(c.key(cc, false));
+                    TileWindow w;
+                    w.id   = pl.dst.tile_id(cc);
+                    w.base = r0 + c0 * m;
+                    w.run  = rn;
+                    w.runs = cn;
+                    w.extent.push_back(cn);
+                    w.step.push_back(m);
+                    dsts.push_back(w);
+                    outs.push_back(w.id);
+                    tile_dims.push_back(c.dims(cc));
+                    largest = std::max(largest, rn * cn);
+                }
+                Node sc;
+                sc.id     = graph.reserve_node_id();
+                sc.kind   = OpKind::TileScatter;
+                sc.label  = "block_scatter(C)";
+                sc.inputs = {idc};
+                for (size_t i = 0; i < outs.size(); ++i) {
+                    if (!is_zero(c_pfs[i])) {
+                        sc.inputs.push_back(outs[i]); // the destination is read, as the dense scatter declares it
+                    }
+                }
+                sc.outputs          = outs;
+                bool const permuted = !c.identity();
+                auto       scratch  = std::make_shared<std::vector<T>>(permuted ? largest : 0);
+                auto const spec     = [&] {
+                    auto const [tile, mat] = c.letters();
+                    return fmt::format("{} <- {}", tile, mat);
+                }();
+                auto const anchor = graph.anchor();
+                use_custom_executor(sc, [anchor, bc, dsts = std::move(dsts), pfs = std::move(c_pfs), tile_dims = std::move(tile_dims),
+                                         permuted, scratch, spec, order = c.order]() {
+                    T const *source = bc->data();
+                    for (size_t i = 0; i < dsts.size(); ++i) {
+                        auto const &w    = dsts[i];
+                        T          *tile = static_cast<Dense *>(anchor->graph().live_tensor_ptr(w.id))->data();
+                        T const     pf   = is_zero(pfs[i]) ? T{0} : as<T>(pfs[i]);
+                        if (permuted) {
+                            // The slice into scratch in the matrix's axis order, then permuted into the tile.
+                            T *s = scratch->data();
+                            for_each_run(w, [&](size_t buffer_offset, size_t tile_offset) {
+                                for (size_t k = 0; k < w.run; ++k) {
+                                    s[tile_offset + k] = source[buffer_offset + k];
+                                }
+                            });
+                            std::vector<size_t> matrix_dims(order.size());
+                            for (size_t ax = 0; ax < order.size(); ++ax) {
+                                matrix_dims[ax] = tile_dims[i][static_cast<size_t>(order[ax])];
+                            }
+                            einsums::detail::TensorImpl<T> const from(s, matrix_dims, false);
+                            einsums::detail::TensorImpl<T>       into(tile, tile_dims[i], false);
+                            tensor_permute::permute(spec, pf, &into, T{1}, from);
+                        } else if (is_zero(pfs[i])) {
+                            for_each_run(w, [&](size_t buffer_offset, size_t tile_offset) {
+                                for (size_t k = 0; k < w.run; ++k) {
+                                    tile[tile_offset + k] = source[buffer_offset + k];
+                                }
+                            });
+                        } else {
+                            for_each_run(w, [&](size_t buffer_offset, size_t tile_offset) {
+                                for (size_t k = 0; k < w.run; ++k) {
+                                    tile[tile_offset + k] = pf * tile[tile_offset + k] + source[buffer_offset + k];
+                                }
+                            });
+                        }
+                    }
+                });
+                out.push_back(std::move(sc));
+                ++_stats.num_blocks_grouped;
+            }
+        });
+        return true;
+    };
+
     // Scales of a set of output tiles, fused or one per tile. Every leftover set --
     // a contraction's, a divide's -- goes through here too, since scaling a tile
     // the operation never reached is the same elementwise op at the same size.
@@ -2217,17 +2547,25 @@ bool TiledExpansion::run_on_graph(Graph &graph) {
         switch (pl.kind) {
         case Plan::Kind::Einsum: {
             {
-                BlockReport report{.node = nodes[pl.index].label, .pairs = pl.a_coords.size(), .no_blocks = pl.no_blocks};
+                BlockReport summary{.node = nodes[pl.index].label, .pairs = pl.a_coords.size(), .no_blocks = pl.no_blocks};
+                summary.grouped = _densify == Densify::Blocks && !pl.a_coords.empty() && emit_blocks(pl, emitted);
                 for (auto const &blk : pl.blocks) {
-                    ++report.blocks;
-                    report.complete += blk.complete ? 1 : 0;
-                    report.tiles_us += blk.tiles_us;
-                    report.blocks_us += blk.block_us;
-                    report.m.push_back(blk.m);
-                    report.n.push_back(blk.n);
-                    report.k.push_back(blk.k);
+                    ++summary.blocks;
+                    summary.complete += blk.complete ? 1 : 0;
+                    summary.tiles_us += blk.tiles_us;
+                    summary.blocks_us += blk.block_us;
+                    summary.m.push_back(blk.m);
+                    summary.n.push_back(blk.n);
+                    summary.k.push_back(blk.k);
                 }
-                _block_reports.push_back(std::move(report));
+                bool const grouped = summary.grouped;
+                _block_reports.push_back(std::move(summary));
+                if (grouped) {
+                    report(2, fmt::format("grouped '{}': {} tile contractions -> {} block(s) of gather+einsum+scatter",
+                                          nodes[pl.index].label, pl.a_coords.size(), pl.blocks.size()));
+                    append_scales(pl.dst, pl.leftover, pl.leftover_pf, pl.dtype, pl.elem_size, emitted);
+                    break;
+                }
             }
             // Whichever lowering the cost model prices lower. Densifying does more
             // arithmetic but pays one launch instead of thousands, so the comparison

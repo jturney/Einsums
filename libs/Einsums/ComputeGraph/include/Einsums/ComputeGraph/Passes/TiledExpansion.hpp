@@ -21,6 +21,9 @@ enum class Densify : std::uint8_t {
     Never,  ///< Always emit one node per contributing tile combination.
     Auto,   ///< Let the @ref CostModel decide, per contraction. The default.
     Always, ///< Densify whenever the lowering is structurally possible. For tests.
+    /// Gather each block of tile pairs (see detail::tile_blocks) into matrices and run one GEMM per
+    /// block; a contraction whose pairs form no blocks stays per tile. For tests.
+    Blocks,
 };
 
 /// When to collapse a tiled elementwise op into one node over all its tiles
@@ -367,12 +370,14 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
     /// Gathers not emitted because a dense copy of exactly those tiles was already
     /// available and nothing had written them since.
     [[nodiscard]] size_t num_gathers_reused() const { return _stats.num_gathers_reused; }
+    /// Blocks of tile pairs lowered to a gather of each operand's block, one GEMM, and a scatter.
+    [[nodiscard]] size_t num_blocks_grouped() const { return _stats.num_blocks_grouped; }
 
     /**
      * @brief The blocks one expanded tiled contraction's tile pairs form.
      *
-     * A block is a set of tile pairs that, gathered, make one GEMM (see detail::TilePairBlock). This
-     * is analysis only: what the pass emits does not depend on it yet.
+     * A block is a set of tile pairs that, gathered, make one GEMM (see detail::TilePairBlock). Under
+     * @ref Densify::Blocks each block is lowered that way; otherwise the report is analysis only.
      * @versionadded{2.0.0}
      */
     struct BlockReport {
@@ -384,6 +389,7 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
         double              blocks_us{0.0}; ///< Estimated microseconds, one gathered GEMM per block.
         std::vector<size_t> m, n, k;        ///< Each block's GEMM extents, in block order.
         std::string         no_blocks;      ///< Why there are no blocks, when there are none.
+        bool                grouped{false}; ///< Whether the blocks were emitted as one GEMM each.
     };
 
     /// One report per tiled contraction this run expanded, in the order they were emitted.
@@ -414,6 +420,7 @@ class EINSUMS_EXPORT TiledExpansion : public OptimizerPass {
         size_t num_densified{0};
         size_t num_fused{0};
         size_t num_gathers_reused{0};
+        size_t num_blocks_grouped{0};
     };
     Stats                    _stats{};
     std::vector<BlockReport> _block_reports;

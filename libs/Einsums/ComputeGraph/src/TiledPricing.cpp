@@ -137,6 +137,7 @@ std::vector<TilePairBlock> tile_blocks(CostModel const &model, TiledContractionS
         }
         TilePairBlock &blk = out[b];
         ++blk.pairs;
+        blk.pair_index.push_back(p);
         blk.tiles_us += tile_pair_cost_us(model, shape, uc);
         if (seen_rows[b].insert(r).second) {
             blk.m += elements(uc, Role::Row);
