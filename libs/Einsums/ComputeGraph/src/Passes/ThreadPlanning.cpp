@@ -454,6 +454,107 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
         return std::pair<double, double>{critical, area_sum / static_cast<double>(p)};
     };
 
+    // What one width change moves, so a step can be taken or undone without
+    // re-pricing the graph. Each path value is recomputed by the same formula
+    // as in recompute(), from inputs that are already final, and a value that
+    // comes out unchanged stops the walk: the result is the one recompute()
+    // would give, bit for bit, and the work is the region the change reaches.
+    // The area is still summed over every node in position order, which is
+    // cheap once the times are cached and keeps it identical too.
+    struct Saved {
+        std::size_t index;
+        double      value;
+    };
+    std::vector<Saved>                                                         saved_bottom;
+    std::vector<Saved>                                                         saved_top;
+    std::vector<char>                                                          queued(n, 0);
+    std::priority_queue<std::size_t>                                           later_first;   // bottom: sinks first
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<>> earlier_first; // top: sources first
+
+    auto paths_and_area = [&]() {
+        double critical = 0.0;
+        double area_sum = 0.0;
+        for (std::size_t i = 0; i < n; i++) {
+            area_sum += static_cast<double>(width[i]) * times[i];
+        }
+        for (std::size_t k = n; k-- > 0;) {
+            critical = std::max(critical, bottom[k]);
+        }
+        return std::pair<double, double>{critical, area_sum / static_cast<double>(p)};
+    };
+
+    auto set_width = [&](std::size_t c, unsigned w) {
+        saved_bottom.clear();
+        saved_top.clear();
+        width[c] = w;
+        times[c] = time_at(c, w);
+
+        later_first.push(c);
+        queued[c] = 1;
+        while (!later_first.empty()) {
+            std::size_t const k = later_first.top();
+            later_first.pop();
+            queued[k]      = 0;
+            double longest = 0.0;
+            for (std::size_t const succ : deps.successors[k]) {
+                longest = std::max(longest, bottom[succ]);
+            }
+            double const value = longest + times[k];
+            if (value == bottom[k]) {
+                continue;
+            }
+            saved_bottom.push_back(Saved{k, bottom[k]});
+            bottom[k] = value;
+            for (std::size_t const pred : deps.predecessors[k]) {
+                if (queued[pred] == 0) {
+                    queued[pred] = 1;
+                    later_first.push(pred);
+                }
+            }
+        }
+
+        // top[c] reads only its predecessors, so the walk starts at c's successors.
+        for (std::size_t const succ : deps.successors[c]) {
+            if (queued[succ] == 0) {
+                queued[succ] = 1;
+                earlier_first.push(succ);
+            }
+        }
+        while (!earlier_first.empty()) {
+            std::size_t const k = earlier_first.top();
+            earlier_first.pop();
+            queued[k]       = 0;
+            double earliest = 0.0;
+            for (std::size_t const pred : deps.predecessors[k]) {
+                earliest = std::max(earliest, top[pred] + times[pred]);
+            }
+            if (earliest == top[k]) {
+                continue;
+            }
+            saved_top.push_back(Saved{k, top[k]});
+            top[k] = earliest;
+            for (std::size_t const succ : deps.successors[k]) {
+                if (queued[succ] == 0) {
+                    queued[succ] = 1;
+                    earlier_first.push(succ);
+                }
+            }
+        }
+        return paths_and_area();
+    };
+
+    // Puts back what the last set_width moved.
+    auto undo_width = [&](std::size_t c, unsigned w, double t) {
+        width[c] = w;
+        times[c] = t;
+        for (auto it = saved_bottom.rbegin(); it != saved_bottom.rend(); ++it) {
+            bottom[it->index] = it->value;
+        }
+        for (auto it = saved_top.rbegin(); it != saved_top.rend(); ++it) {
+            top[it->index] = it->value;
+        }
+    };
+
     auto [cp, area]       = recompute();
     double scheduled      = simulate_admission(deps, times, width, bottom, p);
     result.before_us      = scheduled;
@@ -482,6 +583,12 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
         };
         std::vector<Step> steps;
 
+        // The time at each node's next rung, priced once per width it reaches
+        // rather than once per round. A width of 0 marks it stale.
+        std::vector<unsigned> next_width(n, 0);
+        std::vector<double>   next_time(n, 0.0);
+        std::vector<unsigned> priced_at(n, 0);
+
         // Every round takes the best-scoring step on a critical path. A step
         // that is undone leaves the widths, and so every score and path, as
         // they were, so the next round would rank the same steps again with
@@ -497,11 +604,16 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                 if (exhausted[i] != 0 || top[i] + bottom[i] < cp - kEpsilonUs) {
                     continue; // frozen, or not on a critical path
                 }
-                unsigned const wider = next_rung(rungs, width[i]);
+                if (priced_at[i] != width[i]) {
+                    priced_at[i]  = width[i];
+                    next_width[i] = next_rung(rungs, width[i]);
+                    next_time[i]  = next_width[i] == 0 ? 0.0 : time_at(i, next_width[i]);
+                }
+                unsigned const wider = next_width[i];
                 if (wider == 0) {
                     continue;
                 }
-                double const t_wide = time_at(i, wider);
+                double const t_wide = next_time[i];
                 double const gain   = times[i] - t_wide;
                 if (gain <= kEpsilonUs) {
                     continue;
@@ -542,10 +654,10 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                     }
                 }
 
-                unsigned const previous = width[candidate];
-                width[candidate]        = step.wider;
-                auto [cp2, area2]       = recompute();
-                double const scheduled2 = simulate_admission(deps, times, width, bottom, p);
+                unsigned const previous      = width[candidate];
+                double const   previous_time = times[candidate];
+                auto [cp2, area2]            = set_width(candidate, step.wider);
+                double const scheduled2      = simulate_admission(deps, times, width, bottom, p);
 
                 // A step is taken when it does not make the simulated schedule
                 // longer. It is not REQUIRED to shorten it, because the graph this
@@ -568,10 +680,9 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                 }
 
                 _stats.num_rounds_undone++;
-                width[candidate] = previous;
-                auto reverted    = recompute();
-                cp               = reverted.first;
-                area             = reverted.second;
+                // Nothing else moved since the step, so the undo restores cp and
+                // the area exactly as they were.
+                undo_width(candidate, previous, previous_time);
                 // Rejected once, never reconsidered: the threads this rung takes
                 // hold up more work than the node's own speedup returns, and every
                 // later round has widened more nodes to compete with it, not fewer.
