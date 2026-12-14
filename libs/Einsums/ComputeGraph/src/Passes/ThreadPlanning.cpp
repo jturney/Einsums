@@ -143,6 +143,42 @@ unsigned next_rung(std::vector<unsigned> const &rungs, unsigned width) {
 /// the first runs its nodes one at a time. Measured against an exact solver on the DLPNO pair
 /// bodies, judging by the bound left the plans 23% longer than optimal, often longer than not
 /// widening at all, and judging by this schedule matched the optimum.
+/// The graph's edges with each producer-consumer pair once.
+///
+/// The hazard scan emits an edge per conflicting operand pair, so a grouped node
+/// with thousands of operands reaches the same consumer thousands of times: a
+/// DLPNO-CCSD residual of 5,362 nodes carries 1,399,532 edges of which 48,231
+/// are distinct. A longest path takes a maximum and the admission simulation
+/// counts and releases each listed edge once, so neither can tell a repeat from
+/// the original, and the plan is the same on these lists; what changes is that
+/// every sweep and simulation the search makes walks each edge once. Each list
+/// keeps its first occurrences in their original order.
+DependencyInfo distinct_edges(DependencyInfo const &deps) {
+    std::size_t const n = deps.successors.size();
+    DependencyInfo    distinct;
+    distinct.successors.resize(n);
+    distinct.predecessors.resize(n);
+    std::vector<std::size_t> seen_by(n, n); // which node's list last listed this one
+    for (std::size_t k = 0; k < n; k++) {
+        for (std::size_t const succ : deps.successors[k]) {
+            if (seen_by[succ] != k) {
+                seen_by[succ] = k;
+                distinct.successors[k].push_back(succ);
+            }
+        }
+    }
+    std::fill(seen_by.begin(), seen_by.end(), n);
+    for (std::size_t k = 0; k < n; k++) {
+        for (std::size_t const pred : deps.predecessors[k]) {
+            if (seen_by[pred] != k) {
+                seen_by[pred] = k;
+                distinct.predecessors[k].push_back(pred);
+            }
+        }
+    }
+    return distinct;
+}
+
 double simulate_admission(DependencyInfo const &deps, std::vector<double> const &times, std::vector<unsigned> const &width,
                           std::vector<double> const &bottom, unsigned p) {
     std::size_t const n = times.size();
@@ -277,14 +313,15 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
         return result;
     }
 
-    auto const          &deps    = graph.dependencies();
-    DeviceProfile const &profile = _cost_model.device(Target::CPU);
-    if (deps.successors.size() != n || deps.predecessors.size() != n) {
+    auto const          &graph_deps = graph.dependencies();
+    DeviceProfile const &profile    = _cost_model.device(Target::CPU);
+    if (graph_deps.successors.size() != n || graph_deps.predecessors.size() != n) {
         // Nothing to plan against; leave every width alone rather than write a
         // plan from a dependency view that does not describe this node list.
         note_skip("dependency lists do not match the node list");
         return result;
     }
+    DependencyInfo const deps = distinct_edges(graph_deps);
 
     // Bodies first: a container is priced by what it will run, and its body's
     // nodes need their own widths whether or not the container earns one.
