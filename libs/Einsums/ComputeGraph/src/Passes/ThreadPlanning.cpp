@@ -241,6 +241,9 @@ bool ThreadPlanning::transform(Graph &graph) {
                           top.cp_before_us, top.cp_us, top.area_before_us, top.area_us, top.serial_us, _stats.num_from_timings,
                           _stats.num_from_model));
 
+    report(1, fmt::format("search took {} widening step(s) and undid {} ({} by the area bound alone)", _stats.num_rounds_kept,
+                          _stats.num_rounds_undone, _stats.num_rounds_bounded));
+
     if (_stats.num_route_pinned > 0) {
         report(1, fmt::format("pinned the kernel route of {} contraction node(s), so widths move without moving bits",
                               _stats.num_route_pinned));
@@ -469,10 +472,27 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
         // running, and both are finite, so the cap is a guard against a cost
         // model that reports a gain it cannot deliver rather than a real bound.
         std::size_t const max_rounds = n * (rungs.size() + 1) + 16;
-        for (std::size_t round = 0; round < max_rounds; round++) {
-            std::size_t candidate       = n;
-            unsigned    candidate_width = 0;
-            double      candidate_score = 0.0;
+
+        // One widening step, as the search ranks them.
+        struct Step {
+            std::size_t node;
+            unsigned    wider;
+            double      t_wide;
+            double      score;
+        };
+        std::vector<Step> steps;
+
+        // Every round takes the best-scoring step on a critical path. A step
+        // that is undone leaves the widths, and so every score and path, as
+        // they were, so the next round would rank the same steps again with
+        // only the undone one gone: the search walks this ranking until a step
+        // is kept, and ranks afresh only then. Without that, a graph of many
+        // tied nodes re-priced and re-simulated the whole graph once for each
+        // node it turned down, which is quadratic in the node count.
+        std::size_t round      = 0;
+        bool        ranked_any = true;
+        while (round < max_rounds && ranked_any) {
+            steps.clear();
             for (std::size_t i = 0; i < n; i++) {
                 if (exhausted[i] != 0 || top[i] + bottom[i] < cp - kEpsilonUs) {
                     continue; // frozen, or not on a critical path
@@ -489,50 +509,79 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                 // Area the step consumes, in the same units as the makespan.
                 double const added = std::max(kEpsilonUs, (static_cast<double>(wider) * t_wide - static_cast<double>(width[i]) * times[i]) /
                                                               static_cast<double>(p));
-                double const score = gain / added;
-                if (score > candidate_score) {
-                    candidate       = i;
-                    candidate_width = wider;
-                    candidate_score = score;
+                steps.push_back(Step{i, wider, t_wide, gain / added});
+            }
+            // Best score first, and the earlier position among equals.
+            std::stable_sort(steps.begin(), steps.end(), [](Step const &a, Step const &b) { return a.score > b.score; });
+            ranked_any = !steps.empty();
+
+            bool kept = false;
+            for (Step const &step : steps) {
+                if (round >= max_rounds) {
+                    break;
                 }
-            }
-            if (candidate == n) {
-                break;
-            }
+                round++;
+                std::size_t const candidate = step.node;
 
-            unsigned const previous = width[candidate];
-            width[candidate]        = candidate_width;
-            auto [cp2, area2]       = recompute();
-            double const scheduled2 = simulate_admission(deps, times, width, bottom, p);
-
-            // A step is taken when it does not make the simulated schedule
-            // longer. It is not REQUIRED to shorten it, because the graph this
-            // exists for has several fat nodes side by side on the critical
-            // path and widening the first of them buys nothing until the last
-            // one is widened too; a strictly-improving rule stops on that
-            // plateau and plans nothing at all. What is required to improve is
-            // the plan that gets kept, which is the snapshot below.
-            if (scheduled2 <= scheduled + kEpsilonUs) {
-                cp        = cp2;
-                area      = area2;
-                scheduled = scheduled2;
-                if (scheduled < best_makespan - kEpsilonUs) {
-                    best_makespan = scheduled;
-                    best_widths   = width;
+                // No schedule on p threads is shorter than its area over p, so a
+                // step whose area alone outgrows the current makespan would be
+                // undone by the simulation too. The margin is relative because
+                // the area is a long floating sum; a step inside it is simply
+                // simulated. A width past p is clamped by the simulation and is
+                // simulated as well.
+                if (step.wider <= p && width[candidate] <= p) {
+                    double const area2 =
+                        area + (static_cast<double>(step.wider) * step.t_wide - static_cast<double>(width[candidate]) * times[candidate]) /
+                                   static_cast<double>(p);
+                    if (area2 > scheduled + std::max(kEpsilonUs, 1e-9 * scheduled)) {
+                        _stats.num_rounds_undone++;
+                        _stats.num_rounds_bounded++;
+                        exhausted[candidate] = 1;
+                        note_skip("widening would lengthen the simulated schedule", fmt::format("node '{}'", nodes[candidate].label));
+                        continue;
+                    }
                 }
-                continue;
-            }
 
-            width[candidate] = previous;
-            auto reverted    = recompute();
-            cp               = reverted.first;
-            area             = reverted.second;
-            // Rejected once, never reconsidered: the threads this rung takes
-            // hold up more work than the node's own speedup returns, and every
-            // later round has widened more nodes to compete with it, not fewer.
-            // Freezing it is also what bounds the loop.
-            exhausted[candidate] = 1;
-            note_skip("widening would lengthen the simulated schedule", fmt::format("node '{}'", nodes[candidate].label));
+                unsigned const previous = width[candidate];
+                width[candidate]        = step.wider;
+                auto [cp2, area2]       = recompute();
+                double const scheduled2 = simulate_admission(deps, times, width, bottom, p);
+
+                // A step is taken when it does not make the simulated schedule
+                // longer. It is not REQUIRED to shorten it, because the graph this
+                // exists for has several fat nodes side by side on the critical
+                // path and widening the first of them buys nothing until the last
+                // one is widened too; a strictly-improving rule stops on that
+                // plateau and plans nothing at all. What is required to improve is
+                // the plan that gets kept, which is the snapshot below.
+                if (scheduled2 <= scheduled + kEpsilonUs) {
+                    _stats.num_rounds_kept++;
+                    cp        = cp2;
+                    area      = area2;
+                    scheduled = scheduled2;
+                    if (scheduled < best_makespan - kEpsilonUs) {
+                        best_makespan = scheduled;
+                        best_widths   = width;
+                    }
+                    kept = true;
+                    break;
+                }
+
+                _stats.num_rounds_undone++;
+                width[candidate] = previous;
+                auto reverted    = recompute();
+                cp               = reverted.first;
+                area             = reverted.second;
+                // Rejected once, never reconsidered: the threads this rung takes
+                // hold up more work than the node's own speedup returns, and every
+                // later round has widened more nodes to compete with it, not fewer.
+                // Freezing it is also what bounds the loop.
+                exhausted[candidate] = 1;
+                note_skip("widening would lengthen the simulated schedule", fmt::format("node '{}'", nodes[candidate].label));
+            }
+            if (!kept) {
+                break; // every ranked step was undone, and nothing moved to rank new ones
+            }
         }
     } else {
         note_skip("machine has one thread");

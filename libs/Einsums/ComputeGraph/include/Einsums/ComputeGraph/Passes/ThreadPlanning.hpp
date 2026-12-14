@@ -191,6 +191,19 @@ class EINSUMS_EXPORT ThreadPlanning : public OptimizerPass {
     /// subgraph tree.
     [[nodiscard]] std::size_t num_route_pinned() const { return _stats.num_route_pinned; }
 
+    /// Widening steps the search took, over the whole subgraph tree. Each one
+    /// re-prices the graph and simulates its schedule, so this and
+    /// num_rounds_undone are what the plan cost to make.
+    [[nodiscard]] std::size_t num_rounds_kept() const { return _stats.num_rounds_kept; }
+
+    /// Widening steps the search tried and undid because they lengthened the
+    /// simulated schedule, over the whole subgraph tree.
+    [[nodiscard]] std::size_t num_rounds_undone() const { return _stats.num_rounds_undone; }
+
+    /// Of num_rounds_undone, the steps turned down by the area bound alone,
+    /// without re-pricing the graph or simulating its schedule.
+    [[nodiscard]] std::size_t num_rounds_bounded() const { return _stats.num_rounds_bounded; }
+
   protected:
     bool transform(Graph &graph) override;
 
@@ -220,6 +233,9 @@ class EINSUMS_EXPORT ThreadPlanning : public OptimizerPass {
         std::size_t num_from_timings{0};
         std::size_t num_from_model{0};
         std::size_t num_route_pinned{0};
+        std::size_t num_rounds_kept{0};
+        std::size_t num_rounds_undone{0};
+        std::size_t num_rounds_bounded{0};
         double      makespan_before_us{0.0};
         double      makespan_after_us{0.0};
         double      critical_path_after_us{0.0};

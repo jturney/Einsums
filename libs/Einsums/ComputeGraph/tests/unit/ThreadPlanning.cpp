@@ -936,3 +936,42 @@ TEST_CASE("ThreadPlanning - the triples contractions are widened", "[ComputeGrap
     REQUIRE(wide_contractions > 0);
     REQUIRE(wide_permutes > 0);
 }
+
+// Many similar nodes tied on the critical path, on a machine their count already
+// fills. The search turned each of them down in its own round, and every round
+// re-priced the whole graph and simulated its whole schedule, so planning was
+// quadratic in the node count. Each of these steps adds area to a schedule that is
+// already as long as its area, so the area bound must turn every one of them down
+// without a simulation, and the plan must still be all width 1.
+TEST_CASE("ThreadPlanning - tied lanes that fill the machine are turned down without simulating", "[ComputeGraph][ThreadPlanning]") {
+    cg::CostModel model                 = cg::CostModel::built_in();
+    model.cpu.max_threads               = 8;
+    model.cpu.kernel_launch_overhead_us = 0.0;
+    model.cpu.thread_efficiency         = {
+        cg::EfficiencyCurve{.family = cg::KernelFamily::Elementwise, .widths = {1, 2, 4, 8}, .speedup = {1.0, 1.8, 3.0, 4.5}}};
+
+    constexpr int kLanes  = 32;
+    constexpr int kLength = 8;
+    cg::Graph     graph("tied_lanes");
+    for (int lane = 0; lane < kLanes; lane++) {
+        auto prev = shell(graph, fmt::format("in{}", lane), 2048);
+        for (int step = 0; step < kLength; step++) {
+            auto const out = shell(graph, fmt::format("r{}_{}", lane, step), 2048);
+            graph.add_node(work_node(fmt::format("n{}_{}", lane, step), prev, out));
+            prev = out;
+        }
+    }
+
+    cg::passes::ThreadPlanning planner(model, 8);
+    planner.run(graph);
+
+    CHECK(planner.num_widened() == 0);
+    CHECK(planner.num_rounds_kept() == 0);
+    // Every node was a candidate and every one was turned down...
+    CHECK(planner.num_rounds_undone() == kLanes * kLength);
+    // ...and not one of them cost a simulation.
+    CHECK(planner.num_rounds_bounded() == planner.num_rounds_undone());
+    for (auto const &node : graph.nodes()) {
+        CHECK(node.thread_width == 1);
+    }
+}
