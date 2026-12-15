@@ -279,6 +279,9 @@ bool ThreadPlanning::transform(Graph &graph) {
 
     report(1, fmt::format("search took {} widening step(s) and undid {} ({} by the area bound alone)", _stats.num_rounds_kept,
                           _stats.num_rounds_undone, _stats.num_rounds_bounded));
+    if (_stats.num_searches_stopped > 0) {
+        report(1, fmt::format("{} search(es) stopped after {} undone step(s) in a row", _stats.num_searches_stopped, _rejection_limit));
+    }
 
     if (_stats.num_route_pinned > 0) {
         report(1, fmt::format("pinned the kernel route of {} contraction node(s), so widths move without moving bits",
@@ -635,7 +638,10 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
         // node it turned down, which is quadratic in the node count.
         std::size_t round      = 0;
         bool        ranked_any = true;
-        while (round < max_rounds && ranked_any) {
+        // Simulated steps undone since the last kept one; see kRejectionLimit.
+        std::size_t undone_in_a_row = 0;
+        bool        stopped         = false;
+        while (round < max_rounds && ranked_any && !stopped) {
             steps.clear();
             for (std::size_t i = 0; i < n; i++) {
                 if (exhausted[i] != 0 || top[i] + bottom[i] < cp - kEpsilonUs) {
@@ -712,7 +718,8 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                         best_makespan = scheduled;
                         best_widths   = width;
                     }
-                    kept = true;
+                    kept            = true;
+                    undone_in_a_row = 0;
                     break;
                 }
 
@@ -726,6 +733,11 @@ ThreadPlanning::SubPlan ThreadPlanning::plan_graph(Graph &graph, unsigned p) {
                 // Freezing it is also what bounds the loop.
                 exhausted[candidate] = 1;
                 note_skip("widening would lengthen the simulated schedule", fmt::format("node '{}'", nodes[candidate].label));
+                if (_rejection_limit != 0 && ++undone_in_a_row >= _rejection_limit) {
+                    _stats.num_searches_stopped++;
+                    stopped = true;
+                    break;
+                }
             }
             if (!kept) {
                 break; // every ranked step was undone, and nothing moved to rank new ones

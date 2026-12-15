@@ -155,6 +155,28 @@ class EINSUMS_EXPORT ThreadPlanning : public OptimizerPass {
     /// @copydoc kSerialFloorUs
     [[nodiscard]] static constexpr double serial_floor_us() { return kSerialFloorUs; }
 
+    /// Simulated steps in a row the search may undo before it stops.
+    ///
+    /// Each undone step costs a full simulation of the schedule, and on large
+    /// graphs nearly every step is undone: the DLPNO-CCSD residual of decane
+    /// undoes 1,092 of 1,108. The first few kept steps carry almost all of the
+    /// gain, because the ranking puts the largest gain per thread first; the
+    /// steps kept after a long run of undone ones add little. Stopping after
+    /// 64 in a row simulated 4 to 15 times fewer steps on the DLPNO-CCSD
+    /// residuals of pentane, decane and a 16-water chain, for a makespan
+    /// within 0.25% of the full search except on the water chain's first plan
+    /// (1.3%). A step turned down by the area bound alone costs no simulation
+    /// and does not count.
+    static constexpr std::size_t kRejectionLimit = 64;
+
+    /// The rejection limit this planner searches with: kRejectionLimit unless
+    /// set_rejection_limit changed it.
+    [[nodiscard]] std::size_t rejection_limit() const { return _rejection_limit; }
+
+    /// Searches with @p limit as the rejection limit; 0 searches until no
+    /// step is left to try.
+    void set_rejection_limit(std::size_t limit) { _rejection_limit = limit; }
+
     /// Threads the last run planned for.
     [[nodiscard]] unsigned planned_threads() const { return _stats.planned_threads; }
 
@@ -204,6 +226,9 @@ class EINSUMS_EXPORT ThreadPlanning : public OptimizerPass {
     /// without re-pricing the graph or simulating its schedule.
     [[nodiscard]] std::size_t num_rounds_bounded() const { return _stats.num_rounds_bounded; }
 
+    /// Searches the rejection limit stopped, over the whole subgraph tree.
+    [[nodiscard]] std::size_t num_searches_stopped() const { return _stats.num_searches_stopped; }
+
   protected:
     bool transform(Graph &graph) override;
 
@@ -222,8 +247,9 @@ class EINSUMS_EXPORT ThreadPlanning : public OptimizerPass {
 
     SubPlan plan_graph(Graph &graph, unsigned p);
 
-    CostModel _cost_model;
-    unsigned  _requested_threads{0};
+    CostModel   _cost_model;
+    unsigned    _requested_threads{0};
+    std::size_t _rejection_limit{kRejectionLimit};
 
     /// What one run found, which reset_stats starts afresh.
     struct Stats {
@@ -236,6 +262,7 @@ class EINSUMS_EXPORT ThreadPlanning : public OptimizerPass {
         std::size_t num_rounds_kept{0};
         std::size_t num_rounds_undone{0};
         std::size_t num_rounds_bounded{0};
+        std::size_t num_searches_stopped{0};
         double      makespan_before_us{0.0};
         double      makespan_after_us{0.0};
         double      critical_path_after_us{0.0};

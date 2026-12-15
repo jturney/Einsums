@@ -975,3 +975,62 @@ TEST_CASE("ThreadPlanning - tied lanes that fill the machine are turned down wit
         CHECK(node.thread_width == 1);
     }
 }
+
+// Each undone step costs the search a full simulation of the schedule, and on a large graph
+// nearly every step is undone, so the search stops after kRejectionLimit undone in a row. The
+// steps it gives up come after the ones that carry the gain, so a stopped search keeps the plan
+// it had: never worse than where it started, never better than the full search. This six-node
+// graph on 16 threads keeps 16 steps and then undoes 4 by simulation in its last pass, which keeps
+// nothing, so stopping anywhere in that run costs the plan nothing.
+TEST_CASE("ThreadPlanning - the search stops after a run of undone steps", "[ComputeGraph][ThreadPlanning]") {
+    cg::CostModel model                 = cg::CostModel::built_in();
+    model.cpu.max_threads               = 24;
+    model.cpu.kernel_launch_overhead_us = 0.0;
+    model.cpu.thread_efficiency         = {cg::EfficiencyCurve{
+        .family = cg::KernelFamily::Elementwise, .widths = {1, 2, 4, 8, 16, 24}, .speedup = {1.0, 1.8, 3.0, 4.5, 6.0, 6.5}}};
+
+    struct Spec {
+        size_t           extent;
+        std::vector<int> reads; // earlier nodes whose outputs this one reads
+    };
+    std::vector<Spec> const specs = {{4096, {}}, {2048, {0}}, {512, {1, 1}}, {4096, {}}, {1024, {3, 0}}, {3072, {4, 4}}};
+
+    auto const plan = [&](std::size_t limit) {
+        cg::Graph                 graph("six_nodes");
+        std::vector<cg::TensorId> outs;
+        for (size_t i = 0; i < specs.size(); i++) {
+            cg::Node node = work_node(fmt::format("n{}", i), shell(graph, fmt::format("in{}", i), specs[i].extent),
+                                      shell(graph, fmt::format("out{}", i), specs[i].extent));
+            for (int const read : specs[i].reads) {
+                node.inputs.push_back(outs[static_cast<size_t>(read)]);
+            }
+            outs.push_back(node.outputs[0]);
+            graph.add_node(std::move(node));
+        }
+        cg::passes::ThreadPlanning planner(model, 16);
+        planner.set_rejection_limit(limit);
+        planner.run(graph);
+        return planner;
+    };
+
+    CHECK(cg::passes::ThreadPlanning(model, 16).rejection_limit() == cg::passes::ThreadPlanning::kRejectionLimit);
+
+    auto const full = plan(0);
+    REQUIRE(full.num_searches_stopped() == 0);
+    REQUIRE(full.num_rounds_kept() == 16);
+    REQUIRE(full.num_rounds_undone() - full.num_rounds_bounded() == 4);
+
+    auto const stopped = plan(1);
+    CHECK(stopped.num_searches_stopped() == 1);
+    CHECK(stopped.num_rounds_undone() - stopped.num_rounds_bounded() == 1);
+    CHECK(stopped.num_rounds_kept() == full.num_rounds_kept());
+    CHECK(stopped.makespan_after_us() == full.makespan_after_us());
+
+    // The run is exactly four long: a limit of four stops on its last step, and five never stops.
+    auto const at_four = plan(4);
+    CHECK(at_four.num_searches_stopped() == 1);
+    CHECK(at_four.num_rounds_undone() - at_four.num_rounds_bounded() == 4);
+    auto const roomy = plan(5);
+    CHECK(roomy.num_searches_stopped() == 0);
+    CHECK(roomy.makespan_after_us() == full.makespan_after_us());
+}
