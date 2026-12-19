@@ -58,4 +58,19 @@ bool try_packed_gemm_indices(einsums::ValueTypeT<CType> C_prefactor, std::tuple<
     }
 }
 
+/// @brief Whether PackedGemm's skinny kernel is the route for this GEMM rather than the vendor's.
+///
+/// The compile-time-index form of `packed_gemm::skinny_route`, asked before the vendor GEMM so this
+/// engine routes a few-column GEMM as the string engine does.
+template <bool ConjA, bool ConjB, einsums::BasicTensorConcept AType, einsums::BasicTensorConcept BType, einsums::BasicTensorConcept CType,
+          typename... CIndices, typename... AIndices, typename... BIndices>
+bool skinny_route_indices(std::tuple<CIndices...> const & /*C_indices_tup*/, CType const &C,
+                          std::tuple<AIndices...> const & /*A_indices_tup*/, AType const &A,
+                          std::tuple<BIndices...> const & /*B_indices_tup*/, BType const &B) {
+    return packed_gemm::skinny_route(index_letters_from_tuple(std::tuple<CIndices...>{}), C,
+                                     index_letters_from_tuple(std::tuple<AIndices...>{}), A,
+                                     index_letters_from_tuple(std::tuple<BIndices...>{}), B, ConjA, ConjB, nullptr)
+        .has_value();
+}
+
 EINSUMS_NAMESPACE_END(tensor_algebra::detail)

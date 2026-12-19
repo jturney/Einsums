@@ -17,6 +17,7 @@
 #include <Einsums/PackedGemm/MicroKernel.hpp>
 #include <Einsums/PackedGemm/Options.hpp>
 #include <Einsums/PackedGemm/Packing.hpp>
+#include <Einsums/PackedGemm/Skinny.hpp>
 #include <Einsums/PackedGemm/Stream.hpp>
 #include <Einsums/Profile/Profile.hpp>
 
@@ -26,12 +27,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -289,7 +292,7 @@ bool site_key_matches(ContractionKey const &key, ContractionSpec const &spec_in,
 [[nodiscard]] EINSUMS_EXPORT char const *&last_contraction_route();
 
 /// Which path the most recent @ref try_packed_gemm call on this thread chose, or why it declined:
-/// "direct_outer_gemm", "direct_ger", "direct_gemv", "stream", "scatter", "single_mn", or a reason
+/// "direct_outer_gemm", "direct_ger", "direct_gemv", "stream", "skinny_gemm", "scatter", "single_mn", or a reason
 /// for declining such as "defer_small_outer_to_generic". One level above @ref last_contraction_route, which names the kernel route
 /// within the scatter and single_mn paths. Empty when the call ended before any decision.
 ///
@@ -390,6 +393,103 @@ bool blas_addressable(TensorType const &t) {
     case KernelRoute::Adaptive:
     default:
         return einsums::blas::vendor_call_is_fenced();
+    }
+}
+
+/// @brief Whether a GEMM with @p n columns over a large operand of @p large_elems elements should
+/// run @ref skinny_gemm, given the route @p site is pinned to.
+///
+/// The kernel's alternative depends on the route. Pinned to the packed engine, or under a
+/// node-scoped width (where a vendor call is clamped to one thread), it is the packed kernel, which
+/// packs the large operand before reading it again and loses to the skinny kernel at any width, so
+/// only the column cap applies; that also keeps the choice independent of the width, which a
+/// ``KernelRoute::Packed`` pin promises. Pinned to the vendor, never. Otherwise it is the vendor's
+/// GEMM, and the kernel takes over where the vendor cannot be given threads, as for a GEMV
+/// (@ref stream_gemv_preferred). A large operand contiguous along the summed index turns
+/// compute-bound sooner, and a vendor GEMM with a matrix unit then wins until enough threads share
+/// the arithmetic, so that layout is also held to @c einsums:packed-gemm:skinny-k-cols-per-thread
+/// columns per thread.
+inline bool skinny_gemm_preferred(int64_t n, int64_t large_elems, bool k_contiguous, ContractionSite const *site) {
+    if (n < 2 || n > config::get(option::PackedGemmSkinnyMaxN)) {
+        return false;
+    }
+    KernelRoute const pin = site != nullptr ? site->route : KernelRoute::Adaptive;
+    if (pin == KernelRoute::Vendor) {
+        return false;
+    }
+    if (pin == KernelRoute::Packed || einsums::blas::vendor_call_is_fenced()) {
+        return true;
+    }
+#ifdef _OPENMP
+    return stream_gemv_preferred(large_elems) &&
+           (!k_contiguous || n <= config::get(option::PackedGemmSkinnyKColsPerThread) * omp_get_max_threads());
+#else
+    (void)large_elems;
+    (void)k_contiguous;
+    return false;
+#endif
+}
+
+/// Whether @ref skinny_gemm is built for @p T.
+template <typename T>
+inline constexpr bool skinny_type = std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, std::complex<float>> ||
+                                    std::is_same_v<T, std::complex<double>>;
+
+/// @brief The layout of one operand as @ref plan_skinny_gemm reads it.
+template <typename TensorType>
+OperandLayout skinny_operand_layout(std::vector<std::string> const &indices, TensorType const &t) {
+    OperandLayout out;
+    out.indices = indices;
+    out.dims.reserve(indices.size());
+    out.strides.reserve(indices.size());
+    for (size_t d = 0; d < indices.size(); ++d) {
+        out.dims.push_back(static_cast<int64_t>(t.dim(d)));
+        out.strides.push_back(static_cast<int64_t>(t.stride(d)));
+    }
+    return out;
+}
+
+/// @brief The @ref skinny_gemm plan for C = A B, when the skinny kernel is the route for it.
+///
+/// Both einsum engines ask this before handing a GEMM to the vendor, and @ref try_packed_gemm asks it
+/// before anything else, so a contraction takes the same route from either engine. A contraction
+/// with a conjugated operand, an element type the kernel lacks, or a large operand below the size
+/// floor (@c einsums:packed-gemm:stream-min-elems against the packed engine, the stream's two-thread
+/// size against the vendor) has no plan; the size test runs first, so a small GEMM pays only that.
+template <typename CType, typename AType, typename BType>
+std::optional<SkinnyPlan> skinny_route(std::vector<std::string> const &c_idx, CType const &C, std::vector<std::string> const &a_idx,
+                                       AType const &A, std::vector<std::string> const &b_idx, BType const &B, bool conj_a, bool conj_b,
+                                       ContractionSite const *site) {
+    using T = typename AType::ValueType;
+    if constexpr (!std::is_same_v<T, typename BType::ValueType> || !std::is_same_v<T, einsums::ValueTypeT<CType>> || !skinny_type<T>) {
+        return std::nullopt;
+    } else {
+        if (conj_a || conj_b || config::get(option::PackedGemmSkinnyMaxN) < 2 || c_idx.empty()) {
+            return std::nullopt;
+        }
+        KernelRoute const pin = site != nullptr ? site->route : KernelRoute::Adaptive;
+        if (pin == KernelRoute::Vendor) {
+            return std::nullopt;
+        }
+        auto const elems = [](std::vector<std::string> const &idx, auto const &t) {
+            int64_t e = 1;
+            for (size_t d = 0; d < idx.size(); ++d) {
+                e *= static_cast<int64_t>(t.dim(d));
+            }
+            return e;
+        };
+        int64_t const large = std::max(elems(a_idx, A), elems(b_idx, B));
+        // Against the packed engine, a floor that does not move with the width; against the
+        // vendor, the stream's two-thread size.
+        bool const packed_alternative = pin == KernelRoute::Packed || einsums::blas::vendor_call_is_fenced();
+        if (packed_alternative ? large < config::get(option::PackedGemmStreamMinElems) : !stream_gemv_preferred(large)) {
+            return std::nullopt;
+        }
+        auto plan = plan_skinny_gemm(skinny_operand_layout(c_idx, C), skinny_operand_layout(a_idx, A), skinny_operand_layout(b_idx, B));
+        if (!plan || !skinny_gemm_preferred(plan->layout.n, plan->large_elems, plan->k_contiguous, site)) {
+            return std::nullopt;
+        }
+        return plan;
     }
 }
 
@@ -2908,6 +3008,23 @@ bool try_packed_gemm(ContractionSpec const &spec_in, einsums::ValueTypeT<CType> 
     // Which kernel this contraction is spent through, resolved once and carried to the direct-GEMM
     // deferral and to blis_contraction's fast paths.
     bool const prefer_packed = prefer_packed_route(site);
+
+    // A GEMM with a few columns: the skinny kernel reads the large operand once, where packing would
+    // read it twice. Ahead of the memo, since whether it runs depends on the thread count, which a
+    // remembered plan does not record; skinny_route's size test keeps this cheap for small shapes.
+    if constexpr (skinny_type<ValueType> && std::is_same_v<ValueType, ValueTypeB> &&
+                  std::is_same_v<ValueType, einsums::ValueTypeT<CType>>) {
+        if (auto const skinny =
+                skinny_route(spec_in.c_indices, *C, spec_in.a_indices, A, spec_in.b_indices, B, spec_in.conj_a, spec_in.conj_b, site)) {
+            EINSUMS_PACKED_GEMM_PATH("packed_gemm_path", "skinny_gemm");
+            last_contraction_route() = "skinny_gemm";
+            auto const *big          = skinny->swap_ab ? B.data() : A.data();
+            auto const *small        = skinny->swap_ab ? A.data() : B.data();
+            skinny_gemm<ValueType>(skinny->layout, static_cast<ValueType>(C_prefactor), C->data(), static_cast<ValueType>(AB_prefactor),
+                                   big, small);
+            return true;
+        }
+    }
 
     // Memo hit: this caller already resolved this exact contraction, under the same policy and
     // route, for operands with this layout and these sizes. The route matters only for a decline: a

@@ -3,7 +3,9 @@
 // Licensed under the MIT License. See LICENSE.txt in the project root for license information.
 //----------------------------------------------------------------------------------------------
 
+#include <Einsums/BLAS/ThreadControl.hpp>
 #include <Einsums/ComputeGraph.hpp>
+#include <Einsums/PackedGemm/Options.hpp>
 #include <Einsums/PackedGemm/PackedGemm.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
@@ -14,10 +16,16 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 
 #include <Einsums/Testing.hpp>
+
+#ifdef _OPENMP
+#    include <omp.h>
+#endif
 
 using einsums::testing::reference_permute;
 
@@ -39,6 +47,34 @@ template <typename T>
 bool close_to(T got, T want) {
     return std::abs(got - want) <= route_tolerance<T>() * (1.0 + std::abs(want));
 }
+
+/// The skinny gate's options and the stream thresholds it reads, at their declared defaults for one
+/// scope: a tuned hardware profile may move any of them, and a route pin sized against the defaults
+/// would then fail on that machine alone.
+class SkinnyGateDefaults {
+  public:
+    SkinnyGateDefaults() {
+        for (size_t o = 0; o < kDefaults.size(); ++o) {
+            saved_[o] = config::get(*kDefaults[o].first);
+            config::set(*kDefaults[o].first, kDefaults[o].second);
+        }
+    }
+    ~SkinnyGateDefaults() {
+        for (size_t o = 0; o < kDefaults.size(); ++o) {
+            config::set(*kDefaults[o].first, saved_[o]);
+        }
+    }
+    SkinnyGateDefaults(SkinnyGateDefaults const &)            = delete;
+    SkinnyGateDefaults &operator=(SkinnyGateDefaults const &) = delete;
+
+  private:
+    static constexpr std::array<std::pair<cl::ConfigOption<std::int64_t> const *, std::int64_t>, 4> kDefaults{
+        {{&option::PackedGemmSkinnyMaxN, 32},
+         {&option::PackedGemmSkinnyKColsPerThread, 3},
+         {&option::PackedGemmStreamMinElems, 4096},
+         {&option::PackedGemmStreamElemsPerThread, 65536}}};
+    std::array<std::int64_t, 4> saved_{};
+};
 
 } // namespace
 
@@ -856,6 +892,48 @@ TEMPLATE_TEST_CASE("String einsum - eager exchange contraction streams", "[Compu
 
     using R = RemoveComplexT<T>;
     einsums::testing::require_tensors_close(K, K_r);
+}
+
+// A GEMM with a few columns skips the vendor GEMM routes (the rank-2 one and the merged-axes one)
+// for PackedGemm's skinny kernel, which read the F12 quarter transform 2.5 times faster than
+// Accelerate's dgemm on the M4, wherever the vendor cannot be given threads. Elsewhere the vendor
+// keeps it. The gate's options are held at their defaults: a tuned hardware profile may move them.
+TEMPLATE_TEST_CASE("String einsum - eager few-column GEMM takes the skinny kernel where the vendor cannot thread",
+                   "[ComputeGraph][StringEinsum]", float, double, std::complex<float>, std::complex<double>) {
+    using T = TestType;
+    SkinnyGateDefaults const gate;
+#ifdef _OPENMP
+    bool const ungoverned = omp_get_max_threads() > 1 && !blas::threads_with_openmp() && !blas::has_per_thread_control();
+#else
+    bool const ungoverned = false;
+#endif
+    T const c_pf  = testing::prefactor<T>(0.5, 0.1);
+    T const ab_pf = testing::prefactor<T>(-1.25, 0.3);
+
+    SECTION("merged axes: a quarter transform") {
+        auto       A                          = create_random_tensor<T>("A", 20, 20, 20, 20);
+        auto       B                          = create_random_tensor<T>("B", 20, 4);
+        auto       C                          = create_random_tensor<T>("C", 20, 20, 20, 4);
+        auto const ref                        = reference_einsum("ijka <- ijkl ; la", c_pf, C, ab_pf, A, B);
+        packed_gemm::last_contraction_route() = "none";
+        // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
+        cg::einsum("i,j,k,a <- i,j,k,l ; l,a", c_pf, &C, ab_pf, A, B);
+        CHECK(std::string{cg::dispatch::last_dispatch_route()} == (ungoverned ? "packed_gemm" : "gemm_fused_runtime"));
+        CHECK((std::string{packed_gemm::last_contraction_route()} == "skinny_gemm") == ungoverned);
+        einsums::testing::require_tensors_close(C, ref);
+    }
+    SECTION("rank two, with A as the small operand") {
+        auto       A                          = create_random_tensor<T>("A", 4, 20);
+        auto       B                          = create_random_tensor<T>("B", 20, 8000);
+        auto       C                          = create_random_tensor<T>("C", 4, 8000);
+        auto const ref                        = reference_einsum("ij <- ik ; kj", c_pf, C, ab_pf, A, B);
+        packed_gemm::last_contraction_route() = "none";
+        // NOLINTNEXTLINE(einsums-cg-call-outside-capture)
+        cg::einsum("i,j <- i,k ; k,j", c_pf, &C, ab_pf, A, B);
+        CHECK(std::string{cg::dispatch::last_dispatch_route()} == (ungoverned ? "packed_gemm" : "gemm_direct_runtime"));
+        CHECK((std::string{packed_gemm::last_contraction_route()} == "skinny_gemm") == ungoverned);
+        einsums::testing::require_tensors_close(C, ref);
+    }
 }
 
 // A batch dot (every index of C a batch index of both operands, the rest summed) streams rather than

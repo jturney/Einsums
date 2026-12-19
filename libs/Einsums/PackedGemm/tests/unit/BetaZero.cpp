@@ -11,6 +11,8 @@
 // A first-block store that ran on every block would drop all but the last block's sum, so the
 // direct-C case uses a K several blocks long and checks the whole sum arrives.
 
+#include <Einsums/Options/Get.hpp>
+#include <Einsums/PackedGemm/Options.hpp>
 #include <Einsums/PackedGemm/PackedGemm.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
 #include <Einsums/TensorAlgebra.hpp>
@@ -48,15 +50,30 @@ void fill_nan(Tensor<T, Rank> &C) {
     std::fill(C.data(), C.data() + C.size(), nan_value<T>());
 }
 
+// Turns the skinny route off for one scope: this file tests the packed engine itself, on shapes with
+// few enough columns that packed_gemm::skinny_route would otherwise take them.
+class NoSkinnyRoute {
+  public:
+    NoSkinnyRoute() : _previous{config::get(option::PackedGemmSkinnyMaxN)} { config::set(option::PackedGemmSkinnyMaxN, std::int64_t{0}); }
+    ~NoSkinnyRoute() { config::set(option::PackedGemmSkinnyMaxN, _previous); }
+
+    NoSkinnyRoute(NoSkinnyRoute const &)            = delete;
+    NoSkinnyRoute &operator=(NoSkinnyRoute const &) = delete;
+
+  private:
+    std::int64_t _previous;
+};
+
 } // namespace
 
 // Single M and single N with a B that no BLAS call can address (no unit stride), so the packed tile
 // engine writes straight into C. K spans several K blocks.
 TEMPLATE_TEST_CASE("beta zero: direct C overwrites on the first K block and adds after", "[PackedGemm][BetaZero]", float, double) {
-    using T              = TestType;
-    constexpr int64_t nm = 37;
-    constexpr int64_t nn = 29;
-    constexpr int64_t nk = 9000; // past the SME rung's 4096 KC hint, so at least three K blocks
+    using T                = TestType;
+    constexpr int64_t   nm = 37;
+    constexpr int64_t   nn = 29;
+    constexpr int64_t   nk = 9000; // past the SME rung's 4096 KC hint, so at least three K blocks
+    NoSkinnyRoute const no_skinny;
 
     auto const A  = create_random_tensor<T>("A", nm, nk);
     auto       B3 = create_random_tensor<T>("B3", 2, nk, nn);

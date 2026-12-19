@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <complex>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #ifdef _OPENMP
@@ -124,6 +126,166 @@ void skinny_gemm(SkinnyLayout const &l, T c_pf, T *c, T alpha, T const *a, T con
         int64_t const mb = std::min(rows, l.m - i0);
         fn(c + coff + i0 * l.c_rs, l.c_rs, l.c_cs, a + aoff + i0 * l.a_rs, lda, bp.data(), mb, l.n, l.k, c_pf);
     }
+}
+
+namespace {
+
+struct SkinnyAxis {
+    std::string const *name;
+    int64_t            dim;
+    int64_t            stride;
+};
+
+// The axes of extent above one, or nothing for a zero extent, a repeated letter, or mismatched lists.
+std::optional<std::vector<SkinnyAxis>> skinny_axes(OperandLayout const &op) {
+    if (op.dims.size() != op.indices.size() || op.strides.size() != op.indices.size()) {
+        return std::nullopt;
+    }
+    std::vector<SkinnyAxis> out;
+    for (size_t d = 0; d < op.indices.size(); ++d) {
+        for (size_t e = 0; e < d; ++e) {
+            if (op.indices[e] == op.indices[d]) {
+                return std::nullopt;
+            }
+        }
+        if (op.dims[d] <= 0) {
+            return std::nullopt;
+        }
+        if (op.dims[d] > 1) {
+            out.push_back({&op.indices[d], op.dims[d], op.strides[d]});
+        }
+    }
+    return out;
+}
+
+SkinnyAxis const *find_axis(std::vector<SkinnyAxis> const &axes, std::string const &name) {
+    for (auto const &ax : axes) {
+        if (*ax.name == name) {
+            return &ax;
+        }
+    }
+    return nullptr;
+}
+
+// Sort @p group by its own strides, then check it is one run there and, in the same order, in
+// @p also. Returns the run's extent, or zero when it is not one run.
+int64_t one_run(std::vector<SkinnyAxis> &group, std::vector<SkinnyAxis> const &also) {
+    std::ranges::sort(group, [](SkinnyAxis const &l, SkinnyAxis const &r) { return l.stride < r.stride; });
+    int64_t extent = 1;
+    for (size_t g = 0; g < group.size(); ++g) {
+        if (g > 0 && group[g].stride != group[g - 1].stride * group[g - 1].dim) {
+            return 0;
+        }
+        if (g > 0 && find_axis(also, *group[g].name)->stride != find_axis(also, *group[g - 1].name)->stride * group[g - 1].dim) {
+            return 0;
+        }
+        extent *= group[g].dim;
+    }
+    return extent;
+}
+
+// The plan with @p x as the large operand and @p y as the small one.
+std::optional<SkinnyPlan> plan_oriented(std::vector<SkinnyAxis> const &c, std::vector<SkinnyAxis> const &x,
+                                        std::vector<SkinnyAxis> const &y) {
+    std::vector<SkinnyAxis> free_x, free_y, k_x;
+    for (auto const &ax : c) {
+        bool const in_x = find_axis(x, *ax.name) != nullptr, in_y = find_axis(y, *ax.name) != nullptr;
+        if (in_x == in_y) {
+            return std::nullopt; // a batch index, or one in neither operand
+        }
+        (in_x ? free_x : free_y).push_back(*(in_x ? find_axis(x, *ax.name) : find_axis(y, *ax.name)));
+    }
+    for (auto const &ax : x) {
+        if (find_axis(c, *ax.name) == nullptr) {
+            if (find_axis(y, *ax.name) == nullptr) {
+                return std::nullopt; // summed over one operand alone
+            }
+            k_x.push_back(ax);
+        }
+    }
+    for (auto const &ax : y) {
+        if (find_axis(c, *ax.name) == nullptr && find_axis(x, *ax.name) == nullptr) {
+            return std::nullopt;
+        }
+    }
+    if (free_x.empty() || free_y.empty() || k_x.empty()) {
+        return std::nullopt;
+    }
+
+    SkinnyPlan    plan;
+    SkinnyLayout &l = plan.layout;
+
+    // The columns: one run in the small operand, and in C in the same order.
+    l.n = one_run(free_y, c);
+    if (l.n == 0) {
+        return std::nullopt;
+    }
+    l.b_cs = free_y.front().stride;
+    l.c_cs = find_axis(c, *free_y.front().name)->stride;
+
+    // The sum: one run in the large operand, and in the small one in the same order.
+    l.k = one_run(k_x, y);
+    if (l.k == 0) {
+        return std::nullopt;
+    }
+    l.a_cs = k_x.front().stride;
+    l.b_rs = find_axis(y, *k_x.front().name)->stride;
+
+    // The rows: the run of the large operand's free axes from its smallest stride, as far as it
+    // stays one run in both it and C; the rest are outer axes.
+    std::ranges::sort(free_x, [](SkinnyAxis const &lhs, SkinnyAxis const &rhs) { return lhs.stride < rhs.stride; });
+    bool const m_contig = free_x.front().stride == 1;
+    if (!m_contig && l.a_cs != 1) {
+        return std::nullopt;
+    }
+    size_t run = 1;
+    while (run < free_x.size() && free_x[run].stride == free_x[run - 1].stride * free_x[run - 1].dim &&
+           find_axis(c, *free_x[run].name)->stride == find_axis(c, *free_x[run - 1].name)->stride * free_x[run - 1].dim) {
+        ++run;
+    }
+    l.m    = 1;
+    l.a_rs = free_x.front().stride;
+    l.c_rs = find_axis(c, *free_x.front().name)->stride;
+    for (size_t r = 0; r < run; ++r) {
+        l.m *= free_x[r].dim;
+    }
+    for (size_t r = run; r < free_x.size(); ++r) {
+        l.outer_dims.push_back(free_x[r].dim);
+        l.outer_a.push_back(free_x[r].stride);
+        l.outer_c.push_back(find_axis(c, *free_x[r].name)->stride);
+    }
+
+    plan.k_contiguous = !m_contig;
+    plan.large_elems  = 1;
+    for (auto const &ax : x) {
+        plan.large_elems *= ax.dim;
+    }
+    return plan;
+}
+
+} // namespace
+
+std::optional<SkinnyPlan> plan_skinny_gemm(OperandLayout const &C, OperandLayout const &A, OperandLayout const &B) {
+    auto const c = skinny_axes(C), a = skinny_axes(A), b = skinny_axes(B);
+    if (!c || !a || !b) {
+        return std::nullopt;
+    }
+    // Columns each operand would contribute as the small one.
+    auto const columns = [&](std::vector<SkinnyAxis> const &y, std::vector<SkinnyAxis> const &x) {
+        int64_t n = 1;
+        for (auto const &ax : *c) {
+            if (find_axis(y, *ax.name) != nullptr && find_axis(x, *ax.name) == nullptr) {
+                n *= ax.dim;
+            }
+        }
+        return n;
+    };
+    bool const a_small = columns(*a, *b) < columns(*b, *a);
+    auto       plan    = a_small ? plan_oriented(*c, *b, *a) : plan_oriented(*c, *a, *b);
+    if (plan) {
+        plan->swap_ab = a_small;
+    }
+    return plan;
 }
 
 #define EINSUMS_SKINNY_GEMM_INSTANTIATE(T)                                                                                                 \

@@ -7,7 +7,10 @@
 
 #include <Einsums/Config.hpp>
 
+#include <Einsums/PackedGemm/Describe.hpp>
+
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 EINSUMS_NAMESPACE_BEGIN(packed_gemm)
@@ -66,5 +69,37 @@ struct SkinnyLayout {
  */
 template <typename T>
 EINSUMS_EXPORT void skinny_gemm(SkinnyLayout const &layout, T c_pf, T *c, T alpha, T const *a, T const *b);
+
+/**
+ * @brief How a contraction maps onto @ref skinny_gemm: the geometry, and which operand is the large one.
+ *
+ * @versionadded{2.0.0}
+ */
+struct SkinnyPlan {
+    SkinnyLayout layout;
+    /// True when the contraction's B is the large operand, so @ref skinny_gemm takes B as its @p a.
+    bool swap_ab{false};
+    /// True when the large operand is contiguous along the summed index rather than the free one.
+    bool k_contiguous{false};
+    /// Elements of the large operand.
+    int64_t large_elems{0};
+};
+
+/**
+ * @brief The @ref skinny_gemm geometry of C = A B on operands laid out as @p C, @p A and @p B, if it has one.
+ *
+ * It has one when every index is either free in exactly one operand or summed over both (no batch,
+ * broadcast or lone summed index, and no repeated letter), one operand's free indices form a single
+ * run in it and in C, the summed indices form one run in each operand in the same order, and the
+ * other operand has a unit stride along its summed run or along the first of its free indices. That
+ * operand's free indices past the run become outer axes. Axes of extent one are ignored; a zero
+ * extent has no plan. When both operands could be the small one, the one with fewer columns is.
+ *
+ * Says nothing about whether the kernel should run: that is @ref skinny_gemm_preferred.
+ *
+ * @versionadded{2.0.0}
+ */
+[[nodiscard]] EINSUMS_EXPORT std::optional<SkinnyPlan> plan_skinny_gemm(OperandLayout const &C, OperandLayout const &A,
+                                                                        OperandLayout const &B);
 
 EINSUMS_NAMESPACE_END(packed_gemm)

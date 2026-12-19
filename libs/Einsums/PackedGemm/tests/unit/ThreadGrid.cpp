@@ -159,6 +159,20 @@ class Complex1mFlag {
     bool _previous;
 };
 
+// Turns the skinny route off for one scope: this file tests the packed engine itself, on shapes with
+// few enough columns that packed_gemm::skinny_route would otherwise take them.
+class NoSkinnyRoute {
+  public:
+    NoSkinnyRoute() : _previous{config::get(option::PackedGemmSkinnyMaxN)} { config::set(option::PackedGemmSkinnyMaxN, std::int64_t{0}); }
+    ~NoSkinnyRoute() { config::set(option::PackedGemmSkinnyMaxN, _previous); }
+
+    NoSkinnyRoute(NoSkinnyRoute const &)            = delete;
+    NoSkinnyRoute &operator=(NoSkinnyRoute const &) = delete;
+
+  private:
+    std::int64_t _previous;
+};
+
 // Thread counts that divide the work evenly, that do not, and one past the machine.
 constexpr int kThreadCounts[] = {1, 2, 3, 4, 7, 24};
 
@@ -166,11 +180,12 @@ constexpr int kThreadCounts[] = {1, 2, 3, 4, 7, 24};
 /// blocks, N = c = 24 is four NR blocks, and K = d = 128, about 19 MFLOP: past the parallel gate.
 template <typename T>
 void tall_thin(int threads, T c_pf, T ab_pf) {
-    ThreadCount const guard{threads};
-    auto              A     = create_random_tensor<T>("A", 48, 128, 64);
-    auto              B     = create_random_tensor<T>("B", 128, 24);
-    auto              C     = create_random_tensor<T>("C", 64, 48, 24);
-    auto const        C_ref = testing::reference_einsum("abc <- bda ; dc", c_pf, C, ab_pf, A, B);
+    ThreadCount const   guard{threads};
+    NoSkinnyRoute const no_skinny;
+    auto                A     = create_random_tensor<T>("A", 48, 128, 64);
+    auto                B     = create_random_tensor<T>("B", 128, 24);
+    auto                C     = create_random_tensor<T>("C", 64, 48, 24);
+    auto const          C_ref = testing::reference_einsum("abc <- bda ; dc", c_pf, C, ab_pf, A, B);
 
     bool const handled = tensor_algebra::detail::try_packed_gemm_indices<false, false>(c_pf, Indices{a, b, c}, &C, ab_pf, Indices{b, d, a},
                                                                                        A, Indices{d, c}, B);

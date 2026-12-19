@@ -1349,9 +1349,13 @@ auto einsum(ValueTypeT<CType> const C_prefactor, std::tuple<CIndices...> const &
     // To use a gemm the input tensors need to be at least rank 2
     else if constexpr (CRank >= 2 && ARank >= 2 && BRank >= 2) {
         if constexpr (einsum_is_matrix_product<ConjA, ConjB>(C_indices, A_indices, B_indices)) {
-            has_performed_contraction =
-                einsum_do_matrix_product<DryRun, ConjA, ConjB>(C_prefactor, C_indices, C, AB_prefactor, A_indices, A, B_indices, B);
-            retval = GEMM;
+            // A GEMM with a few columns goes to PackedGemm's skinny kernel where that beats the
+            // vendor (packed_gemm::skinny_route), as from the string engine.
+            if (DryRun || !einsums::tensor_algebra::detail::skinny_route_indices<ConjA, ConjB>(C_indices, *C, A_indices, A, B_indices, B)) {
+                has_performed_contraction =
+                    einsum_do_matrix_product<DryRun, ConjA, ConjB>(C_prefactor, C_indices, C, AB_prefactor, A_indices, A, B_indices, B);
+                retval = GEMM;
+            }
         }
     }
 

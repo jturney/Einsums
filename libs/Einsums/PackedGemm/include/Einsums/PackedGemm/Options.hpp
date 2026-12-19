@@ -83,6 +83,28 @@ inline constinit cl::ConfigOption<std::int64_t> PackedGemmStreamElemsPerThread =
     "einsums:packed-gemm:stream-elems-per-thread", "Streamed-operand elements each thread must have before the stream forks another",
     "PackedGemm", 65536, "ELEMENTS", cl::RangeBetween<std::int64_t>(1, std::int64_t{1} << 40));
 
+/// Columns up to which a GEMM with one small free extent runs the skinny kernel rather than a vendor
+/// or packed GEMM.
+///
+/// The skinny kernel reads the large operand once with every column of C held in registers, so its
+/// time is one read of that operand until the arithmetic catches up. With the large operand stored
+/// with its free index contiguous it beat Accelerate at every width from 2 to 32 columns on an
+/// Apple M4, at 4 threads and at 10.
+inline constinit cl::ConfigOption<std::int64_t> PackedGemmSkinnyMaxN = cl::config_opt<std::int64_t>(
+    "einsums:packed-gemm:skinny-max-n", "Columns up to which a GEMM with one small free extent runs the skinny kernel", "PackedGemm", 32,
+    "COLUMNS", cl::RangeBetween<std::int64_t>(0, 4096));
+
+/// Columns per thread up to which a skinny GEMM whose large operand is contiguous along the summed
+/// index runs the skinny kernel rather than the vendor's GEMM.
+///
+/// That layout turns compute-bound at fewer columns than the other, and a vendor GEMM with a matrix
+/// unit then wins until enough cores share the arithmetic. On an Apple M4 the kernel won at up to 8
+/// columns on 4 threads and lost at 16, and won at 32 on 10 threads.
+inline constinit cl::ConfigOption<std::int64_t> PackedGemmSkinnyKColsPerThread =
+    cl::config_opt<std::int64_t>("einsums:packed-gemm:skinny-k-cols-per-thread",
+                                 "Columns per thread up to which a skinny GEMM contiguous along its summed index runs the skinny kernel",
+                                 "PackedGemm", 3, "COLUMNS", cl::RangeBetween<std::int64_t>(0, 4096));
+
 /// Print each packed contraction's resolved plan and blocking to stderr.
 ///
 /// Group dims and strides, register and cache blocks, and the write-back taken. For diagnosis.

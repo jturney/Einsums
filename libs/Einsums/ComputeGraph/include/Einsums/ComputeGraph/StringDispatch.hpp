@@ -1070,6 +1070,17 @@ void string_einsum(ParsedEinsumSpec const &parsed, typename AType::ValueType c_p
         // PackedGemm instead, which packs from any strides and keeps it (packed_gemm::blas_addressable).
         auto const addressable = [](auto const &t) { return packed_gemm::blas_addressable(t); };
 
+        // A GEMM with a few columns, which the skinny kernel inside PackedGemm reads at bandwidth and
+        // a vendor GEMM may not, skips the vendor routes below (packed_gemm::skinny_route). Asked at
+        // most once, and only by a shape that reaches a vendor GEMM.
+        std::optional<bool> skinny_memo;
+        auto const          skinny_first = [&] {
+            if (!skinny_memo) {
+                skinny_memo = packed_gemm::skinny_route(c_idx, *C, a_idx, A, b_idx, B, false, false, pg_site).has_value();
+            }
+            return *skinny_memo;
+        };
+
         // ── GEMV: matrix × vector → vector ───────────────────────────
         if (a_rank == 2 && b_rank == 1 && c_rank == 1) {
             if (links.size() == 1 && addressable(A)) {
@@ -1115,7 +1126,7 @@ void string_einsum(ParsedEinsumSpec const &parsed, typename AType::ValueType c_p
 
         // ── GEMM: matrix × matrix → matrix ───────────────────────────
         if (a_rank == 2 && b_rank == 2 && c_rank == 2) {
-            if (links.size() == 1 && !route_prefers_packed && addressable(A) && addressable(B) && addressable(*C)) {
+            if (links.size() == 1 && !route_prefers_packed && addressable(A) && addressable(B) && addressable(*C) && !skinny_first()) {
                 WAGGLE_ANNOTATE("dispatch", "gemm_direct_runtime");
                 last_dispatch_route() = "gemm_direct_runtime";
                 // C = [freeA, freeB] is op(A) op(B); the transposed output C = [freeB, freeA]
@@ -1143,7 +1154,7 @@ void string_einsum(ParsedEinsumSpec const &parsed, typename AType::ValueType c_p
         // longer road, and the K split it can choose instead for a long K, which
         // does not compare itself against that call. Deferred to PackedGemm under
         // a packed preference for the reason the rank-2 route above is.
-        if (!route_prefers_packed && try_fused_gemm(c_idx, a_idx, b_idx, links, c_pf, C, ab_pf, A, B)) {
+        if (!route_prefers_packed && !skinny_first() && try_fused_gemm(c_idx, a_idx, b_idx, links, c_pf, C, ab_pf, A, B)) {
             WAGGLE_ANNOTATE("dispatch", "gemm_fused_runtime");
             last_dispatch_route() = "gemm_fused_runtime";
             return;

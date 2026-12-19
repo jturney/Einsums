@@ -8,10 +8,13 @@
 ///        tile can take and its tails, strided and transposed C, outer axes, the prefactors, empty
 ///        sums, and a result that is bitwise the same at every thread count.
 
+#include <Einsums/BLAS/ThreadControl.hpp>
 #include <Einsums/Options/Get.hpp>
 #include <Einsums/PackedGemm/Options.hpp>
+#include <Einsums/PackedGemm/PackedGemm.hpp>
 #include <Einsums/PackedGemm/Skinny.hpp>
 #include <Einsums/Tensor/Tensor.hpp>
+#include <Einsums/TensorAlgebra.hpp>
 #include <Einsums/TensorUtilities/CreateRandomTensor.hpp>
 #include <Einsums/Testing/ReferenceEinsum.hpp>
 #include <Einsums/Testing/TensorCompare.hpp>
@@ -21,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <Einsums/Testing.hpp>
@@ -30,6 +34,8 @@
 #endif
 
 using namespace einsums;
+using namespace einsums::index;
+using namespace einsums::tensor_algebra;
 using einsums::testing::reference_einsum;
 using einsums::testing::require_tensors_close;
 namespace pg = einsums::packed_gemm;
@@ -80,7 +86,243 @@ class ForkAlways {
     std::int64_t saved_;
 };
 
+// The skinny gate's options and the stream thresholds it reads, at their declared defaults for the
+// life of a test: a tuned hardware profile may set any of them, and a route pin sized against the
+// defaults would then fail on that machine alone.
+class DefaultSkinnyGate {
+  public:
+    DefaultSkinnyGate()
+        : max_n_(config::get(option::PackedGemmSkinnyMaxN)), cols_(config::get(option::PackedGemmSkinnyKColsPerThread)),
+          min_elems_(config::get(option::PackedGemmStreamMinElems)), per_thread_(config::get(option::PackedGemmStreamElemsPerThread)) {
+        config::set(option::PackedGemmSkinnyMaxN, std::int64_t{32});
+        config::set(option::PackedGemmSkinnyKColsPerThread, std::int64_t{3});
+        config::set(option::PackedGemmStreamMinElems, std::int64_t{4096});
+        config::set(option::PackedGemmStreamElemsPerThread, std::int64_t{65536});
+    }
+    ~DefaultSkinnyGate() {
+        config::set(option::PackedGemmSkinnyMaxN, max_n_);
+        config::set(option::PackedGemmSkinnyKColsPerThread, cols_);
+        config::set(option::PackedGemmStreamMinElems, min_elems_);
+        config::set(option::PackedGemmStreamElemsPerThread, per_thread_);
+    }
+    DefaultSkinnyGate(DefaultSkinnyGate const &)            = delete;
+    DefaultSkinnyGate &operator=(DefaultSkinnyGate const &) = delete;
+
+  private:
+    std::int64_t max_n_, cols_, min_elems_, per_thread_;
+};
+
+// Whether the vendor's GEMM is one nothing can give threads while the process has them, which is
+// where the skinny kernel takes over from it (the same test as the stream GEMV route's).
+bool vendor_ungoverned() {
+#ifdef _OPENMP
+    return omp_get_max_threads() > 1 && !einsums::blas::threads_with_openmp() && !einsums::blas::has_per_thread_control();
+#else
+    return false;
+#endif
+}
+
+pg::OperandLayout layout(std::vector<std::string> indices, std::vector<int64_t> dims, std::vector<int64_t> strides) {
+    return pg::OperandLayout{.indices = std::move(indices), .dims = std::move(dims), .strides = std::move(strides)};
+}
+
 } // namespace
+
+TEST_CASE("plan_skinny_gemm - the F12 shapes", "[PackedGemm][Skinny]") {
+    SECTION("quarter transform: the free run of A is three axes") {
+        // s,l,n,a <- s,l,n,m ; m,a, column-major.
+        auto const plan =
+            pg::plan_skinny_gemm(layout({"s", "l", "n", "a"}, {6, 5, 7, 4}, {1, 6, 30, 210}),
+                                 layout({"s", "l", "n", "m"}, {6, 5, 7, 9}, {1, 6, 30, 210}), layout({"m", "a"}, {9, 4}, {1, 9}));
+        REQUIRE(plan.has_value());
+        CHECK_FALSE(plan->swap_ab);
+        CHECK_FALSE(plan->k_contiguous);
+        CHECK(plan->large_elems == 6 * 5 * 7 * 9);
+        auto const &l = plan->layout;
+        CHECK(l.m == 210);
+        CHECK(l.n == 4);
+        CHECK(l.k == 9);
+        CHECK(l.a_rs == 1);
+        CHECK(l.a_cs == 210);
+        CHECK(l.b_rs == 1);
+        CHECK(l.b_cs == 9);
+        CHECK(l.c_rs == 1);
+        CHECK(l.c_cs == 210);
+        CHECK(l.outer_dims.empty());
+    }
+    SECTION("n,A,p <- n,m,A ; m,p: the summed axis splits A's free axes, so one becomes an outer axis") {
+        auto const plan = pg::plan_skinny_gemm(layout({"n", "A", "p"}, {5, 7, 3}, {1, 5, 35}),
+                                               layout({"n", "m", "A"}, {5, 6, 7}, {1, 5, 30}), layout({"m", "p"}, {6, 3}, {1, 6}));
+        REQUIRE(plan.has_value());
+        CHECK_FALSE(plan->k_contiguous);
+        auto const &l = plan->layout;
+        CHECK(l.m == 5);
+        CHECK(l.k == 6);
+        CHECK(l.a_cs == 5);
+        CHECK(l.c_cs == 35);
+        CHECK(l.outer_dims == std::vector<int64_t>{7});
+        CHECK(l.outer_a == std::vector<int64_t>{30});
+        CHECK(l.outer_c == std::vector<int64_t>{5});
+    }
+    SECTION("m,A,i <- l,m,A ; l,i: A contiguous along the sum") {
+        auto const plan = pg::plan_skinny_gemm(layout({"m", "A", "i"}, {5, 7, 3}, {1, 5, 35}),
+                                               layout({"l", "m", "A"}, {6, 5, 7}, {1, 6, 30}), layout({"l", "i"}, {6, 3}, {1, 6}));
+        REQUIRE(plan.has_value());
+        CHECK(plan->k_contiguous);
+        auto const &l = plan->layout;
+        CHECK(l.m == 35);
+        CHECK(l.a_rs == 6);
+        CHECK(l.a_cs == 1);
+        CHECK(l.k == 6);
+        CHECK(l.c_rs == 1);
+        CHECK(l.c_cs == 35);
+        CHECK(l.outer_dims.empty());
+    }
+    SECTION("the small operand is A") {
+        // i,j <- i,k ; k,j with 3 rows of A against 50 columns of B: B is the large operand.
+        auto const plan = pg::plan_skinny_gemm(layout({"i", "j"}, {3, 50}, {1, 3}), layout({"i", "k"}, {3, 8}, {1, 3}),
+                                               layout({"k", "j"}, {8, 50}, {1, 8}));
+        REQUIRE(plan.has_value());
+        CHECK(plan->swap_ab);
+        CHECK(plan->k_contiguous);
+        auto const &l = plan->layout;
+        CHECK(l.m == 50);
+        CHECK(l.n == 3);
+        CHECK(l.a_rs == 8);
+        CHECK(l.b_rs == 3);
+        CHECK(l.b_cs == 1);
+        CHECK(l.c_rs == 3);
+        CHECK(l.c_cs == 1);
+    }
+    SECTION("axes of extent one are ignored, even as a batch index") {
+        auto const plan =
+            pg::plan_skinny_gemm(layout({"x", "i", "a"}, {1, 40, 4}, {1, 1, 40}), layout({"x", "i", "m"}, {1, 40, 9}, {1, 1, 40}),
+                                 layout({"x", "m", "a"}, {1, 9, 4}, {1, 1, 9}));
+        REQUIRE(plan.has_value());
+        CHECK(plan->layout.m == 40);
+        CHECK(plan->layout.n == 4);
+    }
+}
+
+TEST_CASE("plan_skinny_gemm - shapes it has no plan for", "[PackedGemm][Skinny]") {
+    auto const b = layout({"k", "j"}, {8, 4}, {1, 8});
+    // A batch index.
+    CHECK_FALSE(pg::plan_skinny_gemm(layout({"b", "i", "j"}, {2, 40, 4}, {1, 2, 80}), layout({"b", "i", "k"}, {2, 40, 8}, {1, 2, 80}),
+                                     layout({"b", "k", "j"}, {2, 8, 4}, {1, 2, 16}))
+                    .has_value());
+    // A letter summed over A alone.
+    CHECK_FALSE(
+        pg::plan_skinny_gemm(layout({"i", "j"}, {40, 4}, {1, 40}), layout({"i", "k", "l"}, {40, 8, 2}, {1, 40, 320}), b).has_value());
+    // A with a unit stride along neither its free nor its summed run.
+    CHECK_FALSE(pg::plan_skinny_gemm(layout({"i", "j"}, {40, 4}, {1, 40}), layout({"i", "k"}, {40, 8}, {2, 80}), b).has_value());
+    // The columns are not one run in C.
+    CHECK_FALSE(pg::plan_skinny_gemm(layout({"a", "i", "b"}, {2, 40, 3}, {1, 2, 80}), layout({"i", "k"}, {40, 8}, {1, 40}),
+                                     layout({"k", "a", "b"}, {8, 2, 3}, {1, 8, 16}))
+                    .has_value());
+    // The summed axes run in different orders in A and B.
+    CHECK_FALSE(pg::plan_skinny_gemm(layout({"i", "j"}, {40, 4}, {1, 40}), layout({"i", "k", "l"}, {40, 2, 3}, {1, 40, 80}),
+                                     layout({"l", "k", "j"}, {3, 2, 4}, {1, 3, 6}))
+                    .has_value());
+    // A zero extent, and a repeated letter.
+    CHECK_FALSE(pg::plan_skinny_gemm(layout({"i", "j"}, {0, 4}, {1, 1}), layout({"i", "k"}, {0, 8}, {1, 1}), b).has_value());
+    CHECK_FALSE(
+        pg::plan_skinny_gemm(layout({"i", "j"}, {8, 4}, {1, 8}), layout({"i", "i"}, {8, 8}, {1, 8}), layout({"i", "j"}, {8, 4}, {1, 8}))
+            .has_value());
+}
+
+TEST_CASE("skinny_gemm_preferred - the gate", "[PackedGemm][Skinny]") {
+    DefaultSkinnyGate const gate;
+    pg::ContractionSite     packed, vendor;
+    packed.route = pg::KernelRoute::Packed;
+    vendor.route = pg::KernelRoute::Vendor;
+
+    SECTION("pinned to the packed engine, only the column cap applies, at any size and width") {
+        CHECK_FALSE(pg::skinny_gemm_preferred(1, 1 << 20, false, &packed));
+        CHECK(pg::skinny_gemm_preferred(2, 1, false, &packed));
+        CHECK(pg::skinny_gemm_preferred(32, 1, true, &packed));
+        CHECK_FALSE(pg::skinny_gemm_preferred(33, 1 << 20, false, &packed));
+        config::set(option::PackedGemmSkinnyMaxN, std::int64_t{0});
+        CHECK_FALSE(pg::skinny_gemm_preferred(2, 1 << 20, false, &packed));
+    }
+    SECTION("pinned to the vendor, never") {
+        CHECK_FALSE(pg::skinny_gemm_preferred(4, 1 << 20, false, &vendor));
+    }
+#ifdef _OPENMP
+    SECTION("unpinned, only where the vendor cannot be given threads, and K-contiguous A by columns per thread") {
+        if (!vendor_ungoverned()) {
+            CHECK_FALSE(pg::skinny_gemm_preferred(4, 1 << 20, false, nullptr));
+        } else {
+            auto const t = static_cast<int64_t>(omp_get_max_threads());
+            CHECK(pg::skinny_gemm_preferred(32, 1 << 20, false, nullptr));
+            CHECK_FALSE(pg::skinny_gemm_preferred(4, 1000, false, nullptr)); // under two threads' worth
+            config::set(option::PackedGemmSkinnyKColsPerThread, std::int64_t{1});
+            CHECK(pg::skinny_gemm_preferred(std::min<int64_t>(t, 32), 1 << 20, true, nullptr));
+            if (t < 32) {
+                CHECK_FALSE(pg::skinny_gemm_preferred(t + 1, 1 << 20, true, nullptr));
+                CHECK(pg::skinny_gemm_preferred(t + 1, 1 << 20, false, nullptr));
+            }
+        }
+    }
+#endif
+}
+
+// The F12 quarter transform onto four orbitals ran 2.5 times faster through the skinny kernel than
+// through Accelerate's dgemm on the M4 at 4 threads (175 to 71 ms). It reaches the kernel only where
+// the vendor cannot be threaded; elsewhere it keeps the vendor GEMM.
+TEMPLATE_TEST_CASE("Skinny route - the templated einsum takes a few-column GEMM where the vendor cannot thread", "[PackedGemm][Skinny]",
+                   float, double, std::complex<float>, std::complex<double>) {
+    DefaultSkinnyGate const gate;
+    TestType const          c_pf{0.5}, ab_pf{-1.25};
+
+    SECTION("M-contiguous: a quarter transform") {
+        auto       A                 = create_random_tensor<TestType>("A", 20, 20, 20, 20); // 160000 elements, past two threads' worth
+        auto       B                 = create_random_tensor<TestType>("B", 20, 4);
+        auto       C                 = create_random_tensor<TestType>("C", 20, 20, 20, 4);
+        auto const ref               = reference_einsum("ijka <- ijkl ; la", c_pf, C, ab_pf, A, B);
+        pg::last_contraction_route() = "none";
+        einsum(c_pf, Indices{i, j, k, a}, &C, ab_pf, Indices{i, j, k, l}, A, Indices{l, a}, B);
+        CHECK((std::string(pg::last_contraction_route()) == "skinny_gemm") == vendor_ungoverned());
+        require_tensors_close(C, ref);
+    }
+    SECTION("K-contiguous") {
+        auto       A                 = create_random_tensor<TestType>("A", 100, 40, 40);
+        auto       B                 = create_random_tensor<TestType>("B", 100, 4);
+        auto       C                 = create_random_tensor<TestType>("C", 40, 40, 4);
+        auto const ref               = reference_einsum("jka <- ljk ; la", c_pf, C, ab_pf, A, B);
+        pg::last_contraction_route() = "none";
+        einsum(c_pf, Indices{j, k, a}, &C, ab_pf, Indices{l, j, k}, A, Indices{l, a}, B);
+        CHECK((std::string(pg::last_contraction_route()) == "skinny_gemm") == vendor_ungoverned());
+        require_tensors_close(C, ref);
+    }
+}
+
+// Under a KernelRoute::Packed pin the alternative is the packed kernel, which packs the large operand
+// before reading it again, so the skinny kernel runs at any width; under a vendor pin it never does.
+TEST_CASE("Skinny route - try_packed_gemm follows the site's pin", "[PackedGemm][Skinny]") {
+    DefaultSkinnyGate const gate;
+    auto                    A   = create_random_tensor<double>("A", 30, 20, 9); // n, m, A as in n,A,p <- n,m,A ; m,p
+    auto                    B   = create_random_tensor<double>("B", 20, 15);
+    auto const              ref = reference_einsum("iap <- ima ; mp", 0.0, create_random_tensor<double>("C0", 30, 9, 15), 1.0, A, B);
+
+    pg::ContractionSpec spec;
+    spec.c_indices = {"i", "a", "p"};
+    spec.a_indices = {"i", "m", "a"};
+    spec.b_indices = {"m", "p"};
+
+    pg::ContractionSite packed;
+    packed.route = pg::KernelRoute::Packed;
+    Tensor<double, 3> C("C", 30, 9, 15);
+    REQUIRE(pg::try_packed_gemm(spec, 0.0, &C, 1.0, A, B, true, &packed));
+    CHECK(std::string(pg::last_packed_decision()) == "skinny_gemm");
+    require_tensors_close(C, ref);
+
+    pg::ContractionSite vendor;
+    vendor.route = pg::KernelRoute::Vendor;
+    C.zero();
+    REQUIRE(pg::try_packed_gemm(spec, 0.0, &C, 1.0, A, B, true, &vendor));
+    CHECK(std::string(pg::last_packed_decision()) != "skinny_gemm");
+    require_tensors_close(C, ref);
+}
 
 TEMPLATE_TEST_CASE("skinny_gemm - M-contiguous A matches the reference", "[PackedGemm][Skinny]", float, double, std::complex<float>,
                    std::complex<double>) {
