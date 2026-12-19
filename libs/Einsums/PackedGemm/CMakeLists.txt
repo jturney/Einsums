@@ -12,6 +12,8 @@ set(PackedGemmHeaders
     Einsums/PackedGemm/Options.hpp
     Einsums/PackedGemm/PackedGemm.hpp
     Einsums/PackedGemm/Packing.hpp
+    Einsums/PackedGemm/Skinny.hpp
+    Einsums/PackedGemm/SkinnyKernel.hpp
     Einsums/PackedGemm/Stream.hpp
     Einsums/PackedGemm/StreamKernel.hpp
 )
@@ -24,6 +26,8 @@ set(PackedGemmSources
     Options.cpp
     Packing.cpp
     RouteIntrospection.cpp
+    Skinny.cpp
+    SkinnyKernelDispatch.cpp
     Stream.cpp
     StreamKernelDispatch.cpp
 )
@@ -43,6 +47,12 @@ stripes_add_dispatch_sources(
 # that gains nothing from the matrix unit.
 stripes_add_dispatch_sources(
   PackedGemmStreamKernelRungs IMPL src/StreamKernelImpl.cpp RUNGS baseline v2 v3 v4
+)
+
+# SkinnyKernelImpl.cpp holds the skinny-GEMM block kernels (one free index of a few columns),
+# dispatched the same way.
+stripes_add_dispatch_sources(
+  PackedGemmSkinnyKernelRungs IMPL src/SkinnyKernelImpl.cpp RUNGS baseline v2 v3 v4
 )
 
 include(Einsums_AddModule)
@@ -66,7 +76,9 @@ einsums_add_module(
 
 # The generated rung TUs carry absolute paths, which einsums_add_module's
 # src/ prepend cannot express; attach them directly to the module target.
-target_sources(Einsums_PackedGemm PRIVATE ${PackedGemmMicroKernelRungs} ${PackedGemmStreamKernelRungs})
+target_sources(Einsums_PackedGemm PRIVATE ${PackedGemmMicroKernelRungs} ${PackedGemmStreamKernelRungs}
+                                           ${PackedGemmSkinnyKernelRungs}
+)
 
 # Each dispatch TU declares an entry for every rung its definitions name, so
 # each gets only its own kernel's set: the micro-kernel builds an `sme` rung and
@@ -77,4 +89,7 @@ set_source_files_properties(
 )
 set_source_files_properties(
   src/StreamKernelDispatch.cpp PROPERTIES COMPILE_DEFINITIONS "${PackedGemmStreamKernelRungs_DEFINITIONS}"
+)
+set_source_files_properties(
+  src/SkinnyKernelDispatch.cpp PROPERTIES COMPILE_DEFINITIONS "${PackedGemmSkinnyKernelRungs_DEFINITIONS}"
 )

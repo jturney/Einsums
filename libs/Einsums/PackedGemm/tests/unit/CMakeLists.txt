@@ -13,6 +13,7 @@ set(PackedGemmTests
     MicroKernelTile.cpp
     PackTranspose.cpp
     PackingPlan.cpp
+    Skinny.cpp
     Stream.cpp
     StreamKernel.cpp
     ThreadGrid.cpp
@@ -72,6 +73,8 @@ einsums_add_simd_rung_tests("Modules.PackedGemm" EngineOptions)
 # The stream inner loop is compiled once per rung; pin it, and the route that uses it, on each.
 einsums_add_simd_rung_tests("Modules.PackedGemm" StreamKernel)
 einsums_add_simd_rung_tests("Modules.PackedGemm" Stream)
+# The skinny-GEMM kernels too.
+einsums_add_simd_rung_tests("Modules.PackedGemm" Skinny)
 
 # The per-rung kernel objects must keep their weak symbols to themselves; see
 # einsums_add_simd_rung_objects_test in cmake/Einsums_AddSIMDDispatch.cmake.
