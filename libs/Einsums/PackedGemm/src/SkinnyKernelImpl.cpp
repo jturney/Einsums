@@ -15,14 +15,22 @@
 #include <complex>
 #include <cstdint>
 
+// The sme rung's copy is compiled with +sme2+sme-f64f64 and adds the SME double kernel. Gate on
+// __ARM_FEATURE_SME2 alone, as MicroKernelImpl.cpp does: clang defines no macro for sme-f64f64.
+#if defined(__ARM_FEATURE_SME2)
+#    define EINSUMS_SKINNY_HAVE_SME 1
+#    include "SkinnySmeKernel.hpp"
+#endif
+
 #include "SkinnyKernelBody.hpp"
 
 EINSUMS_NAMESPACE_BEGIN(packed_gemm)
 namespace STRIPES_ARCH_NS {
 
 #define EINSUMS_SKINNY_INSTANTIATE(T)                                                                                                      \
-    template void skinny_m_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);                   \
-    template void skinny_k_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);
+    template void    skinny_m_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);                \
+    template void    skinny_k_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);                \
+    template int64_t skinny_unit_rows<T>(bool, int64_t);
 
 EINSUMS_SKINNY_INSTANTIATE(float)
 EINSUMS_SKINNY_INSTANTIATE(double)

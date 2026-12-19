@@ -337,6 +337,12 @@ TEMPLATE_TEST_CASE("skinny_gemm - M-contiguous A matches the reference", "[Packe
         }
     }
     check_m_contiguous<TestType>(500, 4, 89, TestType{0}, TestType{1});
+    // The SME tile's column shapes: four column vectors at 32 (on a 512-bit streaming vector), and two
+    // column blocks past that.
+    for (int64_t const n : {24, 32, 33, 47}) {
+        CAPTURE(n);
+        check_m_contiguous<TestType>(301, n, 13, TestType{0.5}, TestType{-2});
+    }
 }
 
 TEMPLATE_TEST_CASE("skinny_gemm - K-contiguous A matches the reference", "[PackedGemm][Skinny]", float, double, std::complex<float>,
@@ -351,6 +357,12 @@ TEMPLATE_TEST_CASE("skinny_gemm - K-contiguous A matches the reference", "[Packe
         }
     }
     check_k_contiguous<TestType>(130, 21, 300, TestType{0}, TestType{1});
+    // Several units of the SME rung's 128 rows, every column shape, and a K that is no multiple of
+    // the transpose block.
+    for (int64_t const n : {3, 9, 24, 32, 33}) {
+        CAPTURE(n);
+        check_k_contiguous<TestType>(301, n, 37, TestType{0.5}, TestType{-2});
+    }
 }
 
 TEMPLATE_TEST_CASE("skinny_gemm - the prefactors", "[PackedGemm][Skinny]", float, double, std::complex<float>, std::complex<double>) {

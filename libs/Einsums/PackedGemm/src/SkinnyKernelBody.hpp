@@ -434,6 +434,52 @@ void k_block_scalar(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
 
 } // namespace skinny_detail
 
+/// See SkinnyKernel.hpp.
+template <typename T>
+int64_t skinny_unit_rows(bool m_contig, int64_t k) {
+#if defined(EINSUMS_SKINNY_HAVE_SME)
+    // The SME tile covers 16 to 64 rows, so K-contiguous units are as tall as an M-contiguous one's
+    // groups rather than about 32 KB of A.
+    if constexpr (std::is_same_v<T, double>) {
+        if (skinny_sme::usable()) {
+            return m_contig ? 192 : 128;
+        }
+    }
+#endif
+    // M-contiguous: 192 rows, two to eight of the NEON kernel's row groups. K-contiguous: rows of
+    // about 32 KB, a multiple of four so the row tiles never straddle units.
+    if (m_contig) {
+        return 192;
+    }
+    int64_t const rows = std::clamp<int64_t>(4096 / std::max<int64_t>(k, 1), 4, 256);
+    return rows / 4 * 4;
+}
+
+#if defined(EINSUMS_SKINNY_HAVE_SME)
+/// The double kernel on the SME unit, a group of rows at a time.
+inline void sme_block(double *c, int64_t c_rs, int64_t c_cs, double const *a, int64_t lda, bool k_contig, double const *bp, int64_t m,
+                      int64_t n, int64_t k, double beta) {
+    int64_t const                    group = skinny_sme::group_rows(k);
+    thread_local std::vector<double> stage;
+    stage.resize(static_cast<size_t>(group * k));
+    // The tile reads B one row of k at a time (K x N row-major); the K-contiguous panel is N x K.
+    thread_local std::vector<double> bt;
+    if (k_contig) {
+        bt.resize(static_cast<size_t>(k * n));
+        for (int64_t j = 0; j < n; ++j) {
+            for (int64_t kk = 0; kk < k; ++kk) {
+                bt[static_cast<size_t>(kk * n + j)] = bp[j * k + kk];
+            }
+        }
+        bp = bt.data();
+    }
+    for (int64_t i0 = 0; i0 < m; i0 += group) {
+        int64_t const mi = m - i0 < group ? m - i0 : group;
+        skinny_sme::group(c + i0 * c_rs, c_rs, c_cs, k_contig ? a + i0 * lda : a + i0, lda, k_contig, bp, mi, n, k, beta, stage.data());
+    }
+}
+#endif
+
 /// See SkinnyKernel.hpp. Rows are taken a group at a time: the group's rows of A are first copied into
 /// a contiguous per-thread buffer of about 64 KB, reading each column's run of the group in one go, and
 /// the tiles then run every column block from that buffer in L1. Without the copy each tile would read
@@ -442,6 +488,14 @@ void k_block_scalar(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
 template <typename T>
 void skinny_m_block(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T const *bp, int64_t m, int64_t n, int64_t k, T beta) {
     using namespace skinny_detail;
+#if defined(EINSUMS_SKINNY_HAVE_SME)
+    if constexpr (std::is_same_v<T, double>) {
+        if (skinny_sme::usable()) {
+            sme_block(c, c_rs, c_cs, a, lda, false, bp, m, n, k, beta);
+            return;
+        }
+    }
+#endif
     if constexpr (vectorized<T> || complex_vectorized<T>) {
         // Group height: a multiple of 24, which every NEON and AVX2 tile height divides, holding the
         // buffer near 64 KB (72 rows at K = 89, 24 at K = 234), at most 96.
@@ -472,6 +526,14 @@ void skinny_m_block(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
 template <typename T>
 void skinny_k_block(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T const *bp, int64_t m, int64_t n, int64_t k, T beta) {
     using namespace skinny_detail;
+#if defined(EINSUMS_SKINNY_HAVE_SME)
+    if constexpr (std::is_same_v<T, double>) {
+        if (skinny_sme::usable()) {
+            sme_block(c, c_rs, c_cs, a, lda, true, bp, m, n, k, beta);
+            return;
+        }
+    }
+#endif
     if constexpr (vectorized<T>) {
         int64_t i = 0;
         for (; i + kKTileRows <= m; i += kKTileRows) {
