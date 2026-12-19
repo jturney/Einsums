@@ -18,6 +18,7 @@
 #include <Stripes/Reduce.hpp>
 #include <Stripes/Vec.hpp>
 #include <algorithm>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -218,7 +219,192 @@ void k_rows(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T const *
     }(std::make_integer_sequence<int, kKMaxNr - 1>{});
 }
 
-// ---- scalar form, for the complex types until they have vector kernels ---------------------------
+// ---- complex: two real accumulators per output -------------------------------------------------
+//
+// A complex product needs each operand's real and imaginary lanes to meet, which an interleaved
+// register gets only by shuffling. Rather than shuffle on every k, each output keeps two real sums
+// whose lanes are combined once at the end: the M-contiguous tile sums a * re(b) and a * im(b)
+// against broadcasts, and the K-contiguous tile sums a * b and a * swap(b), where swap(b) is the
+// second panel the driver packs. Lane pair (re, im) of a times re(b) is (ar br, ai br) and times im(b)
+// is (ar bi, ai bi), so the product is (ar br - ai bi, ai br + ar bi): the first sum's real lane less
+// the second's imaginary one, and the first's imaginary lane plus the second's real one.
+
+// Complex values in one register of the real type: zero on a one-lane build, which then runs the
+// scalar forms below.
+template <typename T>
+struct complex_lane_count {
+    static constexpr int64_t value = 0;
+};
+template <typename U>
+struct complex_lane_count<std::complex<U>> {
+    static constexpr int64_t value = stripes::VecTraits<U>::lanes / 2;
+};
+template <typename T>
+inline constexpr int64_t complex_lanes = complex_lane_count<T>::value;
+
+template <typename T>
+inline constexpr bool complex_vectorized = complex_lanes<T> >= 1;
+
+// Vectors of rows in an M-contiguous complex tile of nr columns: 2 nr mv accumulators, mv loads of A
+// and the two broadcasts of one column of B.
+constexpr int cm_tile_vectors(int nr) {
+    int const mv = (kRegs - 4) / (2 * nr + 1);
+    return mv < 1 ? 1 : (mv > 4 ? 4 : mv);
+}
+
+// MV vectors of complex rows by NR columns.
+template <typename C, int MV, int NR>
+STRIPES_FORCEINLINE void cm_tile(C *c, int64_t c_rs, int64_t c_cs, C const *a, int64_t lda, C const *bp, int64_t ldb, int64_t k, C beta) {
+    using namespace stripes;
+    using U              = typename C::value_type;
+    constexpr int64_t L  = VecTraits<U>::lanes;
+    constexpr int64_t CL = L / 2;
+    Vec<U>            sr[MV][NR], si[MV][NR]; // sums of a * re(b) and a * im(b)
+    for (int v = 0; v < MV; ++v) {
+        for (int j = 0; j < NR; ++j) {
+            sr[v][j] = broadcast(U{0});
+            si[v][j] = broadcast(U{0});
+        }
+    }
+    for (int64_t kk = 0; kk < k; ++kk) {
+        U const *col  = reinterpret_cast<U const *>(a + kk * lda);
+        U const *brow = reinterpret_cast<U const *>(bp + kk * ldb);
+        Vec<U>   av[MV];
+        for (int v = 0; v < MV; ++v) {
+            av[v] = loadu(col + v * L);
+        }
+        for (int j = 0; j < NR; ++j) {
+            Vec<U> const br = broadcast(brow[2 * j]);
+            Vec<U> const bi = broadcast(brow[2 * j + 1]);
+            for (int v = 0; v < MV; ++v) {
+                sr[v][j] = fmadd(av[v], br, sr[v][j]);
+                si[v][j] = fmadd(av[v], bi, si[v][j]);
+            }
+        }
+    }
+    alignas(64) U r[L], i[L];
+    for (int j = 0; j < NR; ++j) {
+        for (int v = 0; v < MV; ++v) {
+            storeu(r, sr[v][j]);
+            storeu(i, si[v][j]);
+            for (int64_t l = 0; l < CL; ++l) {
+                store_one(c + (v * CL + l) * c_rs + j * c_cs, C{r[2 * l] - i[2 * l + 1], r[2 * l + 1] + i[2 * l]}, beta);
+            }
+        }
+    }
+}
+
+// All m complex rows of one column block of NR columns.
+template <typename C, int NR>
+void cm_columns(C *c, int64_t c_rs, int64_t c_cs, C const *a, int64_t lda, C const *bp, int64_t ldb, int64_t m, int64_t k, C beta) {
+    constexpr int     MV = cm_tile_vectors(NR);
+    constexpr int64_t CL = complex_lanes<C>;
+    int64_t           i  = 0;
+    for (; i + MV * CL <= m; i += MV * CL) {
+        cm_tile<C, MV, NR>(c + i * c_rs, c_rs, c_cs, a + i, lda, bp, ldb, k, beta);
+    }
+    if constexpr (MV > 1) {
+        for (; i + CL <= m; i += CL) {
+            cm_tile<C, 1, NR>(c + i * c_rs, c_rs, c_cs, a + i, lda, bp, ldb, k, beta);
+        }
+    }
+    for (; i < m; ++i) {
+        m_row<C, NR>(c + i * c_rs, c_cs, a + i, lda, bp, ldb, k, beta);
+    }
+}
+
+template <typename C, int NR>
+void cm_columns_dispatch(int nr, C *c, int64_t c_rs, int64_t c_cs, C const *a, int64_t lda, C const *bp, int64_t ldb, int64_t m, int64_t k,
+                         C beta) {
+    if constexpr (NR >= 1) {
+        if (nr == NR) {
+            cm_columns<C, NR>(c, c_rs, c_cs, a, lda, bp, ldb, m, k, beta);
+        } else {
+            cm_columns_dispatch<C, NR - 1>(nr, c, c_rs, c_cs, a, lda, bp, ldb, m, k, beta);
+        }
+    }
+}
+
+// Rows and widest column block of a K-contiguous complex tile: 2 mr nr accumulators plus mr loads of
+// A and 2 nr of B, so 2 x 4 (26 registers) on 32-register rungs and 2 x 2 (14) on 16-register ones.
+inline constexpr int kCKTileRows = 2;
+inline constexpr int kCKMaxNr    = kRegs == 32 ? 4 : 2;
+
+// MR complex rows by NR columns, over lanes of k.
+template <typename C, int MR, int NR>
+STRIPES_FORCEINLINE void ck_tile(C *c, int64_t c_rs, int64_t c_cs, C const *a, int64_t lda, C const *bp, C const *bs, int64_t ldb,
+                                 int64_t k, C beta) {
+    using namespace stripes;
+    using U              = typename C::value_type;
+    constexpr int64_t L  = VecTraits<U>::lanes;
+    constexpr int64_t CL = L / 2;
+    Vec<U>            sp[MR][NR], ss[MR][NR]; // sums of a * b and a * swap(b)
+    for (int r = 0; r < MR; ++r) {
+        for (int j = 0; j < NR; ++j) {
+            sp[r][j] = broadcast(U{0});
+            ss[r][j] = broadcast(U{0});
+        }
+    }
+    int64_t kk = 0;
+    for (; kk + CL <= k; kk += CL) {
+        Vec<U> av[MR], bv[NR], sv[NR];
+        for (int r = 0; r < MR; ++r) {
+            av[r] = loadu(reinterpret_cast<U const *>(a + r * lda + kk));
+        }
+        for (int j = 0; j < NR; ++j) {
+            bv[j] = loadu(reinterpret_cast<U const *>(bp + j * ldb + kk));
+            sv[j] = loadu(reinterpret_cast<U const *>(bs + j * ldb + kk));
+        }
+        for (int r = 0; r < MR; ++r) {
+            for (int j = 0; j < NR; ++j) {
+                sp[r][j] = fmadd(av[r], bv[j], sp[r][j]);
+                ss[r][j] = fmadd(av[r], sv[j], ss[r][j]);
+            }
+        }
+    }
+    // a * b holds (ar br, ai bi) per pair and a * swap(b) holds (ar bi, ai br).
+    alignas(64) U p[L], q[L];
+    C             sum[MR][NR];
+    for (int r = 0; r < MR; ++r) {
+        for (int j = 0; j < NR; ++j) {
+            storeu(p, sp[r][j]);
+            storeu(q, ss[r][j]);
+            U re{0}, im{0};
+            for (int64_t l = 0; l < CL; ++l) {
+                re += p[2 * l] - p[2 * l + 1];
+                im += q[2 * l] + q[2 * l + 1];
+            }
+            sum[r][j] = C{re, im};
+        }
+    }
+    for (; kk < k; ++kk) {
+        for (int r = 0; r < MR; ++r) {
+            for (int j = 0; j < NR; ++j) {
+                sum[r][j] += a[r * lda + kk] * bp[j * ldb + kk];
+            }
+        }
+    }
+    for (int r = 0; r < MR; ++r) {
+        for (int j = 0; j < NR; ++j) {
+            store_one(c + r * c_rs + j * c_cs, sum[r][j], beta);
+        }
+    }
+}
+
+template <typename C, int MR>
+void ck_rows(C *c, int64_t c_rs, int64_t c_cs, C const *a, int64_t lda, C const *bp, C const *bs, int64_t ldb, int64_t n, int64_t k,
+             C beta) {
+    int64_t j = 0;
+    for (; j + kCKMaxNr <= n; j += kCKMaxNr) {
+        ck_tile<C, MR, kCKMaxNr>(c + j * c_cs, c_rs, c_cs, a, lda, bp + j * ldb, bs + j * ldb, ldb, k, beta);
+    }
+    [&]<int... R>(std::integer_sequence<int, R...>) {
+        int const rem = static_cast<int>(n - j);
+        ((rem == R + 1 ? (ck_tile<C, MR, R + 1>(c + j * c_cs, c_rs, c_cs, a, lda, bp + j * ldb, bs + j * ldb, ldb, k, beta), 0) : 0), ...);
+    }(std::make_integer_sequence<int, kCKMaxNr - 1>{});
+}
+
+// ---- scalar form, for a complex type on a build whose register holds no complex value -----------
 
 template <typename T>
 void m_block_scalar(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T const *bp, int64_t m, int64_t n, int64_t k, T beta) {
@@ -256,7 +442,7 @@ void k_block_scalar(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
 template <typename T>
 void skinny_m_block(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T const *bp, int64_t m, int64_t n, int64_t k, T beta) {
     using namespace skinny_detail;
-    if constexpr (vectorized<T>) {
+    if constexpr (vectorized<T> || complex_vectorized<T>) {
         // Group height: a multiple of 24, which every NEON and AVX2 tile height divides, holding the
         // buffer near 64 KB (72 rows at K = 89, 24 at K = 234), at most 96.
         constexpr int64_t           budget = 65536 / static_cast<int64_t>(sizeof(T));
@@ -270,7 +456,11 @@ void skinny_m_block(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
             }
             for (int64_t j0 = 0; j0 < n; j0 += kMaxNr) {
                 int const nr = static_cast<int>(n - j0 < kMaxNr ? n - j0 : kMaxNr);
-                m_columns_dispatch<T, kMaxNr>(nr, c + i0 * c_rs + j0 * c_cs, c_rs, c_cs, stage.data(), group, bp + j0, n, mi, k, beta);
+                if constexpr (vectorized<T>) {
+                    m_columns_dispatch<T, kMaxNr>(nr, c + i0 * c_rs + j0 * c_cs, c_rs, c_cs, stage.data(), group, bp + j0, n, mi, k, beta);
+                } else {
+                    cm_columns_dispatch<T, kMaxNr>(nr, c + i0 * c_rs + j0 * c_cs, c_rs, c_cs, stage.data(), group, bp + j0, n, mi, k, beta);
+                }
             }
         }
     } else {
@@ -289,6 +479,15 @@ void skinny_k_block(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
         }
         for (; i < m; ++i) {
             k_rows<T, 1>(c + i * c_rs, c_rs, c_cs, a + i * lda, lda, bp, k, n, k, beta);
+        }
+    } else if constexpr (complex_vectorized<T>) {
+        T const *bs = bp + n * k;
+        int64_t  i  = 0;
+        for (; i + kCKTileRows <= m; i += kCKTileRows) {
+            ck_rows<T, kCKTileRows>(c + i * c_rs, c_rs, c_cs, a + i * lda, lda, bp, bs, k, n, k, beta);
+        }
+        for (; i < m; ++i) {
+            ck_rows<T, 1>(c + i * c_rs, c_rs, c_cs, a + i * lda, lda, bp, bs, k, n, k, beta);
         }
     } else {
         k_block_scalar(c, c_rs, c_cs, a, lda, bp, m, n, k, beta);

@@ -430,30 +430,32 @@ TEST_CASE("skinny_gemm - A with neither stride 1 is rejected", "[PackedGemm][Ski
 }
 
 #ifdef _OPENMP
-TEST_CASE("skinny_gemm - the result is bitwise the same at every thread count", "[PackedGemm][Skinny]") {
+TEMPLATE_TEST_CASE("skinny_gemm - the result is bitwise the same at every thread count", "[PackedGemm][Skinny]", double,
+                   std::complex<double>) {
+    using T = TestType;
     // ThreadPlanning pins a widened contraction to a route only if its result cannot depend on the
     // width; each element here has one writer and a summation order fixed by the shape.
     ForkAlways    fork;
     int const     saved = omp_get_max_threads();
     int64_t const m = 2000, n = 21, k = 89;
-    auto          A  = create_random_tensor<double>("A", m, k);
-    auto          At = create_random_tensor<double>("At", k, m);
-    auto          B  = create_random_tensor<double>("B", k, n);
+    auto          A  = create_random_tensor<T>("A", m, k);
+    auto          At = create_random_tensor<T>("At", k, m);
+    auto          B  = create_random_tensor<T>("B", k, n);
     for (bool const m_contig : {true, false}) {
         CAPTURE(m_contig);
         auto const      &X = m_contig ? A : At;
         pg::SkinnyLayout l{
             .m = m, .n = n, .k = k, .a_rs = m_contig ? 1 : k, .a_cs = m_contig ? m : 1, .b_rs = 1, .b_cs = k, .c_rs = 1, .c_cs = m};
-        std::vector<double> first;
+        std::vector<T> first;
         for (int const t : {1, 2, 3, 4, 10}) {
             omp_set_num_threads(t);
-            std::vector<double> C(static_cast<size_t>(m * n));
-            pg::skinny_gemm<double>(l, 0.0, C.data(), 1.0, X.data(), B.data());
+            std::vector<T> C(static_cast<size_t>(m * n));
+            pg::skinny_gemm<T>(l, T{0}, C.data(), T{1}, X.data(), B.data());
             if (first.empty()) {
                 first = C;
             } else {
                 CAPTURE(t);
-                REQUIRE(std::memcmp(C.data(), first.data(), C.size() * sizeof(double)) == 0);
+                REQUIRE(std::memcmp(C.data(), first.data(), C.size() * sizeof(T)) == 0);
             }
         }
     }

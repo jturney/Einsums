@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #ifdef _OPENMP
@@ -90,12 +91,21 @@ void skinny_gemm(SkinnyLayout const &l, T c_pf, T *c, T alpha, T const *a, T con
     bool const    m_contig = l.a_rs == 1;
     int64_t const lda      = m_contig ? l.a_cs : l.a_rs;
 
-    // B scaled by alpha, in the order the kernel reads it.
-    std::vector<T> bp(static_cast<size_t>(l.k * l.n));
+    // B scaled by alpha, in the order the kernel reads it. A complex K-contiguous kernel also reads B
+    // with each element's real and imaginary parts exchanged, as a second panel after the first.
+    constexpr bool is_complex = !std::is_floating_point_v<T>;
+    bool const     swapped    = is_complex && !m_contig;
+    std::vector<T> bp(static_cast<size_t>(l.k * l.n * (swapped ? 2 : 1)));
     for (int64_t j = 0; j < l.n; ++j) {
         for (int64_t kk = 0; kk < l.k; ++kk) {
-            T const v                                                       = alpha * b[kk * l.b_rs + j * l.b_cs];
-            bp[static_cast<size_t>(m_contig ? kk * l.n + j : j * l.k + kk)] = v;
+            T const      v  = alpha * b[kk * l.b_rs + j * l.b_cs];
+            size_t const at = static_cast<size_t>(m_contig ? kk * l.n + j : j * l.k + kk);
+            bp[at]          = v;
+            if constexpr (is_complex) {
+                if (swapped) {
+                    bp[at + static_cast<size_t>(l.k * l.n)] = T{v.imag(), v.real()};
+                }
+            }
         }
     }
     SkinnyBlockFn<T> const fn = m_contig ? skinny_m_block_entry<T>() : skinny_k_block_entry<T>();
