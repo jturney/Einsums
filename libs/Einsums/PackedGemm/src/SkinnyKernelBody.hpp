@@ -17,9 +17,12 @@
 #include <Stripes/Operations.hpp>
 #include <Stripes/Reduce.hpp>
 #include <Stripes/Vec.hpp>
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 EINSUMS_NAMESPACE_BEGIN(packed_gemm)
 namespace EINSUMS_SKINNY_KERNEL_NS {
@@ -45,8 +48,10 @@ constexpr int m_tile_vectors(int nr) {
     return mv < 1 ? 1 : (mv > 4 ? 4 : mv);
 }
 
-// Rows of a K-contiguous tile: mr * nr accumulators plus mr + nr loads.
+// Rows and widest column block of a K-contiguous tile: mr * nr accumulators plus mr + nr loads, so
+// 4 x 4 (24 registers) on 32-register rungs and 2 x 4 (14) on 16-register ones.
 inline constexpr int kKTileRows = kRegs == 32 ? 4 : 2;
+inline constexpr int kKMaxNr    = 4;
 
 template <typename T>
 inline constexpr bool vectorized = std::is_same_v<T, float> || std::is_same_v<T, double>;
@@ -204,13 +209,13 @@ STRIPES_FORCEINLINE void k_tile(T *c, int64_t c_rs, int64_t c_cs, T const *a, in
 template <typename T, int MR>
 void k_rows(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T const *bp, int64_t ldb, int64_t n, int64_t k, T beta) {
     int64_t j = 0;
-    for (; j + kMaxNr <= n; j += kMaxNr) {
-        k_tile<T, MR, kMaxNr>(c + j * c_cs, c_rs, c_cs, a, lda, bp + j * ldb, ldb, k, beta);
+    for (; j + kKMaxNr <= n; j += kKMaxNr) {
+        k_tile<T, MR, kKMaxNr>(c + j * c_cs, c_rs, c_cs, a, lda, bp + j * ldb, ldb, k, beta);
     }
     [&]<int... R>(std::integer_sequence<int, R...>) {
         int const rem = static_cast<int>(n - j);
         ((rem == R + 1 ? (k_tile<T, MR, R + 1>(c + j * c_cs, c_rs, c_cs, a, lda, bp + j * ldb, ldb, k, beta), 0) : 0), ...);
-    }(std::make_integer_sequence<int, kMaxNr - 1>{});
+    }(std::make_integer_sequence<int, kKMaxNr - 1>{});
 }
 
 // ---- scalar form, for the complex types until they have vector kernels ---------------------------
@@ -243,21 +248,29 @@ void k_block_scalar(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
 
 } // namespace skinny_detail
 
-/// See SkinnyKernel.hpp. Rows are walked one tile at a time, and each tile runs every column block
-/// while its rows of A are still in L1.
+/// See SkinnyKernel.hpp. Rows are taken a group at a time: the group's rows of A are first copied into
+/// a contiguous per-thread buffer of about 64 KB, reading each column's run of the group in one go, and
+/// the tiles then run every column block from that buffer in L1. Without the copy each tile would read
+/// one cache line from each of the K columns, a page apart, and the reads would run at a fraction of
+/// the bandwidth a longer run gets.
 template <typename T>
 void skinny_m_block(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T const *bp, int64_t m, int64_t n, int64_t k, T beta) {
     using namespace skinny_detail;
     if constexpr (vectorized<T>) {
-        // Rows in groups of 96, which every tile height divides (2 to 32 rows on every rung), so each
-        // column block's tiles cover a group whole and its rows of A are read from L1 after the first
-        // block (96 rows by K = 89 columns is 68 KB of doubles).
-        constexpr int64_t group = 96;
+        // Group height: a multiple of 24, which every NEON and AVX2 tile height divides, holding the
+        // buffer near 64 KB (72 rows at K = 89, 24 at K = 234), at most 96.
+        constexpr int64_t           budget = 65536 / static_cast<int64_t>(sizeof(T));
+        int64_t const               group  = std::clamp<int64_t>(budget / k / 24 * 24, 24, 96);
+        thread_local std::vector<T> stage;
+        stage.resize(static_cast<size_t>(group * k));
         for (int64_t i0 = 0; i0 < m; i0 += group) {
             int64_t const mi = m - i0 < group ? m - i0 : group;
+            for (int64_t kk = 0; kk < k; ++kk) {
+                std::memcpy(stage.data() + kk * group, a + i0 + kk * lda, static_cast<size_t>(mi) * sizeof(T));
+            }
             for (int64_t j0 = 0; j0 < n; j0 += kMaxNr) {
                 int const nr = static_cast<int>(n - j0 < kMaxNr ? n - j0 : kMaxNr);
-                m_columns_dispatch<T, kMaxNr>(nr, c + i0 * c_rs + j0 * c_cs, c_rs, c_cs, a + i0, lda, bp + j0, n, mi, k, beta);
+                m_columns_dispatch<T, kMaxNr>(nr, c + i0 * c_rs + j0 * c_cs, c_rs, c_cs, stage.data(), group, bp + j0, n, mi, k, beta);
             }
         }
     } else {
