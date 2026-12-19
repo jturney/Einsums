@@ -461,4 +461,46 @@ TEMPLATE_TEST_CASE("skinny_gemm - the result is bitwise the same at every thread
     }
     omp_set_num_threads(saved);
 }
+
+// ThreadPlanning pins a widened contraction to KernelRoute::Packed on the promise that its result does
+// not depend on the node's width. Through the route, not only the kernel: the gate must pick the
+// skinny kernel at every width (a width-dependent choice would switch kernels, and results, between
+// widths), and the kernel must then be bitwise stable.
+TEMPLATE_TEST_CASE("Skinny route - under a packed pin the result is bitwise the same at every width", "[PackedGemm][Skinny]", double,
+                   std::complex<double>) {
+    using T = TestType;
+    DefaultSkinnyGate const gate;
+    ForkAlways              fork;
+    int const               saved = omp_get_max_threads();
+    pg::ContractionSite     site;
+    site.route = pg::KernelRoute::Packed;
+
+    // n,A,p <- n,m,A ; m,p (M-contiguous, with an outer axis) and m,A,i <- l,m,A ; l,i (K-contiguous).
+    auto const A_m = create_random_tensor<T>("A_m", 300, 40, 7);
+    auto const A_k = create_random_tensor<T>("A_k", 40, 300, 7);
+    auto const B   = create_random_tensor<T>("B", 40, 21);
+    for (bool const m_contig : {true, false}) {
+        CAPTURE(m_contig);
+        pg::ContractionSpec spec;
+        spec.c_indices   = {"i", "a", "p"};
+        spec.a_indices   = m_contig ? std::vector<std::string>{"i", "m", "a"} : std::vector<std::string>{"m", "i", "a"};
+        spec.b_indices   = {"m", "p"};
+        auto const    &A = m_contig ? A_m : A_k;
+        std::vector<T> first;
+        for (int const t : {1, 2, 4, 10}) {
+            CAPTURE(t);
+            omp_set_num_threads(t);
+            Tensor<T, 3> C("C", 300, 7, 21);
+            C.zero();
+            REQUIRE(pg::try_packed_gemm(spec, T{0}, &C, T{1}, A, B, true, &site));
+            REQUIRE(std::string(pg::last_packed_decision()) == "skinny_gemm");
+            if (first.empty()) {
+                first.assign(C.data(), C.data() + C.size());
+            } else {
+                REQUIRE(std::memcmp(C.data(), first.data(), first.size() * sizeof(T)) == 0);
+            }
+        }
+    }
+    omp_set_num_threads(saved);
+}
 #endif
