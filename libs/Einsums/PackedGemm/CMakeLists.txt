@@ -50,8 +50,8 @@ stripes_add_dispatch_sources(
 )
 
 # SkinnyKernelImpl.cpp holds the skinny-GEMM block kernels (one free index of a few columns),
-# dispatched the same way. Its `sme` rung adds an outer-product kernel for double on the matrix
-# unit, which the compute-bound shapes (twenty columns and more) need.
+# dispatched the same way. Its `sme` rung adds an outer-product kernel on the matrix unit for double
+# with M-contiguous A.
 stripes_add_dispatch_sources(
   PackedGemmSkinnyKernelRungs IMPL src/SkinnyKernelImpl.cpp RUNGS baseline v2 v3 v4 sme
 )

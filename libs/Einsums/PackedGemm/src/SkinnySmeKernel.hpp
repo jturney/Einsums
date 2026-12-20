@@ -7,9 +7,8 @@
 // included only by SkinnyKernelImpl.cpp, and only in the `sme` rung's copy, which is compiled with
 // +sme2+sme-f64f64.
 //
-// One tile shape serves both layouts of A. A group of rows of A is first laid out in a buffer with
-// rows contiguous and one run per k (a copy for M-contiguous A, a transpose through ZA for
-// K-contiguous A), and outer-product tiles then run over the buffer: per k, TR vectors of rows of A
+// For M-contiguous A only. A group of rows of A is first copied into a buffer with one run per k,
+// and outer-product tiles then run over the buffer: per k, TR vectors of rows of A
 // and TC vectors of the B panel's row k, and TR * TC FMOPA rank-1 updates into the eight ZA64
 // tiles, which hold the whole tile of C for the whole sum. Everything runs in streaming mode, whose
 // loads and stores go through the SME unit and L2 rather than the core's L1, so the buffer is sized
@@ -162,34 +161,15 @@ __attribute__((always_inline)) inline void column_block(double const *s, int64_t
     }
 }
 
-/// @brief One group of @p m rows: lay A's rows out in @p stage (``stage[kk * m + i]``), then run every
-/// tile over it. A is ``a[i + kk * lda]`` when @p k_contig is false and ``a[kk + i * lda]`` when it is
-/// true; the transpose goes through ZA tile 0 a vl x vl block at a time, before any tile uses ZA.
+/// @brief One group of @p m rows of M-contiguous A (``a[i + kk * lda]``): copy its rows into @p stage
+/// (``stage[kk * m + i]``), then run every tile over it.
 __arm_new("za") __arm_locally_streaming inline void group(double *c, int64_t c_rs, int64_t c_cs, double const *a, int64_t lda,
-                                                          bool k_contig, double const *bp, int64_t m, int64_t n, int64_t k, double beta,
-                                                          double *stage) {
+                                                          double const *bp, int64_t m, int64_t n, int64_t k, double beta, double *stage) {
     int64_t const vl = static_cast<int64_t>(svcntd());
-    if (!k_contig) {
-        for (int64_t kk = 0; kk < k; ++kk) {
-            for (int64_t i = 0; i < m; i += vl) {
-                svbool_t const p = svwhilelt_b64_s64(i, m);
-                svst1_f64(p, stage + kk * m + i, svld1_f64(p, a + kk * lda + i));
-            }
-        }
-    } else {
-        for (int64_t i0 = 0; i0 < m; i0 += vl) {
-            int64_t const  rows = m - i0 < vl ? m - i0 : vl;
-            svbool_t const prow = svwhilelt_b64_s64(0, rows);
-            for (int64_t k0 = 0; k0 < k; k0 += vl) {
-                int64_t const  ks = k - k0 < vl ? k - k0 : vl;
-                svbool_t const pk = svwhilelt_b64_s64(0, ks);
-                for (int64_t r = 0; r < rows; ++r) {
-                    svld1_hor_za64(0, static_cast<uint32_t>(r), pk, a + (i0 + r) * lda + k0);
-                }
-                for (int64_t q = 0; q < ks; ++q) {
-                    svst1_ver_za64(0, static_cast<uint32_t>(q), prow, stage + (k0 + q) * m + i0);
-                }
-            }
+    for (int64_t kk = 0; kk < k; ++kk) {
+        for (int64_t i = 0; i < m; i += vl) {
+            svbool_t const p = svwhilelt_b64_s64(i, m);
+            svst1_f64(p, stage + kk * m + i, svld1_f64(p, a + kk * lda + i));
         }
     }
 

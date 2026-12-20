@@ -357,8 +357,8 @@ TEMPLATE_TEST_CASE("skinny_gemm - K-contiguous A matches the reference", "[Packe
         }
     }
     check_k_contiguous<TestType>(130, 21, 300, TestType{0}, TestType{1});
-    // Several units of the SME rung's 128 rows, every column shape, and a K that is no multiple of
-    // the transpose block.
+    // Several units of rows, column counts past one tile's columns, and a K that is no multiple of
+    // the vector length.
     for (int64_t const n : {3, 9, 24, 32, 33}) {
         CAPTURE(n);
         check_k_contiguous<TestType>(301, n, 37, TestType{0.5}, TestType{-2});
