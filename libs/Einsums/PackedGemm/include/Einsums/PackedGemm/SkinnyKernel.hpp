@@ -40,12 +40,4 @@ EINSUMS_EXPORT SkinnyBlockFn<T> skinny_m_block_entry();
 template <typename T>
 EINSUMS_EXPORT SkinnyBlockFn<T> skinny_k_block_entry();
 
-/// Rows of C in one unit of a skinny GEMM's work, given its layout (@p m_contig) and summed extent @p k.
-/// A function of the shape and the rung only, so a result never depends on the thread count.
-using SkinnyRowsFn = int64_t (*)(bool m_contig, int64_t k);
-
-/// The unit height for the running CPU's rung's block kernels.
-template <typename T>
-EINSUMS_EXPORT SkinnyRowsFn skinny_unit_rows_entry();
-
 EINSUMS_NAMESPACE_END(packed_gemm)

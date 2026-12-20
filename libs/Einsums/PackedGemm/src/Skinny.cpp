@@ -25,6 +25,19 @@ EINSUMS_NAMESPACE_BEGIN(packed_gemm)
 
 namespace {
 
+// Rows of C in one unit of work. M-contiguous A: 192 rows, two to eight of the kernel's row groups,
+// each copied into L1 one column run at a time; the B0 probes read such runs at 62 to 73 GB/s from
+// four threads. K-contiguous A:
+// rows of about 32 KB, a multiple of four so the kernel's row tiles never straddle units. Both depend
+// on the shape only, which is what keeps the result independent of the thread count.
+int64_t unit_rows(bool m_contig, int64_t k) {
+    if (m_contig) {
+        return 192;
+    }
+    int64_t const rows = std::clamp<int64_t>(4096 / std::max<int64_t>(k, 1), 4, 256);
+    return rows / 4 * 4;
+}
+
 template <typename T>
 void scale_only(SkinnyLayout const &l, T c_pf, T *c, int64_t outer) {
     std::vector<int64_t> idx(l.outer_dims.size(), 0);
@@ -97,7 +110,7 @@ void skinny_gemm(SkinnyLayout const &l, T c_pf, T *c, T alpha, T const *a, T con
     }
     SkinnyBlockFn<T> const fn = m_contig ? skinny_m_block_entry<T>() : skinny_k_block_entry<T>();
 
-    int64_t const rows   = skinny_unit_rows_entry<T>()(m_contig, l.k);
+    int64_t const rows   = unit_rows(m_contig, l.k);
     int64_t const blocks = (l.m + rows - 1) / rows;
     int64_t const units  = outer * blocks;
     int64_t const rank   = static_cast<int64_t>(l.outer_dims.size());

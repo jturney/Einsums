@@ -28,9 +28,8 @@ EINSUMS_NAMESPACE_BEGIN(packed_gemm)
 namespace STRIPES_ARCH_NS {
 
 #define EINSUMS_SKINNY_INSTANTIATE(T)                                                                                                      \
-    template void    skinny_m_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);                \
-    template void    skinny_k_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);                \
-    template int64_t skinny_unit_rows<T>(bool, int64_t);
+    template void skinny_m_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);                   \
+    template void skinny_k_block<T>(T *, int64_t, int64_t, T const *, int64_t, T const *, int64_t, int64_t, int64_t, T);
 
 EINSUMS_SKINNY_INSTANTIATE(float)
 EINSUMS_SKINNY_INSTANTIATE(double)

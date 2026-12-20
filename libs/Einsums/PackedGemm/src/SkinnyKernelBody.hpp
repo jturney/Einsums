@@ -434,18 +434,6 @@ void k_block_scalar(T *c, int64_t c_rs, int64_t c_cs, T const *a, int64_t lda, T
 
 } // namespace skinny_detail
 
-/// See SkinnyKernel.hpp.
-template <typename T>
-int64_t skinny_unit_rows(bool m_contig, int64_t k) {
-    // M-contiguous: 192 rows, two to eight of the NEON kernel's row groups. K-contiguous: rows of
-    // about 32 KB, a multiple of four so the row tiles never straddle units.
-    if (m_contig) {
-        return 192;
-    }
-    int64_t const rows = std::clamp<int64_t>(4096 / std::max<int64_t>(k, 1), 4, 256);
-    return rows / 4 * 4;
-}
-
 #if defined(EINSUMS_SKINNY_HAVE_SME)
 /// The double kernel on the SME unit for M-contiguous A, a group of rows at a time. K-contiguous A
 /// stays on the NEON kernel: its transpose into the row buffer through ZA ran at about 50 GB/s on
