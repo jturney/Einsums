@@ -781,8 +781,9 @@ Kronecker-factored updates, and batched chemistry kernels. See
 populates an internal ``GemmHint`` on the descriptor only for this shape;
 other einsums are skipped.
 
-**Group key:** ``(level, m, n, k, trans_a, trans_b, scalar_type, alpha_bits, beta_bits)``.
-Everything in the key must match exactly. Alpha and beta are compared
+**Group key:** ``(level, m, n, k, trans_a, trans_b, layout_a, layout_b, layout_c, scalar_type, alpha_bits, beta_bits)``.
+Everything in the key must match exactly. Row-major operands batch like column-major
+ones; the layouts are in the key because one call carries one transpose flag per operand. Alpha and beta are compared
 bit-equal, so 1.0 and 0.9999... never accidentally batch together.
 
 **Uniform-stride check:** ``blas::gemm_batch`` takes a single

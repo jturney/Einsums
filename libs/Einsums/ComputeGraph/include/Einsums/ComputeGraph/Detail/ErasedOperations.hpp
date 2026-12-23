@@ -14,6 +14,7 @@
 /// library for float, double, complex<float> and complex<double>, so a caller compiles neither the
 /// kernel dispatch nor the node recording, and cannot change them.
 
+#include <Einsums/ComputeGraph/Detail/BlasAddressable.hpp>
 #include <Einsums/ComputeGraph/LuPivots.hpp>
 #include <Einsums/ComputeGraph/PredExpr.hpp>
 #include <Einsums/ComputeGraph/Prefactor.hpp>
@@ -611,8 +612,8 @@ EINSUMS_EXPORT void capture_outer_sum(CaptureContext &ctx, SlotRef result, std::
 
 /// Run the uniform batch @p d over the members' data pointers, eagerly.
 template <typename T>
-EINSUMS_EXPORT void eager_batched_gemm(BatchedGemmDescriptor const &d, std::vector<void const *> const &a,
-                                       std::vector<void const *> const &b, std::vector<void *> const &c);
+EINSUMS_EXPORT void eager_batched_gemm(BatchedGemmDescriptor const &d, std::vector<MatrixRef<T const>> const &a,
+                                       std::vector<MatrixRef<T const>> const &b, std::vector<MatrixRef<T>> const &c);
 
 /// Record the batch with one destination per member. The node's inputs are A_0, B_0, A_1, B_1, ...
 /// (then every C when @p reads_c) and its outputs C_0, C_1, ..., in batch order.
@@ -624,10 +625,10 @@ EINSUMS_EXPORT void capture_batched_gemm_blocked(CaptureContext &ctx, BatchedGem
                                                  std::vector<SlotRef> const &a, std::vector<SlotRef> const &b, SlotRef c_base,
                                                  std::vector<std::size_t> const &c_offsets);
 
-/// Run the grouped batch @p d over the members' data pointers, in its flattened order, eagerly.
+/// Run the grouped batch @p d over its members, in its flattened order, eagerly.
 template <typename T>
-EINSUMS_EXPORT void eager_grouped_batched_gemm(GroupedBatchedGemmDescriptor const &d, std::vector<void const *> const &a,
-                                               std::vector<void const *> const &b, std::vector<void *> const &c);
+EINSUMS_EXPORT void eager_grouped_batched_gemm(GroupedBatchedGemmDescriptor const &d, std::vector<MatrixRef<T const>> const &a,
+                                               std::vector<MatrixRef<T const>> const &b, std::vector<MatrixRef<T>> const &c);
 
 /**
  * @brief Record the grouped batch, members in @p d 's flattened order.

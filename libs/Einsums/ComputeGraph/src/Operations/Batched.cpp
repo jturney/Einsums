@@ -25,10 +25,10 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::detail)
 // ── batched gemm ──────────────────────────────────────────────────────────────
 
 template <typename T>
-void eager_batched_gemm(BatchedGemmDescriptor const &d, std::vector<void const *> const &a, std::vector<void const *> const &b,
-                        std::vector<void *> const &c) {
+void eager_batched_gemm(BatchedGemmDescriptor const &d, std::vector<MatrixRef<T const>> const &a, std::vector<MatrixRef<T const>> const &b,
+                        std::vector<MatrixRef<T>> const &c) {
     WAGGLE_ZONE("batched_gemm eager");
-    run_batched_gemm<T>(d, a, b, c);
+    run_batched_gemm<T>(d, [&](int i) { return a[i]; }, [&](int i) { return b[i]; }, [&](int i) { return c[i]; });
 }
 
 void capture_batched_gemm(CaptureContext &ctx, BatchedGemmDescriptor const &d, bool reads_c, std::vector<SlotRef> const &a,
@@ -103,10 +103,12 @@ void capture_batched_gemm_blocked(CaptureContext &ctx, BatchedGemmDescriptor con
 }
 
 template <typename T>
-void eager_grouped_batched_gemm(GroupedBatchedGemmDescriptor const &d, std::vector<void const *> const &a,
-                                std::vector<void const *> const &b, std::vector<void *> const &c) {
+void eager_grouped_batched_gemm(GroupedBatchedGemmDescriptor const &d, std::vector<MatrixRef<T const>> const &a,
+                                std::vector<MatrixRef<T const>> const &b, std::vector<MatrixRef<T>> const &c) {
     WAGGLE_ZONE("grouped_batched_gemm eager");
-    run_grouped_batched_gemm<T>(d, a, b, c);
+    run_grouped_batched_gemm<T>(
+        make_grouped_gemm_plan<T>(d), [&](int i) { return a[i]; }, [&](int i) { return b[i]; }, [&](int i) { return c[i]; },
+        /*profile_groups=*/false);
 }
 
 void capture_grouped_batched_gemm(CaptureContext &ctx, GroupedBatchedGemmDescriptor d, bool reads_c, bool trans_a, bool trans_b,
@@ -156,19 +158,13 @@ void capture_grouped_batched_gemm(CaptureContext &ctx, GroupedBatchedGemmDescrip
     ctx.record(OpKind::GroupedBatchedGemm, std::move(label), std::move(inputs), std::move(outputs), std::move(executor), std::move(d));
 }
 
-#define EINSUMS_GROUPED_BATCHED(T)                                                                                                         \
-    template EINSUMS_EXPORT void eager_grouped_batched_gemm<T>(GroupedBatchedGemmDescriptor const &, std::vector<void const *> const &,    \
-                                                               std::vector<void const *> const &, std::vector<void *> const &);
-EINSUMS_CG_ELEMENT_TYPES(EINSUMS_GROUPED_BATCHED)
-#undef EINSUMS_GROUPED_BATCHED
-
-template EINSUMS_EXPORT void eager_batched_gemm<float>(BatchedGemmDescriptor const &, std::vector<void const *> const &,
-                                                       std::vector<void const *> const &, std::vector<void *> const &);
-template EINSUMS_EXPORT void eager_batched_gemm<double>(BatchedGemmDescriptor const &, std::vector<void const *> const &,
-                                                        std::vector<void const *> const &, std::vector<void *> const &);
-template EINSUMS_EXPORT void eager_batched_gemm<std::complex<float>>(BatchedGemmDescriptor const &, std::vector<void const *> const &,
-                                                                     std::vector<void const *> const &, std::vector<void *> const &);
-template EINSUMS_EXPORT void eager_batched_gemm<std::complex<double>>(BatchedGemmDescriptor const &, std::vector<void const *> const &,
-                                                                      std::vector<void const *> const &, std::vector<void *> const &);
+#define EINSUMS_BATCHED(T)                                                                                                                 \
+    template EINSUMS_EXPORT void eager_batched_gemm<T>(BatchedGemmDescriptor const &, std::vector<MatrixRef<T const>> const &,             \
+                                                       std::vector<MatrixRef<T const>> const &, std::vector<MatrixRef<T>> const &);        \
+    template EINSUMS_EXPORT void eager_grouped_batched_gemm<T>(                                                                            \
+        GroupedBatchedGemmDescriptor const &, std::vector<MatrixRef<T const>> const &, std::vector<MatrixRef<T const>> const &,            \
+        std::vector<MatrixRef<T>> const &);
+EINSUMS_CG_ELEMENT_TYPES(EINSUMS_BATCHED)
+#undef EINSUMS_BATCHED
 
 EINSUMS_NAMESPACE_END(compute_graph::detail)

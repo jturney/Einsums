@@ -1270,13 +1270,21 @@ def build_cg(stmts, graph, m, v, t, tag):
                 build_cg(els, else_g, m, v, t, f"{tag}_e{i}")
 
 
-def _make_pool(m_arrays, v_arrays, t_arrays, name):
+def _make_pool(m_arrays, v_arrays, t_arrays, name, row_major=frozenset()):
     # The tensor dtype is inferred per seed array, so the same builder serves
     # both the real and complex suites (complex arrays → complex128 tensors).
+    #
+    # The matrices whose indices are in ``row_major`` are stored row-major. Python
+    # has no constructor for that, but the transpose of a column-major tensor is a
+    # row-major view of it, and the view keeps its parent alive.
     def mk(prefix, arrays):
         out = []
         for idx, arr in enumerate(arrays):
-            tn = einsums.create_zero_tensor(f"{name}_{prefix}{idx}", list(arr.shape), dtype=str(arr.dtype))
+            rows = prefix == "m" and idx in row_major
+            shape = list(arr.shape)[::-1] if rows else list(arr.shape)
+            tn = einsums.create_zero_tensor(f"{name}_{prefix}{idx}", shape, dtype=str(arr.dtype))
+            if rows:
+                tn = tn.T
             np.asarray(tn)[...] = arr
             out.append(tn)
         return out
@@ -1289,8 +1297,8 @@ def _make_pool(m_arrays, v_arrays, t_arrays, name):
 # ──────────────────────────────────────────────────────────────────────────
 
 
-def _run_program(prog, m_arrays, v_arrays, t_arrays, name, optimize):
-    mats, vecs, r3s = _make_pool(m_arrays, v_arrays, t_arrays, name)
+def _run_program(prog, m_arrays, v_arrays, t_arrays, name, optimize, row_major=frozenset()):
+    mats, vecs, r3s = _make_pool(m_arrays, v_arrays, t_arrays, name, row_major)
     g = cg.Graph(name)
     build_cg(prog, g, mats, vecs, r3s, name)
     if optimize:
@@ -1314,7 +1322,7 @@ def _usable(*pools, cap=1e8):
     return True
 
 
-def check_program(prog, m_arrays, v_arrays, t_arrays, label, dtype="float64"):
+def check_program(prog, m_arrays, v_arrays, t_arrays, label, dtype="float64", row_major=frozenset()):
     rtol, atol = _DTYPE_TOL[dtype]
     cap = _DTYPE_CAP[dtype]
     dt = np.dtype(dtype)
@@ -1327,8 +1335,8 @@ def check_program(prog, m_arrays, v_arrays, t_arrays, label, dtype="float64"):
         pytest.skip("oracle overflowed — numerically degenerate program")
     atol = _term_atol(prog, dtype, atol)
 
-    rm, rv, rt = _run_program(prog, m_arrays, v_arrays, t_arrays, f"{label}_raw", optimize=False)
-    pm, pv, pt = _run_program(prog, m_arrays, v_arrays, t_arrays, f"{label}_opt", optimize=True)
+    rm, rv, rt = _run_program(prog, m_arrays, v_arrays, t_arrays, f"{label}_raw", optimize=False, row_major=row_major)
+    pm, pv, pt = _run_program(prog, m_arrays, v_arrays, t_arrays, f"{label}_opt", optimize=True, row_major=row_major)
 
     def _cmp(stage, got, oracle, kind):
         for idx in range(len(oracle)):
@@ -1336,7 +1344,7 @@ def check_program(prog, m_arrays, v_arrays, t_arrays, label, dtype="float64"):
                 raise AssertionError(
                     f"{stage} disagrees with oracle on {kind}{idx} (dtype={dtype})"
                     f"{' (a pass miscompiled)' if stage == 'OPTIMIZED' else ''}\n"
-                    f"program={prog!r}\ngot=\n{got[idx]}\noracle=\n{oracle[idx]}"
+                    f"program={prog!r}\nrow_major={sorted(row_major)}\ngot=\n{got[idx]}\noracle=\n{oracle[idx]}"
                 )
 
     for stage, (gm, gv, gt) in (("RAW", (rm, rv, rt)), ("OPTIMIZED", (pm, pv, pt))):

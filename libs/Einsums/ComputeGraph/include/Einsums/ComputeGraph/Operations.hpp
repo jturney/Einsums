@@ -3597,10 +3597,10 @@ namespace detail {
 /// the scalar tag, and the geometry member 0 fixes for the whole batch.
 ///
 /// @ref batched_gemm and @ref batched_gemm_blocked disagree only about the
-/// destination, so only @p m, @p n and @p ldc are the caller's to supply.
-template <typename T, typename AType, typename BType>
-BatchedGemmDescriptor make_batched_descriptor(bool trans_a, bool trans_b, double alpha, double beta, size_t count, AType const &a0,
-                                              BType const &b0, int m, int n, int ldc) {
+/// destination, so @p m, @p n and the leading dimensions are the caller's to supply.
+template <typename T, typename AType>
+BatchedGemmDescriptor make_batched_descriptor(bool trans_a, bool trans_b, double alpha, double beta, size_t count, AType const &a0, int m,
+                                              int n, int lda, int ldb, int ldc) {
     BatchedGemmDescriptor d;
     d.trans_a     = trans_a ? 'T' : 'N';
     d.trans_b     = trans_b ? 'T' : 'N';
@@ -3610,45 +3610,72 @@ BatchedGemmDescriptor make_batched_descriptor(bool trans_a, bool trans_b, double
     d.m           = m;
     d.n           = n;
     d.k           = static_cast<int>(trans_a ? a0.dim(0) : a0.dim(1));
-    d.lda         = static_cast<int>(a0.impl().get_lda());
-    d.ldb         = static_cast<int>(b0.impl().get_lda());
+    d.lda         = lda;
+    d.ldb         = ldb;
     d.ldc         = ldc;
     d.scalar      = blas_scalar_of<T>();
     return d;
 }
 
-/// Refuse a rank-2 operand that `gemm_batch` cannot address as a matrix.
+/// How `gemm_batch` can address a rank-2 operand, refusing one that it cannot.
 ///
 /// The batched interface takes one base pointer and one leading dimension per
-/// operand, which describes a matrix only when the OTHER axis steps by a single
-/// element. `get_lda()` is `max(stride(0), stride(1))` and returns a
-/// plausible-looking number for ANY rank-2 view, so reading it without this
-/// check hands BLAS interleaved memory to read as dense and yields a
-/// numerically unrelated product rather than an error.
+/// operand, which describes a matrix only when one axis steps by a single
+/// element. That axis may be either: a row-major operand is passed as its
+/// transpose. `get_lda()` returns a plausible-looking number for ANY rank-2
+/// view, so reading it without this check hands BLAS interleaved memory to read
+/// as dense and yields a numerically unrelated product rather than an error.
 ///
 /// A rank-reducing view is how a caller gets one. Under the column-major
 /// default axis 0 is the FASTEST, so `parent[i, :, :, :]` fixes the one axis
 /// that was carrying the unit stride and what is left has none: for
 /// `J[no, nv, nv, nv]` the slice steps by `no`, and its `reshape_view` to
 /// `(nv*nv, nv)` is a legitimate strided view that is simply not a BLAS matrix.
-/// @ref derive_gemm_hint declines to build a GEMM for exactly these operands
-/// and the generic algorithm runs instead, which is why the unbatched spelling
-/// of such a contraction has always been right; these entry points take the
-/// tensors directly and so have to make the same judgement themselves.
+/// @ref derive_gemm_hint asks the same question of a captured contraction and
+/// leaves such an operand to the generic algorithm, which is why the unbatched
+/// spelling has always been right; these entry points have no other algorithm
+/// to fall back on.
 ///
 /// @param who   The entry point's name, as its other messages spell it.
 /// @param i     Batch-member index, zero-based.
 /// @param role  Which operand of the member, "A", "B" or "C".
 template <typename TensorType>
-void require_blas_addressable(TensorType const &t, char const *who, size_t i, char const *role) {
-    if (!column_major_addressable(t.impl())) {
+MatrixAddress require_blas_addressable(TensorType const &t, char const *who, size_t i, char const *role) {
+    auto const address = matrix_address(t.impl());
+    if (!address) {
         EINSUMS_THROW_EXCEPTION(
             std::invalid_argument,
             "{}: member {} operand {} is {}x{} with strides ({}, {}), which the batched BLAS path cannot address; it takes one "
-            "pointer and one leading dimension per operand, so the minor axis must step by one element in the operand's own "
-            "storage order. A view that drops a leading axis (`parent[i, :, :]` over the column-major default) leaves exactly "
+            "pointer and one leading dimension per operand, so one axis must step by one element and the other by at least that "
+            "axis's extent. A view that drops a leading axis (`parent[i, :, :]` over the column-major default) leaves exactly "
             "this shape. Copy the operand into a contiguous tensor, or use linear_algebra::gemm, which reads strides directly.",
             who, i, role, t.dim(0), t.dim(1), t.impl().stride(0), t.impl().stride(1));
+    }
+    return *address;
+}
+
+/// Refuse a @p rows x @p cols block at @p offset that does not fit the @p span -element base it is a block of.
+///
+/// The executor only ever sees a raw pointer, where an offset past the end is silent corruption
+/// rather than a diagnosable error. The base's storage order says which axis has to fit inside its
+/// leading dimension: a block's rows in a column-major base, its columns in a row-major one.
+inline void require_block_fits(char const *who, size_t i, MatrixAddress base, size_t span, size_t offset, size_t rows, size_t cols) {
+    if (rows == 0 || cols == 0) {
+        return;
+    }
+    bool const   row_major = base.layout == MatrixLayout::Row;
+    size_t const minor     = row_major ? cols : rows;
+    size_t const major     = row_major ? rows : cols;
+    size_t const lead      = static_cast<size_t>(base.lead);
+    if (minor > lead) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "{}: block {} has {} {} but its base's leading dimension is {}; it would overlap the base's next {}", who,
+                                i, minor, row_major ? "columns" : "rows", lead, row_major ? "row" : "column");
+    }
+    size_t const last = offset + (major - 1) * lead + minor;
+    if (last > span) {
+        EINSUMS_THROW_EXCEPTION(std::out_of_range, "{}: block {} at offset {} spans {} elements of a {}-element base", who, i, offset,
+                                last - offset, span);
     }
 }
 
@@ -3661,11 +3688,18 @@ inline auto batched_gemm_requirer(char const *who) {
     return [who](bool ok, size_t i, char const *what) {
         if (!ok) {
             EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                    "{}: member {} disagrees on {}; every member must share m/n/k and leading dimensions "
+                                    "{}: member {} disagrees on {}; every member must share m/n/k, storage orders and leading dimensions "
                                     "because gemm_batch takes them once for the whole batch",
                                     who, i, what);
         }
     };
+}
+
+/// The two checks a uniform batch makes of one operand's layout.
+template <typename Require>
+void require_same_address(Require const &require, MatrixAddress got, MatrixAddress want, size_t i, char const *order, char const *lead) {
+    require(got.layout == want.layout, i, order);
+    require(got.lead == want.lead, i, lead);
 }
 
 } // namespace detail
@@ -3762,6 +3796,7 @@ void batched_gemm(double alpha, std::vector<AType const *> a_list, std::vector<B
         EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::batched_gemm: A, B and C lists must be the same length; got {}, {}, {}", count,
                                 b_list.size(), c_list.size());
     }
+    std::vector<detail::MatrixAddress> a_at(count), b_at(count), c_at(count);
     for (size_t i = 0; i < count; ++i) {
         if (a_list[i] == nullptr || b_list[i] == nullptr || c_list[i] == nullptr) {
             EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::batched_gemm: member {} has a null operand", i);
@@ -3772,25 +3807,22 @@ void batched_gemm(double alpha, std::vector<AType const *> a_list, std::vector<B
             EINSUMS_THROW_EXCEPTION(RankError, "cg::batched_gemm: member {} is not rank 2 (got {}, {}, {})", i,
                                     detail::tensor_rank(*a_list[i]), detail::tensor_rank(*b_list[i]), detail::tensor_rank(*c_list[i]));
         }
-        // Before any get_lda() is read off these, because that call answers for
-        // a view it cannot describe rather than refusing.
-        detail::require_blas_addressable(*a_list[i], "cg::batched_gemm", i, "A");
-        detail::require_blas_addressable(*b_list[i], "cg::batched_gemm", i, "B");
-        detail::require_blas_addressable(*c_list[i], "cg::batched_gemm", i, "C");
+        a_at[i] = detail::require_blas_addressable(*a_list[i], "cg::batched_gemm", i, "A");
+        b_at[i] = detail::require_blas_addressable(*b_list[i], "cg::batched_gemm", i, "B");
+        c_at[i] = detail::require_blas_addressable(*c_list[i], "cg::batched_gemm", i, "C");
     }
 
-    auto const d = detail::make_batched_descriptor<T>(trans_a, trans_b, alpha, beta, count, *a_list[0], *b_list[0],
-                                                      static_cast<int>(c_list[0]->dim(0)), static_cast<int>(c_list[0]->dim(1)),
-                                                      static_cast<int>(c_list[0]->impl().get_lda()));
+    auto const d = detail::make_batched_descriptor<T>(trans_a, trans_b, alpha, beta, count, *a_list[0], static_cast<int>(c_list[0]->dim(0)),
+                                                      static_cast<int>(c_list[0]->dim(1)), a_at[0].lead, b_at[0].lead, c_at[0].lead);
 
     auto const require = detail::batched_gemm_requirer("cg::batched_gemm");
     for (size_t i = 1; i < count; ++i) {
         require(static_cast<int>(c_list[i]->dim(0)) == d.m, i, "m");
         require(static_cast<int>(c_list[i]->dim(1)) == d.n, i, "n");
         require(static_cast<int>(trans_a ? a_list[i]->dim(0) : a_list[i]->dim(1)) == d.k, i, "k");
-        require(static_cast<int>(a_list[i]->impl().get_lda()) == d.lda, i, "lda");
-        require(static_cast<int>(b_list[i]->impl().get_lda()) == d.ldb, i, "ldb");
-        require(static_cast<int>(c_list[i]->impl().get_lda()) == d.ldc, i, "ldc");
+        detail::require_same_address(require, a_at[i], a_at[0], i, "the storage order of A", "lda");
+        detail::require_same_address(require, b_at[i], b_at[0], i, "the storage order of B", "ldb");
+        detail::require_same_address(require, c_at[i], c_at[0], i, "the storage order of C", "ldc");
     }
     // The contraction dimension has to agree between A and B as well.
     for (size_t i = 0; i < count; ++i) {
@@ -3801,12 +3833,12 @@ void batched_gemm(double alpha, std::vector<AType const *> a_list, std::vector<B
 
     auto &ctx = CaptureContext::current();
     if (detail::runs_eagerly(ctx, "cg::batched_gemm", a_list, b_list, c_list)) {
-        std::vector<void const *> a_vs(count), b_vs(count);
-        std::vector<void *>       c_vs(count);
+        std::vector<detail::MatrixRef<T const>> a_vs(count), b_vs(count);
+        std::vector<detail::MatrixRef<T>>       c_vs(count);
         for (size_t i = 0; i < count; ++i) {
-            a_vs[i] = static_cast<void const *>(a_list[i]->data());
-            b_vs[i] = static_cast<void const *>(b_list[i]->data());
-            c_vs[i] = static_cast<void *>(c_list[i]->data());
+            a_vs[i] = detail::matrix_ref(std::as_const(*a_list[i]).impl());
+            b_vs[i] = detail::matrix_ref(std::as_const(*b_list[i]).impl());
+            c_vs[i] = detail::matrix_ref(c_list[i]->impl());
         }
         detail::eager_batched_gemm<T>(d, a_vs, b_vs, c_vs);
         return;
@@ -3885,31 +3917,15 @@ void batched_gemm_blocked(double alpha, std::vector<AType const *> a_list, std::
     if (detail::tensor_rank(*c_base) != 2) {
         EINSUMS_THROW_EXCEPTION(RankError, "cg::batched_gemm_blocked: c_base is not rank 2 (got {})", detail::tensor_rank(*c_base));
     }
-    // Before ldc_s is read off it below.
-    detail::require_blas_addressable(*c_base, "cg::batched_gemm_blocked", 0, "c_base");
+    auto const c_at = detail::require_blas_addressable(*c_base, "cg::batched_gemm_blocked", 0, "c_base");
     if (c_rows == 0 || c_cols == 0) {
         EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::batched_gemm_blocked: block shape is {}x{}; neither may be zero", c_rows,
                                 c_cols);
     }
 
-    size_t const ldc_s = c_base->impl().get_lda();
-    size_t const span  = c_base->size();
-    // A block starting at `off` reaches off + (c_cols-1)*ldc + c_rows - 1. Checked
-    // here because the executor only ever sees a raw pointer, where an offset past
-    // the end is silent corruption rather than a diagnosable error.
-    if (c_rows > ldc_s) {
-        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                "cg::batched_gemm_blocked: block has {} rows but c_base's leading dimension is {}; a block taller than the "
-                                "parent's column stride would overlap the next column",
-                                c_rows, ldc_s);
-    }
+    std::vector<detail::MatrixAddress> a_at(count), b_at(count);
     for (size_t i = 0; i < count; ++i) {
-        size_t const last = c_offsets[i] + (c_cols - 1) * ldc_s + c_rows;
-        if (last > span) {
-            EINSUMS_THROW_EXCEPTION(std::out_of_range,
-                                    "cg::batched_gemm_blocked: block {} at offset {} spans {} elements of a {}-element c_base", i,
-                                    c_offsets[i], last - c_offsets[i], span);
-        }
+        detail::require_block_fits("cg::batched_gemm_blocked", i, c_at, c_base->size(), c_offsets[i], c_rows, c_cols);
         if (a_list[i] == nullptr || b_list[i] == nullptr) {
             EINSUMS_THROW_EXCEPTION(std::invalid_argument, "cg::batched_gemm_blocked: member {} has a null operand", i);
         }
@@ -3917,12 +3933,12 @@ void batched_gemm_blocked(double alpha, std::vector<AType const *> a_list, std::
             EINSUMS_THROW_EXCEPTION(RankError, "cg::batched_gemm_blocked: member {} is not rank 2 (got {}, {})", i,
                                     detail::tensor_rank(*a_list[i]), detail::tensor_rank(*b_list[i]));
         }
-        detail::require_blas_addressable(*a_list[i], "cg::batched_gemm_blocked", i, "A");
-        detail::require_blas_addressable(*b_list[i], "cg::batched_gemm_blocked", i, "B");
+        a_at[i] = detail::require_blas_addressable(*a_list[i], "cg::batched_gemm_blocked", i, "A");
+        b_at[i] = detail::require_blas_addressable(*b_list[i], "cg::batched_gemm_blocked", i, "B");
     }
 
-    auto const d = detail::make_batched_descriptor<T>(trans_a, trans_b, alpha, beta, count, *a_list[0], *b_list[0],
-                                                      static_cast<int>(c_rows), static_cast<int>(c_cols), static_cast<int>(ldc_s));
+    auto const d = detail::make_batched_descriptor<T>(trans_a, trans_b, alpha, beta, count, *a_list[0], static_cast<int>(c_rows),
+                                                      static_cast<int>(c_cols), a_at[0].lead, b_at[0].lead, c_at.lead);
 
     auto const require = detail::batched_gemm_requirer("cg::batched_gemm_blocked");
     for (size_t i = 0; i < count; ++i) {
@@ -3930,19 +3946,18 @@ void batched_gemm_blocked(double alpha, std::vector<AType const *> a_list, std::
         require(static_cast<int>(trans_a ? a_list[i]->dim(0) : a_list[i]->dim(1)) == d.k, i, "k");
         require(static_cast<int>(trans_b ? b_list[i]->dim(1) : b_list[i]->dim(0)) == d.k, i, "the link dimension shared with A");
         require(static_cast<int>(trans_b ? b_list[i]->dim(0) : b_list[i]->dim(1)) == d.n, i, "n against B");
-        require(static_cast<int>(a_list[i]->impl().get_lda()) == d.lda, i, "lda");
-        require(static_cast<int>(b_list[i]->impl().get_lda()) == d.ldb, i, "ldb");
+        detail::require_same_address(require, a_at[i], a_at[0], i, "the storage order of A", "lda");
+        detail::require_same_address(require, b_at[i], b_at[0], i, "the storage order of B", "ldb");
     }
 
     auto &ctx = CaptureContext::current();
     if (detail::runs_eagerly(ctx, "cg::batched_gemm_blocked", a_list, b_list, c_base)) {
-        std::vector<void const *> a_vs(count), b_vs(count);
-        std::vector<void *>       c_vs(count);
-        T                        *base = c_base->data();
+        std::vector<detail::MatrixRef<T const>> a_vs(count), b_vs(count);
+        std::vector<detail::MatrixRef<T>>       c_vs(count);
         for (size_t i = 0; i < count; ++i) {
-            a_vs[i] = static_cast<void const *>(a_list[i]->data());
-            b_vs[i] = static_cast<void const *>(b_list[i]->data());
-            c_vs[i] = static_cast<void *>(base + c_offsets[i]);
+            a_vs[i] = detail::matrix_ref(std::as_const(*a_list[i]).impl());
+            b_vs[i] = detail::matrix_ref(std::as_const(*b_list[i]).impl());
+            c_vs[i] = detail::matrix_ref(c_base->impl(), static_cast<std::ptrdiff_t>(c_offsets[i]));
         }
         detail::eager_batched_gemm<T>(d, a_vs, b_vs, c_vs);
         return;
@@ -3962,7 +3977,8 @@ namespace detail {
 
 /// What makes two members of a grouped batch belong to the same uniform group.
 struct GemmShapeKey {
-    int m, n, k, lda, ldb, ldc;
+    int           m, n, k;
+    MatrixAddress a, b, c;
 
     auto operator<=>(GemmShapeKey const &) const = default;
 };
@@ -4006,9 +4022,9 @@ group_gemm_shapes(std::vector<GemmShapeKey> const &keys, bool trans_a, bool tran
         d.groups.push_back(GemmGroup{.m       = key.m,
                                      .n       = key.n,
                                      .k       = key.k,
-                                     .lda     = key.lda,
-                                     .ldb     = key.ldb,
-                                     .ldc     = key.ldc,
+                                     .lda     = key.a.lead,
+                                     .ldb     = key.b.lead,
+                                     .ldc     = key.c.lead,
                                      .trans_a = static_cast<char>(trans_a ? 'T' : 'N'),
                                      .trans_b = static_cast<char>(trans_b ? 'T' : 'N'),
                                      .alpha   = std::complex<double>{alpha, 0.0},
@@ -4066,7 +4082,8 @@ void require_distinct_destinations(std::vector<CType *> const &c_list, char cons
 /// flat at ~230 GFLOPS across 120, 448 and 754 shape classes, where the looped
 /// form fell 146 to 80.
 ///
-/// Grouping is by (m, n, k, lda, ldb, ldc); the prefactors and transpose flags
+/// Grouping is by m, n, k and each operand's storage order and leading
+/// dimension, so row- and column-major members can share a call; the prefactors and transpose flags
 /// are shared by the whole call, as they are for @ref batched_gemm. Groups are
 /// numbered in order of first appearance and members keep their relative order
 /// inside a group, but members of DIFFERENT shapes are reordered against each
@@ -4162,10 +4179,9 @@ void grouped_batched_gemm(double alpha, std::vector<AType const *> a_list, std::
             EINSUMS_THROW_EXCEPTION(RankError, "cg::grouped_batched_gemm: member {} is not rank 2 (got {}, {}, {})", i,
                                     detail::tensor_rank(*a_list[i]), detail::tensor_rank(*b_list[i]), detail::tensor_rank(*c_list[i]));
         }
-        // Before the get_lda() calls that build this member's shape key.
-        detail::require_blas_addressable(*a_list[i], "cg::grouped_batched_gemm", i, "A");
-        detail::require_blas_addressable(*b_list[i], "cg::grouped_batched_gemm", i, "B");
-        detail::require_blas_addressable(*c_list[i], "cg::grouped_batched_gemm", i, "C");
+        auto const a_at = detail::require_blas_addressable(*a_list[i], "cg::grouped_batched_gemm", i, "A");
+        auto const b_at = detail::require_blas_addressable(*b_list[i], "cg::grouped_batched_gemm", i, "B");
+        auto const c_at = detail::require_blas_addressable(*c_list[i], "cg::grouped_batched_gemm", i, "C");
 
         auto const m = static_cast<int>(c_list[i]->dim(0));
         auto const n = static_cast<int>(c_list[i]->dim(1));
@@ -4180,12 +4196,7 @@ void grouped_batched_gemm(double alpha, std::vector<AType const *> a_list, std::
         require(static_cast<int>(trans_b ? b_list[i]->dim(1) : b_list[i]->dim(0)) == k, "the link dimension between A and B");
         require(static_cast<int>(trans_b ? b_list[i]->dim(0) : b_list[i]->dim(1)) == n, "n between B and C");
 
-        keys[i] = {.m   = m,
-                   .n   = n,
-                   .k   = k,
-                   .lda = static_cast<int>(a_list[i]->impl().get_lda()),
-                   .ldb = static_cast<int>(b_list[i]->impl().get_lda()),
-                   .ldc = static_cast<int>(c_list[i]->impl().get_lda())};
+        keys[i] = {.m = m, .n = n, .k = k, .a = a_at, .b = b_at, .c = c_at};
     }
 
     auto [d, flat] = detail::group_gemm_shapes<T>(keys, trans_a, trans_b, alpha, beta, "");
@@ -4198,12 +4209,12 @@ void grouped_batched_gemm(double alpha, std::vector<AType const *> a_list, std::
 
     auto &ctx = CaptureContext::current();
     if (detail::runs_eagerly(ctx, "cg::grouped_batched_gemm", a_list, b_list, c_list)) {
-        std::vector<void const *> a_vs(count), b_vs(count);
-        std::vector<void *>       c_vs(count);
+        std::vector<detail::MatrixRef<T const>> a_vs(count), b_vs(count);
+        std::vector<detail::MatrixRef<T>>       c_vs(count);
         for (size_t i = 0; i < count; ++i) {
-            a_vs[i] = static_cast<void const *>(a_list[flat[i]]->data());
-            b_vs[i] = static_cast<void const *>(b_list[flat[i]]->data());
-            c_vs[i] = static_cast<void *>(c_list[flat[i]]->data());
+            a_vs[i] = detail::matrix_ref(std::as_const(*a_list[flat[i]]).impl());
+            b_vs[i] = detail::matrix_ref(std::as_const(*b_list[flat[i]]).impl());
+            c_vs[i] = detail::matrix_ref(c_list[flat[i]]->impl());
         }
         detail::eager_grouped_batched_gemm<T>(d, a_vs, b_vs, c_vs);
         return;
@@ -4277,9 +4288,9 @@ void grouped_batched_gemm_blocked(double alpha, std::vector<AType const *> a_lis
             EINSUMS_THROW_EXCEPTION(RankError, "cg::grouped_batched_gemm_blocked: member {} is not rank 2 (got {}, {}, {})", i,
                                     detail::tensor_rank(*a_list[i]), detail::tensor_rank(*b_list[i]), detail::tensor_rank(*c_bases[i]));
         }
-        detail::require_blas_addressable(*a_list[i], "cg::grouped_batched_gemm_blocked", i, "A");
-        detail::require_blas_addressable(*b_list[i], "cg::grouped_batched_gemm_blocked", i, "B");
-        detail::require_blas_addressable(*c_bases[i], "cg::grouped_batched_gemm_blocked", i, "the destination base");
+        auto const a_at = detail::require_blas_addressable(*a_list[i], "cg::grouped_batched_gemm_blocked", i, "A");
+        auto const b_at = detail::require_blas_addressable(*b_list[i], "cg::grouped_batched_gemm_blocked", i, "B");
+        auto const c_at = detail::require_blas_addressable(*c_bases[i], "cg::grouped_batched_gemm_blocked", i, "the destination base");
 
         auto const m = static_cast<size_t>(trans_a ? a_list[i]->dim(1) : a_list[i]->dim(0));
         auto const n = static_cast<size_t>(trans_b ? b_list[i]->dim(0) : b_list[i]->dim(1));
@@ -4291,58 +4302,42 @@ void grouped_batched_gemm_blocked(double alpha, std::vector<AType const *> a_lis
                                     i);
         }
 
-        size_t const ldc  = c_bases[i]->impl().get_lda();
-        size_t const span = c_bases[i]->size();
-        // The executor only ever sees a raw pointer, where an offset past the
-        // end is silent corruption rather than a diagnosable error.
-        if (m > ldc) {
-            EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                    "cg::grouped_batched_gemm_blocked: block {} has {} rows but its base's leading dimension is {}; a "
-                                    "block taller than the parent's column stride would overlap the next column",
-                                    i, m, ldc);
-        }
-        size_t const last = c_offsets[i] + (n - 1) * ldc + m;
-        if (last > span) {
-            EINSUMS_THROW_EXCEPTION(std::out_of_range,
-                                    "cg::grouped_batched_gemm_blocked: block {} at offset {} spans {} elements of a {}-element base", i,
-                                    c_offsets[i], last - c_offsets[i], span);
-        }
+        detail::require_block_fits("cg::grouped_batched_gemm_blocked", i, c_at, c_bases[i]->size(), c_offsets[i], m, n);
 
-        keys[i] = {.m   = static_cast<int>(m),
-                   .n   = static_cast<int>(n),
-                   .k   = static_cast<int>(k),
-                   .lda = static_cast<int>(a_list[i]->impl().get_lda()),
-                   .ldb = static_cast<int>(b_list[i]->impl().get_lda()),
-                   .ldc = static_cast<int>(ldc)};
+        keys[i] = {.m = static_cast<int>(m), .n = static_cast<int>(n), .k = static_cast<int>(k), .a = a_at, .b = b_at, .c = c_at};
     }
 
     // Two blocks of one base that overlap race, the same hazard the list form
     // rejects by comparing destination tensors. Checked exactly for the
-    // column-aligned case - an offset that is a whole number of columns, which
-    // is what a column range of a column-major tensor is - and skipped
+    // aligned case - an offset that is a whole number of the base's columns, or
+    // of its rows when it is row-major, which is what a column range of a
+    // column-major tensor and a row range of a row-major one are - and skipped
     // otherwise rather than approximated, because an interval test over a
     // strided block over-reports and would reject legitimate interleaving.
     {
-        std::map<CType const *, std::vector<std::pair<size_t, size_t>>> columns;
+        std::map<CType const *, std::vector<std::pair<size_t, size_t>>> lines;
         bool                                                            aligned = true;
         for (size_t i = 0; i < count && aligned; ++i) {
-            size_t const ldc = static_cast<size_t>(keys[i].ldc);
-            if (ldc == 0 || c_offsets[i] % ldc != 0) {
+            size_t const ldc = static_cast<size_t>(keys[i].c.lead);
+            if (c_offsets[i] % ldc != 0) {
                 aligned = false;
                 break;
             }
-            size_t const first = c_offsets[i] / ldc;
-            columns[c_bases[i]].emplace_back(first, first + static_cast<size_t>(keys[i].n));
+            size_t const first     = c_offsets[i] / ldc;
+            bool const   row_major = keys[i].c.layout == MatrixLayout::Row;
+            lines[c_bases[i]].emplace_back(first, first + static_cast<size_t>(row_major ? keys[i].m : keys[i].n));
         }
         if (aligned) {
-            for (auto &[base, spans] : columns) {
+            for (auto &[base, spans] : lines) {
+                auto const        base_at = detail::matrix_address(base->impl());
+                char const *const what    = base_at && base_at->layout == MatrixLayout::Row ? "rows" : "columns";
                 std::sort(spans.begin(), spans.end());
                 for (size_t i = 1; i < spans.size(); ++i) {
                     if (spans[i].first < spans[i - 1].second) {
                         EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                                "cg::grouped_batched_gemm_blocked: two blocks of one base overlap (columns [{}, {}) and "
+                                                "cg::grouped_batched_gemm_blocked: two blocks of one base overlap ({} [{}, {}) and "
                                                 "[{}, {})). The batch gives no ordering between members, so they would race",
-                                                spans[i - 1].first, spans[i - 1].second, spans[i].first, spans[i].second);
+                                                what, spans[i - 1].first, spans[i - 1].second, spans[i].first, spans[i].second);
                     }
                 }
             }
@@ -4354,13 +4349,13 @@ void grouped_batched_gemm_blocked(double alpha, std::vector<AType const *> a_lis
 
     auto &ctx = CaptureContext::current();
     if (detail::runs_eagerly(ctx, "cg::grouped_batched_gemm_blocked", a_list, b_list, c_bases)) {
-        std::vector<void const *> a_vs(count), b_vs(count);
-        std::vector<void *>       c_vs(count);
+        std::vector<detail::MatrixRef<T const>> a_vs(count), b_vs(count);
+        std::vector<detail::MatrixRef<T>>       c_vs(count);
         for (size_t i = 0; i < count; ++i) {
             size_t const s = flat[i];
-            a_vs[i]        = static_cast<void const *>(a_list[s]->data());
-            b_vs[i]        = static_cast<void const *>(b_list[s]->data());
-            c_vs[i]        = static_cast<void *>(c_bases[s]->data() + c_offsets[s]);
+            a_vs[i]        = detail::matrix_ref(std::as_const(*a_list[s]).impl());
+            b_vs[i]        = detail::matrix_ref(std::as_const(*b_list[s]).impl());
+            c_vs[i]        = detail::matrix_ref(c_bases[s]->impl(), static_cast<std::ptrdiff_t>(c_offsets[s]));
         }
         detail::eager_grouped_batched_gemm<T>(d, a_vs, b_vs, c_vs);
         return;
@@ -4922,12 +4917,13 @@ void grouped_direct_division(std::vector<T> alphas, std::vector<AType const *> a
 /// arithmetic serial inside its thread, so replays are deterministic whatever
 /// the schedule.
 ///
-/// Operand shapes per member, all column-major: ``A_i`` is ``(nq, na, na)``
+/// Operand shapes per member: ``A_i`` is ``(nq, na, na)``
 /// with the auxiliary axis fastest, ``M_i`` is ``(nq, nk, na)``, ``P_i`` is
 /// ``(nk, na)``, ``S_i`` is ``(na, na)``, and ``C_i`` is ``(na, na)``,
 /// accumulated into (``beta = 1`` semantics, so the node reads its
-/// destinations). ``P_i``, ``S_i`` and ``C_i`` must be column-contiguous;
-/// ``A_i`` and ``M_i`` may be arbitrary views. Destinations must be distinct.
+/// destinations). ``P_i``, ``S_i`` and ``C_i`` may each be column- or row-major,
+/// with the unit stride BLAS needs along one axis; ``A_i`` and ``M_i`` may be
+/// arbitrary views. Destinations must be distinct.
 ///
 /// Outside capture this executes immediately, so the same call works eagerly.
 template <CoreBasicTensorConcept CType, CoreBasicTensorConcept AType, CoreBasicTensorConcept MType, CoreBasicTensorConcept PType,
@@ -4991,9 +4987,11 @@ void grouped_sandwich(std::vector<CType *> c_list, std::vector<AType const *> a_
                                     i, ai.dim(0), ai.dim(1), ai.dim(2), mi.dim(0), mi.dim(1), mi.dim(2), pi.dim(0), pi.dim(1), si.dim(0),
                                     si.dim(1), ci.dim(0), ci.dim(1));
         }
-        if ((nk != 0 && pi.stride(0) != 1) || si.stride(0) != 1 || ci.stride(0) != 1) {
+        if ((nk != 0 && !detail::matrix_address(pi)) || !detail::matrix_address(si) || !detail::matrix_address(ci)) {
             EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                    "cg::grouped_sandwich: entry {}'s P, S and C must be column-contiguous (stride 0 == 1)", i);
+                                    "cg::grouped_sandwich: entry {}'s P, S and C must each step by one element along one axis, which is "
+                                    "what BLAS can address",
+                                    i);
         }
     }
 
@@ -5043,8 +5041,9 @@ void grouped_sandwich(std::vector<CType *> c_list, std::vector<AType const *> a_
 /// roundoff rather than bitwise, because the two block their reductions
 /// differently.
 ///
-/// Operand shapes per member, all column-major: @p src is ``(NQ, NU, NU)`` with
-/// the auxiliary axis fastest, ``X_i`` is ``(nu_i, nt_i)`` and column-contiguous,
+/// Operand shapes per member: @p src is ``(NQ, NU, NU)``, fastest to read when
+/// the auxiliary axis has the unit stride, ``X_i`` is ``(nu_i, nt_i)``, column- or
+/// row-major with the unit stride BLAS needs along one axis,
 /// and ``C_i`` is ``(nq_i, nt_i, nt_i)`` where ``nq_i`` and ``nu_i`` are the
 /// lengths of the member's index lists. A member with any extent zero is a quick
 /// return, except that an empty ``u`` selection writes its destination's zeros.
@@ -5101,9 +5100,11 @@ void grouped_gather_rotate(std::vector<CType *> c_list, SrcType const &src, std:
                                     "C ({}, {}, {})",
                                     i, nq, nu, xi.dim(0), xi.dim(1), ci.dim(0), ci.dim(1), ci.dim(2));
         }
-        if (nu != 0 && nt != 0 && xi.stride(0) != 1) {
+        if (nu != 0 && nt != 0 && !detail::matrix_address(xi)) {
             EINSUMS_THROW_EXCEPTION(std::invalid_argument,
-                                    "cg::grouped_gather_rotate: entry {}'s X must be column-contiguous (stride 0 == 1)", i);
+                                    "cg::grouped_gather_rotate: entry {}'s X must step by one element along one axis, which is what BLAS "
+                                    "can address",
+                                    i);
         }
         for (size_t p : q_list[i]) {
             if (p >= NQ) {

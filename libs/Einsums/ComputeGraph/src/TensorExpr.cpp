@@ -4,6 +4,7 @@
 //----------------------------------------------------------------------------------------------
 
 #include <Einsums/ComputeGraph/DestinationRead.hpp>
+#include <Einsums/ComputeGraph/Detail/BlasAddressable.hpp>
 #include <Einsums/ComputeGraph/Detail/ScalarDispatch.hpp>
 #include <Einsums/ComputeGraph/ElementOps.hpp>
 #include <Einsums/ComputeGraph/EscapeAnalysis.hpp>
@@ -454,8 +455,9 @@ TermId leaf_for(TensorExpr &expr, std::unordered_map<TensorId, TermId> &cache, G
 /// snapshot is null for a tensor that was deferred when it was registered.
 struct MemberShape {
     std::vector<std::size_t> dims;
-    std::size_t              leading{0};
-    bool                     ok{false};
+    /// How BLAS can address the member; empty when it is no rank-2 matrix BLAS can take.
+    std::optional<detail::MatrixAddress> address;
+    bool                                 ok{false};
 };
 
 MemberShape member_shape(Graph const &graph, TensorId id) {
@@ -474,7 +476,7 @@ MemberShape member_shape(Graph const &graph, TensorId id) {
         for (std::size_t axis = 0; axis < impl->rank(); ++axis) {
             out.dims.push_back(static_cast<std::size_t>(impl->dim(axis)));
         }
-        out.leading = impl->rank() == 2 ? static_cast<std::size_t>(impl->get_lda()) : 0;
+        out.address = detail::matrix_address(*impl);
         out.ok      = true;
     });
     return out;
@@ -1056,12 +1058,13 @@ std::pair<packed_gemm::ScalarType, std::size_t> destination_key(Graph const &gra
 
 /// What makes two members of a grouped batch belong to one uniform group.
 ///
-/// The same six numbers the capture API groups on, restated here rather than
+/// The same extents and layouts the capture API groups on, restated here rather than
 /// shared with it: the capture site's copy lives in a header this source has no
 /// reason to include, and the tuple is the BLAS call's own signature rather
 /// than either site's invention.
 struct GemmShapeKey {
-    int m, n, k, lda, ldb, ldc;
+    int                   m, n, k;
+    detail::MatrixAddress a, b, c;
 
     auto operator<=>(GemmShapeKey const &) const = default;
 };
@@ -1140,12 +1143,16 @@ expected<Node, RaiseFailure> lower_grouped_gemm(Graph &graph, TensorExpr const &
         if (!a_shape.ok || !b_shape.ok || !c_shape.ok || a_shape.dims.size() != 2 || b_shape.dims.size() != 2 || c_shape.dims.size() != 2) {
             return unexpected(lower_refusal(statement, "a grouped batch's members are not rank-two matrices", fmt::format("member {}", i)));
         }
-        keys[i] = GemmShapeKey{.m   = static_cast<int>(c_shape.dims[0]),
-                               .n   = static_cast<int>(c_shape.dims[1]),
-                               .k   = static_cast<int>(trans_a ? a_shape.dims[0] : a_shape.dims[1]),
-                               .lda = static_cast<int>(a_shape.leading),
-                               .ldb = static_cast<int>(b_shape.leading),
-                               .ldc = static_cast<int>(c_shape.leading)};
+        if (!a_shape.address || !b_shape.address || !c_shape.address) {
+            return unexpected(
+                lower_refusal(statement, "a grouped batch's members are not matrices BLAS can address", fmt::format("member {}", i)));
+        }
+        keys[i] = GemmShapeKey{.m = static_cast<int>(c_shape.dims[0]),
+                               .n = static_cast<int>(c_shape.dims[1]),
+                               .k = static_cast<int>(trans_a ? a_shape.dims[0] : a_shape.dims[1]),
+                               .a = *a_shape.address,
+                               .b = *b_shape.address,
+                               .c = *c_shape.address};
     }
 
     auto const [dtype, rank] = destination_key(graph, statement.targets.front());
@@ -1173,13 +1180,21 @@ expected<Node, RaiseFailure> lower_grouped_gemm(Graph &graph, TensorExpr const &
     char const tb    = conj_b ? 'C' : (trans_b ? 'T' : 'N');
     int        first = 0;
     for (std::size_t g = 0; g < order.size(); ++g) {
-        auto const &key = order[g];
+        auto const &key         = order[g];
+        bool const  expressible = detail::dispatch_blas_scalar(desc.scalar, [&]<typename T>(T /*tag*/) {
+            return detail::normalize_gemm<T>(ta, tb, key.m, key.n, key.k, key.a, key.b, key.c).has_value();
+        });
+        if (!expressible) {
+            return unexpected(lower_refusal(statement,
+                                            "a grouped batch conjugates an operand stored in the other order than its destination",
+                                            fmt::format("member {}", grouped[g].front())));
+        }
         desc.groups.push_back(GemmGroup{.m       = key.m,
                                         .n       = key.n,
                                         .k       = key.k,
-                                        .lda     = key.lda,
-                                        .ldb     = key.ldb,
-                                        .ldc     = key.ldc,
+                                        .lda     = key.a.lead,
+                                        .ldb     = key.b.lead,
+                                        .ldc     = key.c.lead,
                                         .trans_a = ta,
                                         .trans_b = tb,
                                         .alpha   = alpha,

@@ -5,11 +5,13 @@
 
 #include <Einsums/BLAS.hpp>
 #include <Einsums/ComputeGraph/CaptureContext.hpp>
+#include <Einsums/ComputeGraph/Detail/BlasAddressable.hpp>
 #include <Einsums/ComputeGraph/Detail/ErasedOperations.hpp>
 #include <Einsums/ComputeGraph/Detail/GroupedMembers.hpp>
 #include <Einsums/ComputeGraph/ExecutorBuilder.hpp>
 #include <Einsums/ComputeGraph/Node.hpp>
 #include <Einsums/Config/Namespace.hpp>
+#include <Einsums/Errors/ThrowException.hpp>
 #include <Einsums/PackedGemm/ContractionKey.hpp>
 #include <Einsums/Profile.hpp>
 
@@ -17,11 +19,34 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include "Record.hpp"
 
 EINSUMS_NAMESPACE_BEGIN(compute_graph::detail)
+
+/// A real matrix operand as column-major BLAS takes it, whichever order it is stored in.
+template <typename T>
+struct BlasMatrix {
+    T          *data{nullptr};
+    blas::int_t lead{1};
+    bool        row_major{false};
+
+    /// The flag that reads the matrix as it is written; a row-major one is its transpose to BLAS.
+    [[nodiscard]] char plain() const { return row_major ? 'T' : 'N'; }
+    /// The flag that reads its transpose.
+    [[nodiscard]] char transposed() const { return row_major ? 'N' : 'T'; }
+};
+
+template <typename T>
+BlasMatrix<T> blas_matrix(MatrixRef<T> const &ref, char const *who, char const *role) {
+    // The caller checked this at the call; a rebind can have changed it since.
+    if (!ref.address) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument, "{}: BLAS cannot address operand {} as a matrix", who, role);
+    }
+    return {.data = ref.data, .lead = ref.address->lead, .row_major = ref.address->layout == MatrixLayout::Row};
+}
 
 // ── grouped_sandwich: q-tiled dressed sandwich accumulations as ONE node ──────
 
@@ -44,8 +69,8 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::detail)
 /// different order, so results agree to accumulation roundoff, not bitwise.
 template <typename T>
 void sandwich_member(T const *A, std::size_t saq, std::size_t saa, std::size_t sab, T const *M, std::size_t smq, std::size_t smk,
-                     std::size_t smb, T const *P, std::size_t ldp, T const *S, std::size_t lds, T *C, std::size_t ldc, std::size_t nq,
-                     std::size_t nk, std::size_t na) {
+                     std::size_t smb, BlasMatrix<T const> P, BlasMatrix<T const> S, BlasMatrix<T> C, std::size_t nq, std::size_t nk,
+                     std::size_t na) {
     if (nq == 0 || na == 0) {
         return; // C += nothing: the accumulate form of the zero-extent contract
     }
@@ -98,15 +123,16 @@ void sandwich_member(T const *A, std::size_t saq, std::size_t saa, std::size_t s
             // with, which is also what keeps a (1, na) placeholder P legal for
             // an nk == 0 member.
             if (nk != 0) {
-                blas::gemm('T', 'N', static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), static_cast<blas::int_t>(nk), T{-1}, P,
-                           static_cast<blas::int_t>(ldp), mblk.data() + t * m_slice, static_cast<blas::int_t>(nk), T{1}, Bs,
+                blas::gemm(P.transposed(), 'N', static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), static_cast<blas::int_t>(nk),
+                           T{-1}, P.data, P.lead, mblk.data() + t * m_slice, static_cast<blas::int_t>(nk), T{1}, Bs,
                            static_cast<blas::int_t>(na));
             }
-            // W = B_q S, then C += W B_q^T.
-            blas::gemm('N', 'N', static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), T{1}, Bs,
-                       static_cast<blas::int_t>(na), S, static_cast<blas::int_t>(lds), T{0}, w.data(), static_cast<blas::int_t>(na));
-            blas::gemm('N', 'T', static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), T{1}, w.data(),
-                       static_cast<blas::int_t>(na), Bs, static_cast<blas::int_t>(na), T{1}, C, static_cast<blas::int_t>(ldc));
+            // W = B_q S, then C += W B_q^T. A row-major C is C^T to BLAS, which is B_q W^T.
+            blas::gemm('N', S.plain(), static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), T{1}, Bs,
+                       static_cast<blas::int_t>(na), S.data, S.lead, T{0}, w.data(), static_cast<blas::int_t>(na));
+            blas::gemm('N', 'T', static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), static_cast<blas::int_t>(na), T{1},
+                       C.row_major ? Bs : w.data(), static_cast<blas::int_t>(na), C.row_major ? w.data() : Bs, static_cast<blas::int_t>(na),
+                       T{1}, C.data, C.lead);
         }
     }
 }
@@ -128,8 +154,7 @@ void sandwich_member(T const *A, std::size_t saq, std::size_t saa, std::size_t s
 /// - ``src`` is rank 3 and shared by every member; ``Q`` selects its axis 0,
 ///   ``U`` selects axes 1 and 2 SYMMETRICALLY (one list, because one ``X``
 ///   rotates both).
-/// - ``X`` is ``(nu, nt)`` and column-contiguous, so it is a legal GEMM operand
-///   at ``lda = ldx``.
+/// - ``X`` is ``(nu, nt)`` in either storage order BLAS can address.
 /// - ``C`` is ``(nq, nt, nt)`` and ASSIGNED, not accumulated: every element is
 ///   written, so the destination may be uninitialized on entry.
 /// - Offsets arrive premultiplied by the source strides, so the staging loop
@@ -144,7 +169,7 @@ void sandwich_member(T const *A, std::size_t saq, std::size_t saa, std::size_t s
 /// differently; that agreement is to roundoff.
 template <typename T>
 void gather_rotate_member(T const *src, std::size_t sq, std::size_t const *qoff, std::size_t nq, std::size_t const *uoff,
-                          std::size_t const *voff, std::size_t nu, T const *X, std::size_t ldx, std::size_t nt, T *C, std::size_t scq,
+                          std::size_t const *voff, std::size_t nu, BlasMatrix<T const> X, std::size_t nt, T *C, std::size_t scq,
                           std::size_t sca, std::size_t scb) {
     if (nq == 0 || nt == 0) {
         return; // nothing to write
@@ -216,15 +241,14 @@ void gather_rotate_member(T const *src, std::size_t sq, std::size_t const *qoff,
 
         // half[a, v, t] = sum_u X[u, a] blk[u, v, t]: one GEMM for the whole
         // tile, because (v, t) is a single merged axis in this layout.
-        blas::gemm('T', 'N', static_cast<blas::int_t>(nt), static_cast<blas::int_t>(nu * tt), static_cast<blas::int_t>(nu), T{1}, X,
-                   static_cast<blas::int_t>(ldx), blk.data(), static_cast<blas::int_t>(nu), T{0}, half.data(),
-                   static_cast<blas::int_t>(nt));
+        blas::gemm(X.transposed(), 'N', static_cast<blas::int_t>(nt), static_cast<blas::int_t>(nu * tt), static_cast<blas::int_t>(nu), T{1},
+                   X.data, X.lead, blk.data(), static_cast<blas::int_t>(nu), T{0}, half.data(), static_cast<blas::int_t>(nt));
         // out[a, b, t] = sum_v half[a, v, t] X[v, b]: per slice, because the
         // contracted index is interior once the tile is laid out this way.
         for (std::size_t t = 0; t < tt; t++) {
-            blas::gemm('N', 'N', static_cast<blas::int_t>(nt), static_cast<blas::int_t>(nt), static_cast<blas::int_t>(nu), T{1},
-                       half.data() + t * hslice, static_cast<blas::int_t>(nt), X, static_cast<blas::int_t>(ldx), T{0},
-                       out.data() + t * oslice, static_cast<blas::int_t>(nt));
+            blas::gemm('N', X.plain(), static_cast<blas::int_t>(nt), static_cast<blas::int_t>(nt), static_cast<blas::int_t>(nu), T{1},
+                       half.data() + t * hslice, static_cast<blas::int_t>(nt), X.data, X.lead, T{0}, out.data() + t * oslice,
+                       static_cast<blas::int_t>(nt));
         }
 
         // Scatter the tile out. The destination's auxiliary axis is the one
@@ -252,9 +276,12 @@ namespace {
 
 template <typename T>
 void run_sandwich_member(Impl<T> &ci, Impl<T> const &ai, Impl<T> const &mi, Impl<T> const &pi, Impl<T> const &si) {
-    size_t const nk = mi.dim(1);
-    sandwich_member(ai.data(), ai.stride(0), ai.stride(1), ai.stride(2), mi.data(), mi.stride(0), mi.stride(1), mi.stride(2), pi.data(),
-                    nk != 0 ? pi.stride(1) : 1, si.data(), si.stride(1), ci.data(), ci.stride(1), ai.dim(0), nk, ai.dim(1));
+    constexpr auto who = "cg::grouped_sandwich";
+    size_t const   nk  = mi.dim(1);
+    // With nothing to dress with, P is a placeholder that is never read.
+    auto const p = nk != 0 ? blas_matrix(matrix_ref(pi), who, "P") : BlasMatrix<T const>{};
+    sandwich_member(ai.data(), ai.stride(0), ai.stride(1), ai.stride(2), mi.data(), mi.stride(0), mi.stride(1), mi.stride(2), p,
+                    blas_matrix(matrix_ref(si), who, "S"), blas_matrix(matrix_ref(ci), who, "C"), ai.dim(0), nk, ai.dim(1));
 }
 
 template <typename T>
@@ -273,8 +300,10 @@ void run_gather_rotate_member(Impl<T> &ci, Impl<T> const &si, Impl<T> const &xi,
         uoff[a] = us[a] * si.stride(1);
         voff[a] = us[a] * si.stride(2);
     }
-    gather_rotate_member(si.data(), sq, qoff.data(), nq, uoff.data(), voff.data(), nu, xi.data(), nu != 0 ? xi.stride(1) : 1, nt, ci.data(),
-                         ci.stride(0), ci.stride(1), ci.stride(2));
+    // With an empty selection X has no element and is never read.
+    auto const x = nu != 0 ? blas_matrix(matrix_ref(xi), "cg::grouped_gather_rotate", "X") : BlasMatrix<T const>{};
+    gather_rotate_member(si.data(), sq, qoff.data(), nq, uoff.data(), voff.data(), nu, x, nt, ci.data(), ci.stride(0), ci.stride(1),
+                         ci.stride(2));
 }
 } // namespace
 

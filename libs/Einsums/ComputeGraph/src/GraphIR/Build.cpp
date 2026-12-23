@@ -400,9 +400,14 @@ std::vector<LoadedTensor> build_frame(Graph &root, Graph &graph, std::vector<IrT
                     throw BuildFailure(
                         fmt::format("node '{}' carries a GEMM hint, but its operands do not form a matrix product", spec.label));
                 }
+                // An operand that reads the same in both storage orders has no leading dimension of
+                // its own to contradict.
+                auto const contradicts = [](GemmOperand const &want, GemmOperand const &have) {
+                    return want.layout != MatrixLayout::Either && want.leading_dim != have.leading_dim;
+                };
                 if (derived->m != saved.m || derived->n != saved.n || derived->k != saved.k || derived->trans_a != saved.trans_a ||
-                    derived->trans_b != saved.trans_b || derived->a.leading_dim != saved.a.leading_dim ||
-                    derived->b.leading_dim != saved.b.leading_dim || derived->c.leading_dim != saved.c.leading_dim) {
+                    derived->trans_b != saved.trans_b || contradicts(derived->a, saved.a) || contradicts(derived->b, saved.b) ||
+                    contradicts(derived->c, saved.c)) {
                     throw BuildFailure(fmt::format("node '{}' carries a GEMM hint (m={} n={} k={} trans={}{} ld={},{},{}) that its "
                                                    "operands contradict (m={} n={} k={} "
                                                    "trans={}{} ld={},{},{})",
@@ -411,6 +416,8 @@ std::vector<LoadedTensor> build_frame(Graph &root, Graph &graph, std::vector<IrT
                                                    derived->trans_a, derived->trans_b, derived->a.leading_dim, derived->b.leading_dim,
                                                    derived->c.leading_dim));
                 }
+                // The file does not record storage orders, so the derived hint is the complete one.
+                einsum->gemm_hint = derived;
             }
         }
         if (auto *conditional = node.op_data.get_if<ConditionalDescriptor>()) {

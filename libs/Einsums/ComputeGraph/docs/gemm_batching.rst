@@ -66,6 +66,10 @@ agree on:
    * - ``trans_a``, ``trans_b``
      - Derived from the index pattern. ``ik;kj->ij`` is ``NN``;
        ``ki;kj->ij`` is ``TN``; etc.
+   * - Storage order of A, B and C
+     - Row- and column-major operands both batch, and one product may mix
+       them, but every member must mix them the same way. See
+       `Storage order`_.
    * - Element type
      - All members must share one of: ``float``, ``double``,
        ``std::complex<float>``, ``std::complex<double>``.
@@ -96,6 +100,30 @@ A compatible group is still left alone when:
 
 Conjugated einsums, einsums carrying a permutation operator, and nodes
 with a feature the pass does not understand are never candidates.
+
+Storage order
+=============
+
+``blas::gemm_batch`` is column-major. To it a row-major matrix is its
+transpose, so a product over row-major operands is still one call and
+nothing is copied: the executor flips the transpose flag of an operand
+stored in the other order than the destination, and for a row-major
+destination it exchanges A and B, computing :math:`C^T = B^T A^T`. The
+descriptor keeps ``m``, ``n``, ``k`` and the flags of the product as you
+wrote it.
+
+``cg::batched_gemm``, ``cg::grouped_batched_gemm`` and their blocked forms
+take row-major operands the same way. The uniform forms want one storage
+order per operand across the batch. The grouped forms put members of
+different storage orders in different groups of one call. An offset given to
+a blocked form counts elements of the base whatever its storage order.
+
+Storage orders and leading dimensions are read from the live tensors at
+every execution, so a ``rebind`` may change them. A ``BatchedGemm`` node
+needs every member to change alike, and executing it throws
+``std::invalid_argument``, naming the member, when they no longer agree.
+Rebind before the passes run if members are going to differ. A
+``GroupedBatchedGemm`` node has no such condition.
 
 What the graph looks like
 =========================
@@ -211,12 +239,12 @@ Or apply ``GEMMBatching`` explicitly and inspect what it did:
 Implementation notes
 ====================
 
-- ``GemmHint`` is plain data: each operand records its tensor id and its
-  capture-time leading dimension. The pass groups on those recorded
-  leading dimensions, since nothing has executed yet. The batched executor
-  resolves every member through the graph's slots on each call and
-  re-derives ``lda``/``ldb``/``ldc`` from the live tensors, so ``rebind``
-  and ``redirect_slot`` are honored.
+- ``GemmHint`` is plain data: each operand records its tensor id, its
+  capture-time storage order and its capture-time leading dimension. The
+  pass groups on those records, since nothing has executed yet. The batched
+  executor resolves every member through the graph's slots on each call and
+  re-derives storage orders and ``lda``/``ldb``/``ldc`` from the live
+  tensors, so ``rebind`` and ``redirect_slot`` are honored.
 - Complex alpha/beta are carried in full, imaginary part included.
 - The pass only batches entries it can prove are safe. When any safety
   check (uniform strides, matching keys, no data dependencies) fails,
@@ -257,6 +285,8 @@ See also
 - ``libs/Einsums/ComputeGraph/tests/unit/GEMMBatching.cpp``:
   correctness suite exercising all skip paths plus multi-type and
   multi-batch cases.
+- ``libs/Einsums/ComputeGraph/tests/unit/RowMajorBatchedGemm.cpp``:
+  every mix of storage orders, and rebinds that change one.
 - ``libs/Einsums/ComputeGraph/tests/unit/StridedBatchedGemm.cpp``:
   3D, 4D, and 5D batched contractions taking the strided-batch route of an
   einsum node, their correctness and save/load, plus the Target::GPU routing

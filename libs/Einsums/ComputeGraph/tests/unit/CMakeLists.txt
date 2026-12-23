@@ -153,6 +153,7 @@ set(ComputeGraphTests
     RuntimeTensorView.cpp
     StridedBatchedGemm.cpp
     GroupedBatchedGemm.cpp
+    RowMajorBatchedGemm.cpp
     GroupedSandwich.cpp
     GroupedGatherRotate.cpp
     GroupedElementwise.cpp

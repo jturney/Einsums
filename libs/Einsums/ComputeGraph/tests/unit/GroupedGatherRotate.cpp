@@ -306,3 +306,56 @@ TEST_CASE("GroupedGatherRotate - rejects the shapes it cannot compute", "[Comput
         REQUIRE_THROWS_AS(cg::grouped_gather_rotate(c_list, flat, {qs}, {us}, x_list), RankError);
     }
 }
+
+// grouped_gather_rotate requires a real floating-point element type, so complex is not a case.
+TEMPLATE_TEST_CASE("GroupedGatherRotate - row-major operands match the loop oracle", "[ComputeGraph][GroupedGatherRotate][RowMajor]", float,
+                   double) {
+    using T = TestType;
+    // One column is the case a check of the first stride alone lets through: a row-major nu x 1
+    // transform has the unit stride along both axes and used to be given a leading dimension of one.
+    std::size_t const nt       = GENERATE(std::size_t{1}, std::size_t{3}, std::size_t{5});
+    int const         mix      = GENERATE(range(1, 8));
+    bool const        captured = GENERATE(false, true);
+    std::size_t const NQ = 40, NU = 9;
+
+    std::mt19937                   gen(5);
+    std::vector<std::size_t> const us{6, 0, 3, 8, 1}, qs{0, 7, 7, 39, 12, 13, 14};
+    auto                           src = randt<T>("src", {NQ, NU, NU}, gen);
+    auto                           X   = randt<T>("X", {us.size(), nt}, gen);
+    RuntimeTensor<T>               expected("expected", {qs.size(), nt, nt});
+    oracle(expected, src.data(), src.stride(0), src.stride(1), src.stride(2), qs, us, X);
+
+    auto const row_major_copy = [](RuntimeTensor<T> const &from) {
+        auto const       dims = from.dims();
+        RuntimeTensor<T> out("rows", std::vector<std::size_t>(dims.begin(), dims.end()), /*row_major=*/true);
+        // Not an assignment, which would take the storage order of the source.
+        einsums::detail::copy_to(from.impl(), out.impl());
+        return out;
+    };
+    auto const       srcr = (mix & 1) != 0 ? row_major_copy(src) : src;
+    auto const       Xr   = (mix & 2) != 0 ? row_major_copy(X) : X;
+    RuntimeTensor<T> C("C", std::vector<std::size_t>{qs.size(), nt, nt}, /*row_major=*/(mix & 4) != 0);
+    INFO("nt " << nt << " mix " << mix << " captured " << captured);
+
+    std::vector<RuntimeTensor<T> *>       c_list{&C};
+    std::vector<RuntimeTensor<T> const *> x_list{&Xr};
+    if (captured) {
+        cg::Graph graph("rotate_rows");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::grouped_gather_rotate(c_list, srcr, {qs}, {us}, x_list);
+        }
+        graph.execute();
+    } else {
+        cg::grouped_gather_rotate(c_list, srcr, {qs}, {us}, x_list);
+    }
+
+    double const scale = 1.0 + static_cast<double>(us.size() * us.size());
+    for (std::size_t q = 0; q < qs.size(); q++) {
+        for (std::size_t a = 0; a < nt; a++) {
+            for (std::size_t b = 0; b < nt; b++) {
+                REQUIRE_THAT(C(q, a, b), Catch::Matchers::WithinAbs(expected(q, a, b), roundoff<T>() * scale));
+            }
+        }
+    }
+}

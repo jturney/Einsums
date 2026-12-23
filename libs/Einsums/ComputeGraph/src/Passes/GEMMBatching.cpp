@@ -52,6 +52,7 @@ struct PrefactorBits {
 struct BatchKey {
     int           m, n, k;
     char          trans_a, trans_b;
+    MatrixLayout  layout_a, layout_b, layout_c;
     BlasScalar    scalar;
     PrefactorBits alpha;
     PrefactorBits beta;
@@ -106,14 +107,17 @@ bool GEMMBatching::transform(Graph &graph) {
         if (nodes[nd].inputs.size() < 2 || nodes[nd].outputs.size() != 1)
             continue;
 
-        BatchKey const key{.m       = desc->gemm_hint->m,
-                           .n       = desc->gemm_hint->n,
-                           .k       = desc->gemm_hint->k,
-                           .trans_a = desc->gemm_hint->trans_a,
-                           .trans_b = desc->gemm_hint->trans_b,
-                           .scalar  = desc->gemm_hint->scalar,
-                           .alpha   = PrefactorBits{desc->ab_prefactor},
-                           .beta    = PrefactorBits{desc->c_prefactor}};
+        BatchKey const key{.m        = desc->gemm_hint->m,
+                           .n        = desc->gemm_hint->n,
+                           .k        = desc->gemm_hint->k,
+                           .trans_a  = desc->gemm_hint->trans_a,
+                           .trans_b  = desc->gemm_hint->trans_b,
+                           .layout_a = desc->gemm_hint->a.layout,
+                           .layout_b = desc->gemm_hint->b.layout,
+                           .layout_c = desc->gemm_hint->c.layout,
+                           .scalar   = desc->gemm_hint->scalar,
+                           .alpha    = PrefactorBits{desc->ab_prefactor},
+                           .beta     = PrefactorBits{desc->c_prefactor}};
         groups[{level[nd], key}].push_back(nd);
     }
 
@@ -161,8 +165,8 @@ bool GEMMBatching::transform(Graph &graph) {
         // leading dimension without changing its rank or dims - which is why
         // the batched executor re-derives them from the live impl instead of
         // trusting these. A rebind that breaks a formed group's uniformity is
-        // a caller error the executor cannot see; re-running this pass after
-        // such a rebind re-forms the groups against the new layout.
+        // a caller error, and executing the batch then throws. The members'
+        // storage orders are part of the key, so they agree already.
         auto     *first_desc = nodes[group.front()].op_data.get_if<EinsumDescriptor>();
         int const lda = first_desc->gemm_hint->a.leading_dim, ldb = first_desc->gemm_hint->b.leading_dim,
                   ldc = first_desc->gemm_hint->c.leading_dim;

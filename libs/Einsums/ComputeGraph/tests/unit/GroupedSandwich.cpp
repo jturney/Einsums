@@ -74,6 +74,16 @@ void oracle(RuntimeTensor<T> &C, RuntimeTensor<T> const &A, RuntimeTensor<T> con
     }
 }
 
+/// @p from stored row-major.
+template <typename T>
+RuntimeTensor<T> row_major_copy(RuntimeTensor<T> const &from) {
+    auto const       dims = from.dims();
+    RuntimeTensor<T> out("rows", std::vector<std::size_t>(dims.begin(), dims.end()), /*row_major=*/true);
+    // Not an assignment, which would take the storage order of the source.
+    einsums::detail::copy_to(from.impl(), out.impl());
+    return out;
+}
+
 /// Accumulation roundoff per unit of work, about 1e-12 in double.
 template <typename T>
 double roundoff() {
@@ -215,4 +225,55 @@ TEMPLATE_TEST_CASE("GroupedSandwich - capture replays match eager and are bit-id
     REQUIRE(bytes_of(C) == first);
     graph.execute();
     REQUIRE(bytes_of(C) == second);
+}
+
+// grouped_sandwich requires a real floating-point element type, so complex is not a case.
+TEMPLATE_TEST_CASE("GroupedSandwich - row-major operands match the loop oracle", "[ComputeGraph][GroupedSandwich][RowMajor]", float,
+                   double) {
+    using T = TestType;
+    // na == 1 and nk == 1 are here because a one-column matrix stored row-major has the unit stride
+    // along both axes, so a check of the first stride alone passes it with a leading dimension of one.
+    struct Shape {
+        std::size_t nq, nk, na;
+    };
+    Shape const shape       = GENERATE(Shape{40, 4, 6}, Shape{21, 5, 1}, Shape{21, 1, 5}, Shape{13, 0, 4});
+    int const   mix         = GENERATE(range(1, 32));
+    bool const  captured    = GENERATE(false, true);
+    auto const [nq, nk, na] = shape;
+
+    std::mt19937 gen(31);
+    auto         A        = randt<T>("A", {nq, na, na}, gen);
+    auto         M        = randt<T>("M", {nq, nk, na}, gen);
+    auto         P        = randt<T>("P", {std::max<std::size_t>(nk, 1), na}, gen);
+    auto         S        = randt<T>("S", {na, na}, gen);
+    auto         C        = randt<T>("C", {na, na}, gen);
+    auto         expected = C;
+    oracle(expected, A, M, P, S, nq, nk, na);
+
+    auto const Pr = (mix & 4) != 0 ? row_major_copy(P) : P;
+    auto const Sr = (mix & 8) != 0 ? row_major_copy(S) : S;
+    auto       Cr = (mix & 16) != 0 ? row_major_copy(C) : C;
+    auto const Ar = (mix & 1) != 0 ? row_major_copy(A) : A;
+    auto const Mr = (mix & 2) != 0 && nk != 0 ? row_major_copy(M) : M;
+    INFO("nq " << nq << " nk " << nk << " na " << na << " mix " << mix << " captured " << captured);
+
+    std::vector<RuntimeTensor<T> *>       c_list{&Cr};
+    std::vector<RuntimeTensor<T> const *> a_list{&Ar}, m_list{&Mr}, p_list{&Pr}, s_list{&Sr};
+    if (captured) {
+        cg::Graph graph("sandwich_rows");
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::grouped_sandwich(c_list, a_list, m_list, p_list, s_list);
+        }
+        graph.execute();
+    } else {
+        cg::grouped_sandwich(c_list, a_list, m_list, p_list, s_list);
+    }
+
+    double const scale = 1.0 + static_cast<double>(nq) * static_cast<double>(na);
+    for (std::size_t b = 0; b < na; b++) {
+        for (std::size_t a = 0; a < na; a++) {
+            REQUIRE_THAT(Cr(a, b), Catch::Matchers::WithinAbs(expected(a, b), roundoff<T>() * scale));
+        }
+    }
 }

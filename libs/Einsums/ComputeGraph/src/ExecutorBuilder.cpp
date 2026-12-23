@@ -6,6 +6,7 @@
 #include <Einsums/BLAS/ThreadControl.hpp>
 #include <Einsums/ComputeGraph/BoundExpr.hpp>
 #include <Einsums/ComputeGraph/DescriptorRegistry.hpp>
+#include <Einsums/ComputeGraph/Detail/BlasAddressable.hpp>
 #include <Einsums/ComputeGraph/Detail/GroupedBatchedGemm.hpp>
 #include <Einsums/ComputeGraph/Detail/GroupedMembers.hpp>
 #include <Einsums/ComputeGraph/Detail/ImplLayout.hpp>
@@ -1793,10 +1794,10 @@ std::optional<GemmHint> derive_gemm_hint(packed_gemm::ScalarType dtype, packed_g
         if (a_impl->rank() != 2 || b_impl->rank() != 2 || c_impl->rank() != 2) {
             return std::nullopt;
         }
-        if (!detail::strides_follow_layout(*a_impl) || !detail::strides_follow_layout(*b_impl) || !detail::strides_follow_layout(*c_impl)) {
-            return std::nullopt;
-        }
-        if (!detail::minor_stride_is_unit(*a_impl) || !detail::minor_stride_is_unit(*b_impl) || !detail::minor_stride_is_unit(*c_impl)) {
+        auto const a_address = detail::matrix_address(*a_impl);
+        auto const b_address = detail::matrix_address(*b_impl);
+        auto const c_address = detail::matrix_address(*c_impl);
+        if (!a_address || !b_address || !c_address) {
             return std::nullopt;
         }
 
@@ -1807,9 +1808,9 @@ std::optional<GemmHint> derive_gemm_hint(packed_gemm::ScalarType dtype, packed_g
         hint->m       = static_cast<int>(c_impl->dim(0));
         hint->n       = static_cast<int>(c_impl->dim(1));
         hint->k       = static_cast<int>(hint->trans_a == 'N' ? a_impl->dim(1) : a_impl->dim(0));
-        hint->a       = GemmOperand{.id = a_id, .leading_dim = static_cast<int>(a_impl->get_lda())};
-        hint->b       = GemmOperand{.id = b_id, .leading_dim = static_cast<int>(b_impl->get_lda())};
-        hint->c       = GemmOperand{.id = c_id, .leading_dim = static_cast<int>(c_impl->get_lda())};
+        hint->a       = GemmOperand{.id = a_id, .leading_dim = a_address->lead, .layout = a_address->layout};
+        hint->b       = GemmOperand{.id = b_id, .leading_dim = b_address->lead, .layout = b_address->layout};
+        hint->c       = GemmOperand{.id = c_id, .leading_dim = c_address->lead, .layout = c_address->layout};
         return hint;
     });
 }

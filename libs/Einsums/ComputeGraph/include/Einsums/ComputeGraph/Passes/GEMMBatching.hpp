@@ -21,6 +21,8 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
  *     `gemm_hint` populated at capture time).
  *   - Identical `m`, `n`, `k`, `trans_a`, `trans_b`, element type
  *     (@ref BlasScalar), and `alpha`/`beta` prefactors.
+ *   - The same storage order for A, for B and for C. Row-major operands batch
+ *     like column-major ones, and one product may mix the two.
  *
  * Each such group is replaced with a single @ref OpKind::BatchedGemm
  * node whose executor extracts data pointers + leading dimensions
@@ -78,7 +80,7 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::passes)
  * - Only groups **Einsum** nodes carrying a `gemm_hint` (2D x 2D -> 2D with
  *   exactly one link index, populated at capture); other einsums are ignored.
  * - Members must share dependency level and have bit-identical `m`, `n`, `k`,
- *   `trans_a`, `trans_b`, `BlasScalar` dtype, and bit-equal `alpha`/`beta`
+ *   `trans_a`, `trans_b`, storage orders, `BlasScalar` dtype, and bit-equal `alpha`/`beta`
  *   (no precision-drift matching: 1.0 never batches with 0.9999...).
  * - Conjugated einsums (`conj_a`/`conj_b`) are skipped; conjugation is not
  *   threaded through the batch rewrite.

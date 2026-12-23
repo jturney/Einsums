@@ -41,6 +41,15 @@ enum class BlasScalar : std::uint8_t {
 };
 
 /**
+ * @brief The storage order in which BLAS can address a matrix operand.
+ */
+enum class MatrixLayout : std::uint8_t {
+    Column, ///< Column-major: the first index steps by one element.
+    Row,    ///< Row-major: the second index steps by one element.
+    Either, ///< An extent of one or none makes both orders address the same elements.
+};
+
+/**
  * @brief The @ref BlasScalar tag naming @p T.
  *
  * @p T is one of the four types `blas::gemm_batch` accepts.
@@ -65,6 +74,10 @@ constexpr BlasScalar blas_scalar_of() {
  * N independent matrix-matrix Einsums agreeing on shape, prefactors, trans flags and type, as one
  * `blas::gemm_batch` call. The node holds the 2N inputs (A_0, B_0, A_1, ...) and N outputs in
  * order; this holds the shared parameters.
+ *
+ * It describes the product as it was written, whatever order the operands are stored in. The
+ * executor reads storage orders and leading dimensions from the live operands and works out the
+ * column-major call from them; the ones here are a planning record.
  */
 struct BatchedGemmDescriptor {
     /// The descriptor's name: its identity inside an @ref OpData and in a saved graph.
@@ -72,7 +85,7 @@ struct BatchedGemmDescriptor {
     int                               m{0};            ///< Rows of each C (and A if trans_a == 'N').
     int                               n{0};            ///< Cols of each C (and B if trans_b == 'N').
     int                               k{0};            ///< Link dimension.
-    int                               lda{0};          ///< Leading dim of each A (row-major stride).
+    int                               lda{0};          ///< Leading dim of each A when the node was built.
     int                               ldb{0};          ///< Leading dim of each B.
     int                               ldc{0};          ///< Leading dim of each C.
     char                              trans_a{'N'};    ///< BLAS transpose flag for A ('N' or 'T').

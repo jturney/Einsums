@@ -6,14 +6,18 @@
 #pragma once
 
 #include <Einsums/BLAS.hpp>
+#include <Einsums/ComputeGraph/Detail/BlasAddressable.hpp>
 #include <Einsums/ComputeGraph/Detail/ScalarDispatch.hpp>
 #include <Einsums/ComputeGraph/ExecutorBuilder.hpp>
 #include <Einsums/ComputeGraphTypes/Descriptors.hpp>
 #include <Einsums/Config/Namespace.hpp>
+#include <Einsums/Errors/ThrowException.hpp>
 
 #include <complex>
 #include <cstddef>
 #include <functional>
+#include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -36,23 +40,6 @@ EINSUMS_NAMESPACE_BEGIN(compute_graph::detail)
  * storage between executions.
  */
 
-/// Type the erased pointers and dispatch the matching `blas::gemm_batch`, carrying the descriptor's
-/// full complex prefactors for a complex @p T.
-template <typename T>
-void run_batched_gemm(BatchedGemmDescriptor const &d, std::vector<void const *> const &a_vs, std::vector<void const *> const &b_vs,
-                      std::vector<void *> const &c_vs) {
-    std::vector<T const *> a_arr(d.batch_count);
-    std::vector<T const *> b_arr(d.batch_count);
-    std::vector<T *>       c_arr(d.batch_count);
-    for (int i = 0; i < d.batch_count; ++i) {
-        a_arr[i] = static_cast<T const *>(a_vs[i]);
-        b_arr[i] = static_cast<T const *>(b_vs[i]);
-        c_arr[i] = static_cast<T *>(c_vs[i]);
-    }
-    blas::gemm_batch<T>(d.trans_a, d.trans_b, d.m, d.n, d.k, narrow_prefactor<T>(d.alpha), a_arr.data(), d.lda, b_arr.data(), d.ldb,
-                        narrow_prefactor<T>(d.beta), c_arr.data(), d.ldc, d.batch_count);
-}
-
 /**
  * @brief One batch member's operand: where to read it from, and how far in.
  *
@@ -68,24 +55,27 @@ struct BatchedGemmOperand {
     OperandAccessor accessor;  ///< Resolves the operand's live @c TensorImpl.
     std::ptrdiff_t  offset{0}; ///< Element offset into that impl's buffer; nonzero only for the blocked forms.
 
-    /// This member's live element pointer.
+    /// This member's live first element, storage order and leading dimension.
     template <typename T>
-    [[nodiscard]] T *data() const {
-        return accessor.impl<T>()->data() + offset;
-    }
-
-    /// This member's live leading dimension.
-    template <typename T>
-    [[nodiscard]] int leading_dim() const {
-        return static_cast<int>(accessor.impl<T>()->get_lda());
+    [[nodiscard]] MatrixRef<T> matrix() const {
+        return matrix_ref(*accessor.impl<T>(), offset);
     }
 };
 
 /// Per-slice operands, one entry per batch member.
 using BatchedGemmOperands = std::vector<BatchedGemmOperand>;
 
+/// Refuse a batch member that stopped being expressible as a BLAS call after the batch was formed.
+[[noreturn]] inline void throw_member_not_addressable(int member) {
+    EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                            "batched gemm: member {} has an operand that BLAS cannot address as a matrix, or a conjugated operand stored "
+                            "in the other order than its destination. A rebind changed the layout after the batch was formed; rebind "
+                            "before the optimization passes run",
+                            member);
+}
+
 /**
- * @brief Resolve every member's pointer and issue the batch, in one pass.
+ * @brief Resolve every member of a uniform batch from its live operands and issue the call.
  *
  * Each member's pointer is three dependent loads - slot, tensor, impl - over
  * tensors that are separate allocations, so a batch of a few thousand walks a
@@ -99,48 +89,65 @@ using BatchedGemmOperands = std::vector<BatchedGemmOperand>;
  * already replays whole graphs as a team, and nesting a second one inside a node
  * is how the OpenMP-built OpenBLAS gets miscomputed.
  *
- * The pointers land in typed arrays directly, with no intermediate copy.
+ * @par Storage order and leading dimensions come from the live operands
+ * The descriptor holds the product as it was written, and its leading dimensions
+ * are a planning record. ``Graph::rebind`` accepts any tensor of matching rank
+ * and dims, so a column slice of a larger store, or a row-major tensor, can take
+ * a member's place. Reading the layout here is what makes that compute the right
+ * answer, and @ref normalize_gemm is what turns it into a column-major call.
  *
- * @par Leading dimensions come from the live operands
- * The descriptor's @c lda / @c ldb / @c ldc were recorded when the node was
- * built, and ``Graph::rebind`` accepts any tensor of matching rank and dims -
- * a column slice of a larger store has the same shape and a different leading
- * dimension. Reading them back off the live impls costs three loads for the
- * whole batch and is what makes such a rebind compute the right answer instead
- * of striding through the wrong rows. The descriptor's copies stay as the
- * planning record every analysis reads; see @ref GemmOperand.
+ * One call carries one set of flags and leading dimensions. A rebind that moves
+ * only SOME members to another layout leaves no such call, and this throws.
  *
- * A rebind that moves only SOME members to a different layout breaks the
- * premise of the batch itself - one call carries one leading dimension - and
- * nothing here can see it. Re-running the batching pass after such a rebind
- * re-forms the groups against the new layouts.
+ * @param a_of,b_of,c_of Callables from a member's index to its @ref MatrixRef.
  */
-template <typename T, typename Alpha>
-void extract_and_run(BatchedGemmDescriptor const &d, BatchedGemmOperands const &a_ops, BatchedGemmOperands const &b_ops,
-                     BatchedGemmOperands const &c_ops, Alpha alpha, Alpha beta) {
-    if (d.batch_count <= 0) {
+template <typename T, typename AOf, typename BOf, typename COf>
+void run_batched_gemm(BatchedGemmDescriptor const &d, AOf const &a_of, BOf const &b_of, COf const &c_of) {
+    int const count = d.batch_count;
+    if (count <= 0) {
         return;
     }
-
-    std::vector<T const *> a_arr(d.batch_count);
-    std::vector<T const *> b_arr(d.batch_count);
-    std::vector<T *>       c_arr(d.batch_count);
-
-#ifdef _OPENMP
-#    pragma omp parallel for schedule(static) if (!omp_in_parallel())
-#endif
-    for (int i = 0; i < d.batch_count; ++i) {
-        a_arr[i] = a_ops[i].data<T>();
-        b_arr[i] = b_ops[i].data<T>();
-        c_arr[i] = c_ops[i].data<T>();
+    auto const call_for = [&d](MatrixRef<T const> const &a, MatrixRef<T const> const &b, MatrixRef<T> const &c) {
+        return normalize_gemm<T>(d.trans_a, d.trans_b, d.m, d.n, d.k, a, b, c);
+    };
+    std::optional<ColumnMajorGemm> const call = call_for(a_of(0), b_of(0), c_of(0));
+    if (!call) {
+        throw_member_not_addressable(0);
     }
 
-    int const lda = a_ops[0].leading_dim<T>();
-    int const ldb = b_ops[0].leading_dim<T>();
-    int const ldc = c_ops[0].leading_dim<T>();
+    std::vector<T const *> a_arr(count);
+    std::vector<T const *> b_arr(count);
+    std::vector<T *>       c_arr(count);
+    int                    differs = count; // the first member that needs another call
 
-    blas::gemm_batch<T>(d.trans_a, d.trans_b, d.m, d.n, d.k, alpha, a_arr.data(), lda, b_arr.data(), ldb, beta, c_arr.data(), ldc,
-                        d.batch_count);
+#ifdef _OPENMP
+#    pragma omp parallel for schedule(static) reduction(min : differs) if (!omp_in_parallel())
+#endif
+    for (int i = 0; i < count; ++i) {
+        MatrixRef<T const> const a = a_of(i);
+        MatrixRef<T const> const b = b_of(i);
+        MatrixRef<T> const       c = c_of(i);
+        a_arr[i]                   = a.data;
+        b_arr[i]                   = b.data;
+        c_arr[i]                   = c.data;
+        if (call_for(a, b, c) != call && i < differs) {
+            differs = i;
+        }
+    }
+    if (differs < count) {
+        EINSUMS_THROW_EXCEPTION(std::invalid_argument,
+                                "batched gemm: member {} does not share the storage order and leading dimensions of member 0, and one "
+                                "batched call takes one of each. A rebind changed them after the batch was formed: rebind before the "
+                                "optimization passes run so that GEMMBatching groups the new layouts, rebind every member alike, or use "
+                                "cg::grouped_batched_gemm, whose members may differ",
+                                differs);
+    }
+
+    if (call->swap_ab) {
+        std::swap(a_arr, b_arr);
+    }
+    blas::gemm_batch<T>(call->trans_a, call->trans_b, call->m, call->n, call->k, narrow_prefactor<T>(d.alpha), a_arr.data(), call->lda,
+                        b_arr.data(), call->ldb, narrow_prefactor<T>(d.beta), c_arr.data(), call->ldc, count);
 }
 
 /**
@@ -155,7 +162,9 @@ inline std::function<void()> make_batched_gemm_executor(BatchedGemmDescriptor d,
                                                         BatchedGemmOperands c_ops) {
     return [d, a_ops = std::move(a_ops), b_ops = std::move(b_ops), c_ops = std::move(c_ops)]() {
         dispatch_blas_scalar(d.scalar, [&]<typename T>(T /*tag*/) {
-            extract_and_run<T>(d, a_ops, b_ops, c_ops, narrow_prefactor<T>(d.alpha), narrow_prefactor<T>(d.beta));
+            run_batched_gemm<T>(
+                d, [&](int i) { return as_const_ref(a_ops[i].matrix<T>()); }, [&](int i) { return as_const_ref(b_ops[i].matrix<T>()); },
+                [&](int i) { return c_ops[i].matrix<T>(); });
         });
     };
 }

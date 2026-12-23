@@ -324,10 +324,10 @@ class PivotAccessor {
  *
  * @par The gate
  * Three rank-2 operands, two index letters apiece, exactly one link index, and
- * strides that are monotone in each operand's own declared storage order. That
- * last clause is not redundant with the layout flag: a permute_view keeps its
- * parent's flag while presenting reordered strides, so the flag alone does not
- * prove the canonical layout ``gemm_batch`` assumes.
+ * strides BLAS can address as a matrix in row- or column-major order. The strides
+ * decide, never the layout flag: the flag says how a tensor was asked to be
+ * stored, and a view can present its strides in another order. The hint records
+ * which order it is, because a leading dimension means nothing without one.
  *
  * @par The roles clause
  * The batched form is ``C = op(A) * op(B)``, so C's FIRST index must be the one

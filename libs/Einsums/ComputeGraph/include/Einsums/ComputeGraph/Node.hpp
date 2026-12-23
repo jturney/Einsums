@@ -56,10 +56,10 @@ class Graph; // Forward declaration for ConditionalDescriptor/LoopDescriptor
  * tensor of matching rank and dims, so a rebind to a column slice of a larger
  * store legitimately changes the leading dimension without changing anything
  * the hint records; the batched executor therefore re-derives every leading
- * dimension from the live @c TensorImpl at execute time and the snapshot is
- * not consulted again. A rebind that changes an lda *after* a batch was formed
- * consequently still computes correctly, because the group's descriptor is
- * rebuilt from the live values on the next replay.
+ * dimension and storage order from the live @c TensorImpl at execute time and
+ * the snapshot is not consulted again. A rebind that moves every member of a
+ * formed batch to another layout therefore still computes correctly. One that
+ * moves only some leaves no single call for the batch, and executing it throws.
  *
  * The identity that survives a rebind is @ref id, which is why the operand is
  * recorded as an id rather than as a pointer or a closure over one.
@@ -67,6 +67,9 @@ class Graph; // Forward declaration for ConditionalDescriptor/LoopDescriptor
 struct GemmOperand {
     TensorId id{0};          ///< The operand's tensor id. Resolution happens at execute, through the graph's slot.
     int      leading_dim{0}; ///< Capture-time leading dimension. A PLANNING HINT; see the class note.
+    /// Capture-time storage order, the one @ref leading_dim belongs to. Not written to a saved
+    /// graph: the loader takes it from the operands.
+    MatrixLayout layout{MatrixLayout::Column};
 
     bool operator==(GemmOperand const &) const = default; ///< Field-wise.
 };
@@ -75,8 +78,8 @@ struct GemmOperand {
  * @brief BLAS-level batching hint for 2D×2D→2D einsums.
  *
  * Populated when a contraction matches the GEMM pattern (two rank-2 inputs,
- * one rank-2 output, one link index, and strides agreeing with each operand's
- * declared layout). The GEMMBatching pass reads this to decide which einsums
+ * one rank-2 output, one link index, and strides BLAS can address in row- or
+ * column-major order). The GEMMBatching pass reads this to decide which einsums
  * can be collapsed into a single `blas::gemm_batch` call, and ThreadPlanning
  * reads m/n/k to size a node. Non-GEMM contractions leave
  * ``gemm_hint == nullptr``.
