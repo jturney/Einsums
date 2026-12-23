@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -46,6 +47,11 @@
 EINSUMS_NAMESPACE_BEGIN()
 namespace APIARY_MODULE("io") tensor_io {
 
+namespace detail {
+class FileLock;
+class FileTransaction;
+} // namespace detail
+
 /**
  * @brief A handle on an ``.etn`` file.
  *
@@ -54,8 +60,14 @@ namespace APIARY_MODULE("io") tensor_io {
  * @ref copy, @ref remove, @ref restage, @ref compact) does before it returns. A commit puts new data
  * and a new table into space the file's last commit does not use and then rewrites the header, so a
  * process that stops at any point leaves the file as its last commit left it. With
- * ``--einsums:io:sync`` on, the default, a power loss does too. A handle refuses to commit over a
- * file another handle has committed to since this one last read it.
+ * ``--einsums:io:sync`` on, the default, a power loss does too.
+ *
+ * One handle at a time has uncommitted changes to a file. The first write or reservation takes the
+ * file until those changes are committed, and meanwhile another handle of the same process that
+ * would write to it throws at once, while another process waits up to ``--einsums:io:lock-timeout``
+ * seconds and then throws. A handle also refuses to change a file another handle has committed to
+ * since this one last read it. Entries that already exist and are committed can be filled by any
+ * number of threads at once with @ref write_slice, through one handle or several.
  */
 class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
   public:
@@ -403,6 +415,36 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     APIARY_EXPOSE [[nodiscard]] std::string const &path() const { return _path; }
 
   private:
+    friend class detail::FileTransaction;
+
+    /// What a handle holds of its file from before it reads the table until it closes.
+    enum class Hold : std::uint8_t {
+        None,      ///< Nothing; it takes the file as it needs it.
+        Shared,    ///< Only entries that already exist are written, and nothing is committed.
+        Exclusive, ///< The table may change.
+    };
+
+    /// Open @p path for reading and writing and hold it as @p hold says.
+    TensorFile(std::string path, Hold hold);
+
+    /// Close the file without committing, dropping what changed since the last commit.
+    void abandon() noexcept;
+
+    /// Holds the file shared for the length of one write into an existing entry, so that no other
+    /// handle moves or removes the entry meanwhile, and checks that this handle's table is current.
+    class EINSUMS_EXPORT SlabWrite {
+      public:
+        explicit SlabWrite(TensorFile const &file);
+        ~SlabWrite();
+        SlabWrite(SlabWrite const &)            = delete;
+        SlabWrite &operator=(SlabWrite const &) = delete;
+        SlabWrite(SlabWrite &&)                 = delete;
+        SlabWrite &operator=(SlabWrite &&)      = delete;
+
+      private:
+        detail::FileLock *_lock{nullptr}; ///< Null when the handle holds the file exclusively already.
+    };
+
     /// A byte range of the file, [first, second).
     using Extent = std::pair<uint64_t, uint64_t>;
 
@@ -416,9 +458,25 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     bool                                    _has_header{false};
     std::vector<Extent>                     _committed; ///< The table and regions the header on disk reaches.
     std::pair<uint64_t, uint64_t>           _identity{0, 0};
+    Hold                                    _hold{Hold::None};
+    std::unique_ptr<detail::FileLock>       _lock; ///< This handle's hold on the open file; null when it is closed.
 
-    /// Open @p _path in @p _mode and read or write its header.
+    /// Open @p _path in @p _mode, hold it as @p _hold says, and read or write its header.
     void open();
+
+    /// Read or write the header of the file just opened. False when the path was found to name
+    /// another file once the lock was held, so the caller opens that one.
+    [[nodiscard]] bool load();
+
+    /// Let go of the file and close it.
+    void close_descriptor() noexcept;
+
+    /// Let go of the file once nothing uncommitted is left, unless it is held until it closes.
+    void release_if_clean() noexcept;
+
+    /// Read the header and table, again when another handle commits meanwhile: its next commit may
+    /// put its table where the one being read was.
+    void read_settled_metadata();
 
     /// Write this handle's table and point the header at it, unless nothing changed. Syncs before
     /// and after the header when @p sync or ``--einsums:io:sync`` asks.
@@ -432,7 +490,8 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     void require_current() const;
 
     /// Where @p bytes bytes can go: the first gap neither the last commit nor this handle's table
-    /// uses that holds them, or the end of the data.
+    /// uses that holds them, or the end of the data. Takes the file exclusively first, until the
+    /// changes are committed or put back: nothing else reserves the space it returns.
     [[nodiscard]] uint64_t allocate(uint64_t bytes) const;
 
     /// The regions this handle's table names, and the last commit's table and regions, merged.
@@ -446,6 +505,9 @@ class EINSUMS_EXPORT APIARY_EXPOSE APIARY_NOCOPY APIARY_NOMOVE TensorFile {
     /// to @p name here: its grid and every tile it stores.
     void copy_tiled(TensorFile const &source, TensorEntry const &grid, std::string_view source_name, std::string_view name,
                     size_t buffer_bytes);
+
+    /// Write this file's entries without the space between them to a new file at @p packed_path.
+    void write_compacted(std::string const &packed_path, size_t buffer_bytes);
 
     /// Copy the elements of @p from in @p source into the region of @p to here, which has its
     /// extents and type, through a buffer of at most @p buffer_bytes.
@@ -670,7 +732,7 @@ void TensorFile::write_slice(std::string_view name, Tensor<T, Rank> const &tenso
         }
     }
 
-    require_current();
+    SlabWrite const writing(*this);
     write_box<T>(entry, tensor, Rank, rng);
 }
 
@@ -684,15 +746,21 @@ void TensorFile::reserve(std::string_view name, std::vector<size_t> const &dims,
     }
 
     // A reserved entry holds nothing yet, so a replaced one takes the order asked for.
-    auto &entry = place_entry("TensorFile::reserve", name, dtype_for<T>(), dims, ETN_ALL_RANKS);
-    if (stored_order.empty()) {
-        std::vector<size_t> declared(dims.size());
-        for (size_t d = 0; d < declared.size(); ++d) {
-            declared[d] = d;
+    auto saved = table_state();
+    try {
+        auto &entry = place_entry("TensorFile::reserve", name, dtype_for<T>(), dims, ETN_ALL_RANKS);
+        if (stored_order.empty()) {
+            std::vector<size_t> declared(dims.size());
+            for (size_t d = 0; d < declared.size(); ++d) {
+                declared[d] = d;
+            }
+            entry.set_stored_order(declared);
+        } else {
+            entry.set_stored_order(stored_order);
         }
-        entry.set_stored_order(declared);
-    } else {
-        entry.set_stored_order(stored_order);
+    } catch (...) {
+        restore(std::move(saved));
+        throw;
     }
 }
 
@@ -865,7 +933,7 @@ void TensorFile::write_slice(std::string_view name, GeneralRuntimeTensor<T, Allo
         }
     }
 
-    require_current();
+    SlabWrite const writing(*this);
     write_box<T>(entry, tensor, tensor.rank(), ranges);
 }
 
@@ -886,6 +954,53 @@ void TensorFile::read_local(std::string_view name, Tensor<T, Rank> &tensor, int 
     }
     throw std::runtime_error(fmt::format("TensorFile: no entry for '{}' with rank {}", name, rank));
 }
+
+namespace detail {
+
+/// A handle that holds its file from before it reads the table until it closes, for one operation on
+/// it. Nothing is left to a destructor that could only log a failure: @ref finish commits, and a
+/// transaction destroyed without it leaves the file as its last commit left it.
+class EINSUMS_EXPORT FileTransaction {
+  public:
+    /// Hold @p path to change its table, or, when @p shared, to write into entries it already has.
+    FileTransaction(std::string const &path, bool shared);
+    ~FileTransaction();
+
+    FileTransaction(FileTransaction const &)            = delete;
+    FileTransaction &operator=(FileTransaction const &) = delete;
+    FileTransaction(FileTransaction &&)                 = delete;
+    FileTransaction &operator=(FileTransaction &&)      = delete;
+
+    [[nodiscard]] TensorFile &file() { return _file; }
+
+    /// Commit and close.
+    void finish();
+
+  private:
+    TensorFile _file;
+};
+
+/// Run @p change on @p path held exclusively, then commit. Waits for other operations on the file.
+/// When @p change throws, nothing it left uncommitted reaches the file.
+/// @throws std::runtime_error when the file is held by a handle with uncommitted changes in this
+///         process, or by another process past ``--einsums:io:lock-timeout``, or a commit fails.
+template <typename F>
+void with_exclusive_file(std::string const &path, F &&change) {
+    FileTransaction transaction(path, false);
+    std::forward<F>(change)(transaction.file());
+    transaction.finish();
+}
+
+/// Run @p write on @p path held shared, for writing into entries that already exist. Such writes run
+/// beside each other. Waits and throws as @ref with_exclusive_file does.
+template <typename F>
+void with_shared_file(std::string const &path, F &&write) {
+    FileTransaction transaction(path, true);
+    std::forward<F>(write)(transaction.file());
+    transaction.finish();
+}
+
+} // namespace detail
 
 } // namespace tensor_io
 EINSUMS_NAMESPACE_END()

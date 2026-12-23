@@ -20,6 +20,7 @@ set(TensorIOSources
     DistributedTensorFile.cpp
     Checkpoint.cpp
     Entries.cpp
+    FileLock.cpp
     InitModule.cpp
     Options.cpp
 )

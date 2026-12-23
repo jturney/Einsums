@@ -924,6 +924,16 @@
     does too, at the cost of two syncs per commit. A commit happens when a handle closes or is
     flushed and at each copy, rename, swap, removal, restage or compaction of an entry.
 
+"einsums:io:lock-timeout":
+  added: "2.0.0"
+  body: |
+    How many seconds a writer of an ``.etn`` file waits for another process that holds the file
+    before it throws an error naming it. Defaults to 300. Zero does not wait at all. A process
+    holds a file while it writes an entry, and for as long as it has the file open with changes it
+    has not committed; the two look the same from outside, so the wait has an end. Writes within one
+    process do not use the limit: they wait for each other, and throw at once when an open handle of
+    the process has uncommitted changes.
+
 "einsums:scratch-dir":
   added: "1.0.0"
   body: |

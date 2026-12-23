@@ -23,6 +23,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -33,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "FileLock.hpp"
 #include "PosixFileCompat.hpp"
 
 EINSUMS_NAMESPACE_BEGIN(tensor_io)
@@ -304,47 +306,110 @@ TensorFile::TensorFile(std::string path, Mode mode) : _path(std::move(path)), _m
     open();
 }
 
+TensorFile::TensorFile(std::string path, Hold hold) : _path(std::move(path)), _mode(Mode::ReadWrite), _hold(hold) {
+    open();
+}
+
 void TensorFile::open() {
-    detail::OpenMode open_mode = detail::OpenMode::ReadWrite;
-    switch (_mode) {
-    case Mode::Read:
-        open_mode = detail::OpenMode::Read;
-        break;
-    case Mode::Write:
-        open_mode = detail::OpenMode::WriteTruncate;
-        break;
-    case Mode::ReadWrite:
-        open_mode = detail::OpenMode::ReadWrite;
-        break;
-    }
-
-    _fd = detail::open_file(_path, open_mode);
-    if (_fd < 0) {
-        EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile: cannot open '{}': {}", _path, std::strerror(errno));
-    }
-    _identity = detail::file_identity(_fd);
-
-    try {
-        struct stat st{};
-        if (_mode != Mode::Write && ::fstat(_fd, &st) == 0 && st.st_size > 0) {
-            read_metadata();
-        } else {
-            // A new file, or an empty one: it holds a header once something is written to it.
-            _header.init();
-            _entries.clear();
-            _committed.clear();
-            _has_header = false;
-            index_entries();
-            if (_mode != Mode::Read) {
-                _dirty = true;
-                commit(false);
-            }
+    // A file opened to be written anew is truncated once it is held, not as it is opened, so another
+    // handle's uncommitted changes are never cut off under it.
+    auto const open_mode = _mode == Mode::Read ? detail::OpenMode::Read : detail::OpenMode::ReadWrite;
+    for (bool loaded = false; !loaded;) {
+        _fd = detail::open_file(_path, open_mode);
+        if (_fd < 0) {
+            EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile: cannot open '{}': {}", _path, std::strerror(errno));
         }
-    } catch (...) {
+        try {
+            _identity = detail::file_identity(_fd);
+            _lock     = std::make_unique<detail::FileLock>(_fd, _identity, _path);
+            loaded    = load();
+        } catch (...) {
+            close_descriptor();
+            throw;
+        }
+        if (!loaded) {
+            close_descriptor();
+        }
+    }
+}
+
+bool TensorFile::load() {
+    auto const file_size = [this] {
+        struct stat st{};
+        return ::fstat(_fd, &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
+    };
+
+    if (_hold == Hold::Shared) {
+        _lock->lock_shared();
+    } else if (_hold == Hold::Exclusive || _mode == Mode::Write || (_mode == Mode::ReadWrite && file_size() == 0)) {
+        // Writing the first header is a change too: another handle may be about to do the same, and
+        // may have done it by the time this one holds the file.
+        _lock->lock_exclusive(detail::LockHolder::Operation);
+    }
+    bool const held = _hold == Hold::Shared || _lock->exclusive();
+    // The file may have been replaced, as a compaction does, while this handle waited for it.
+    if (held && detail::path_identity(_path) != _identity) {
+        return false;
+    }
+
+    if (_mode == Mode::Write && detail::truncate_file(_fd, 0) != 0) {
+        EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile: cannot truncate '{}': {}", _path, std::strerror(errno));
+    }
+    if (_mode != Mode::Write && file_size() > 0) {
+        read_settled_metadata();
+    } else {
+        // A new file, or an empty one: it holds a header once something is written to it.
+        _header.init();
+        _entries.clear();
+        _committed.clear();
+        _has_header = false;
+        _dirty      = false;
+        index_entries();
+        if (_mode != Mode::Read && _hold != Hold::Shared) {
+            _dirty = true;
+            commit(false);
+        }
+    }
+    if (_hold == Hold::None) {
+        _lock->unlock_exclusive();
+    }
+    return true;
+}
+
+void TensorFile::read_settled_metadata() {
+    // Damage is the same header failing twice: the second reading started after that header was in
+    // place, so no commit was under way that would explain what does not match it.
+    std::optional<FileHeader> failed;
+    while (true) {
+        try {
+            read_metadata();
+            return;
+        } catch (std::runtime_error const &) {
+            if (failed.has_value() && std::memcmp(&*failed, &_header, sizeof(FileHeader)) == 0) {
+                throw;
+            }
+            failed = _header;
+        }
+    }
+}
+
+void TensorFile::close_descriptor() noexcept {
+    _lock.reset();
+    if (_fd >= 0) {
         detail::close_file(_fd);
         _fd = -1;
-        throw;
     }
+}
+
+void TensorFile::release_if_clean() noexcept {
+    if (!_dirty && _hold == Hold::None && _lock) {
+        _lock->unlock_exclusive();
+    }
+}
+
+void TensorFile::abandon() noexcept {
+    _dirty = false;
+    close_descriptor();
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape): the commit's failure is caught; logging it cannot throw.
@@ -359,14 +424,14 @@ TensorFile::~TensorFile() {
     } catch (...) {
         EINSUMS_LOG_WARN("TensorFile: the changes to '{}' since its last commit were dropped", _path);
     }
-    detail::close_file(_fd);
-    _fd = -1;
+    close_descriptor();
 }
 
 TensorFile::TensorFile(TensorFile &&other) noexcept
     : _path(std::move(other._path)), _mode(other._mode), _fd(std::exchange(other._fd, -1)), _header(other._header),
       _entries(std::move(other._entries)), _name_to_index(std::move(other._name_to_index)), _dirty(std::exchange(other._dirty, false)),
-      _has_header(other._has_header), _committed(std::move(other._committed)), _identity(other._identity) {
+      _has_header(other._has_header), _committed(std::move(other._committed)), _identity(other._identity), _hold(other._hold),
+      _lock(std::move(other._lock)), _grids(std::move(other._grids)) {
 }
 
 TensorFile &TensorFile::operator=(TensorFile &&other) noexcept {
@@ -382,6 +447,9 @@ TensorFile &TensorFile::operator=(TensorFile &&other) noexcept {
         _has_header    = other._has_header;
         _committed     = std::move(other._committed);
         _identity      = other._identity;
+        _hold          = other._hold;
+        _lock          = std::move(other._lock);
+        _grids         = std::move(other._grids);
     }
     return *this;
 }
@@ -528,15 +596,16 @@ std::vector<std::pair<uint64_t, uint64_t>> reached_extents(FileHeader const &hea
     return merged(std::move(extents));
 }
 
-/// Holds the commit lock on a file for its lifetime.
+/// Holds a file exclusively for its lifetime, or does nothing when its handle holds it already, so
+/// that a commit inside a longer hold does not end it.
 class CommitLock {
   public:
-    CommitLock(int fd, std::string_view path) : _fd(fd) {
-        if (detail::lock_file(_fd) != 0) {
-            EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile: cannot lock '{}' to commit to it: {}", path, std::strerror(errno));
+    explicit CommitLock(detail::FileLock &lock) : _lock(lock), _taken(lock.lock_exclusive(detail::LockHolder::Operation)) {}
+    ~CommitLock() {
+        if (_taken) {
+            _lock.unlock_exclusive();
         }
     }
-    ~CommitLock() { (void)detail::unlock_file(_fd); }
 
     CommitLock(CommitLock const &)            = delete;
     CommitLock &operator=(CommitLock const &) = delete;
@@ -544,7 +613,8 @@ class CommitLock {
     CommitLock &operator=(CommitLock &&)      = delete;
 
   private:
-    int _fd;
+    detail::FileLock &_lock;
+    bool              _taken;
 };
 
 } // namespace
@@ -580,8 +650,18 @@ void TensorFile::require_current() const {
 }
 
 uint64_t TensorFile::allocate(uint64_t bytes) const {
-    // Space this handle thinks free may hold what another handle has committed since.
-    require_current();
+    // Space this handle thinks free may be another handle's to fill, so the file is this handle's
+    // until the changes are committed; and it may hold what another has committed already.
+    // A closed or read-only handle changes nothing, and its write reports that.
+    bool const taken = _fd >= 0 && _mode != Mode::Read && _lock->lock_exclusive(detail::LockHolder::OpenHandle);
+    try {
+        require_current();
+    } catch (...) {
+        if (taken) {
+            _lock->unlock_exclusive();
+        }
+        throw;
+    }
     uint64_t cursor = _header.data_offset;
     for (auto const &[first, last] : used_extents()) {
         uint64_t const start = align_up(cursor, ETN_DATA_ALIGNMENT);
@@ -615,7 +695,7 @@ void TensorFile::commit(bool sync) {
     // The table goes into space the header on disk does not reach, so until the header names it
     // the file reads as the last commit left it. The lock keeps another handle from committing
     // between the check that this one is current and its header write.
-    CommitLock const lock(_fd, _path);
+    CommitLock const lock(*_lock);
     require_current();
     // An empty table sits where the data starts, which is inside the file however it is truncated.
     uint64_t const table_bytes  = _entries.size() * sizeof(TensorEntry);
@@ -648,6 +728,32 @@ void TensorFile::commit(bool sync) {
     if (::fstat(_fd, &st) == 0 && std::cmp_greater(st.st_size, _header.total_size) &&
         detail::file_call({.kind = detail::FileCall::Kind::Truncate, .offset = _header.total_size, .data = nullptr, .bytes = 0})) {
         (void)detail::truncate_file(_fd, static_cast<detail::file_offset_t>(_header.total_size));
+    }
+    release_if_clean();
+}
+
+TensorFile::SlabWrite::SlabWrite(TensorFile const &file) {
+    if (file._fd < 0 || file._mode == Mode::Read) {
+        return; // The write itself reports this.
+    }
+    if (!file._lock->exclusive()) {
+        file._lock->lock_shared();
+        _lock = file._lock.get();
+    }
+    try {
+        // Another handle may since have removed the entry and given its bytes to another.
+        file.require_current();
+    } catch (...) {
+        if (_lock != nullptr) {
+            _lock->unlock_shared();
+        }
+        throw;
+    }
+}
+
+TensorFile::SlabWrite::~SlabWrite() {
+    if (_lock != nullptr) {
+        _lock->unlock_shared();
     }
 }
 
@@ -758,6 +864,7 @@ void TensorFile::restore(TableState state) {
     _entries = std::move(state.entries);
     _dirty   = state.dirty;
     index_entries();
+    release_if_clean();
 }
 
 void TensorFile::commit_change(std::function<void()> const &change) {
@@ -1077,35 +1184,51 @@ void TensorFile::restage(std::string_view name, std::vector<size_t> const &order
     }
 }
 
+void TensorFile::write_compacted(std::string const &packed_path, size_t buffer_bytes) {
+    std::error_code ec;
+    std::filesystem::remove(packed_path, ec);
+    TensorFile packed(packed_path, Mode::Write);
+    packed._header.flags     = _header.flags;
+    packed._header.num_ranks = _header.num_ranks;
+    for (auto const &entry : _entries) {
+        TensorEntry moved = entry;
+        moved.data_offset = packed.allocate(moved.data_size);
+        packed._entries.push_back(moved);
+        packed.copy_elements(*this, entry, moved, buffer_bytes);
+    }
+    packed.index_entries();
+    packed._dirty = true;
+    packed.commit(true);
+    packed.close();
+}
+
 void TensorFile::compact(size_t buffer_bytes) {
     require_writable("TensorFile::compact");
     commit(false);
-
     std::string const packed_path = _path + ".compact";
-    std::error_code   ec;
-    std::filesystem::remove(packed_path, ec);
-    {
-        TensorFile packed(packed_path, Mode::Write);
-        packed._header.flags     = _header.flags;
-        packed._header.num_ranks = _header.num_ranks;
-        for (auto const &entry : _entries) {
-            TensorEntry moved = entry;
-            moved.data_offset = packed.allocate(moved.data_size);
-            packed._entries.push_back(moved);
-            packed.copy_elements(*this, entry, moved, buffer_bytes);
-        }
-        packed.index_entries();
-        packed._dirty = true;
-        packed.commit(true);
-        packed.close();
+    // Held until the compacted file has the path: what another handle committed to this file after
+    // it was copied would be lost with it. Closing the file lets go of it.
+    if (_lock) {
+        _lock->lock_exclusive(detail::LockHolder::Operation);
+    }
+    try {
+        require_current();
+        write_compacted(packed_path, buffer_bytes);
+    } catch (...) {
+        release_if_clean();
+        throw;
     }
 
-    // This handle holds nothing uncommitted, so it closes without writing, and reopens on the
-    // compacted file once that has the path.
-    detail::close_file(_fd);
-    _fd = -1;
+    std::error_code ec;
     if (detail::file_call({.kind = detail::FileCall::Kind::Rename, .offset = 0, .data = nullptr, .bytes = 0})) {
         ec = detail::replace_file(packed_path, _path);
+#if defined(EINSUMS_WINDOWS)
+        if (ec) {
+            // A file system without POSIX renames replaces only a file nobody has open.
+            close_descriptor();
+            ec = detail::replace_file(packed_path, _path);
+        }
+#endif
     }
     if (!ec) {
         auto const directory = std::filesystem::absolute(_path).parent_path().string();
@@ -1113,6 +1236,9 @@ void TensorFile::compact(size_t buffer_bytes) {
             (void)detail::sync_directory(directory);
         }
     }
+    // This handle holds nothing uncommitted, so it closes without writing and reopens on whichever
+    // file now has the path.
+    close_descriptor();
     open();
     if (ec) {
         EINSUMS_THROW_EXCEPTION(std::runtime_error, "TensorFile::compact: cannot replace '{}' with its compacted copy: {}", _path,
@@ -1160,7 +1286,9 @@ TensorEntry &TensorFile::place_entry(std::string_view operation, std::string_vie
     entry.owning_rank = owning_rank;
     // A new region, never the replaced entry's: until the commit that drops that region, the
     // header on disk still reaches it.
-    entry.data_offset = entry.data_size != 0 ? allocate(entry.data_size) : _header.data_offset;
+    // An entry of no elements takes no space, and still takes the file, as its record is a change.
+    uint64_t const place = allocate(entry.data_size);
+    entry.data_offset    = entry.data_size != 0 ? place : _header.data_offset;
 
     auto const same = std::ranges::find_if(
         _entries, [&](TensorEntry const &existing) { return existing.get_name() == name && existing.owning_rank == owning_rank; });
@@ -1249,8 +1377,7 @@ void TensorFile::write_slab(std::string_view name, void const *source, std::vect
 
 void TensorFile::write_entry_slab(TensorEntry const &entry, void const *source, std::vector<std::pair<size_t, size_t>> const &ranges) {
     detail::check_slab_ranges(_path, "TensorFile::write_slab", entry, ranges);
-    // Another handle may since have removed the entry and given its bytes to another.
-    require_current();
+    SlabWrite const writing(*this);
 
     size_t const        size = dtype_size(static_cast<DType>(entry.dtype));
     std::vector<size_t> extents;
@@ -1630,12 +1757,30 @@ void TensorFile::close() {
     try {
         commit(false);
     } catch (...) {
-        detail::close_file(_fd);
-        _fd = -1;
+        abandon();
         throw;
     }
-    detail::close_file(_fd);
-    _fd = -1;
+    close_descriptor();
 }
+
+namespace detail {
+
+FileTransaction::FileTransaction(std::string const &path, bool shared)
+    : _file(path, shared ? TensorFile::Hold::Shared : TensorFile::Hold::Exclusive) {
+}
+
+FileTransaction::~FileTransaction() {
+    _file.abandon();
+}
+
+void FileTransaction::finish() {
+    if (_file._hold == TensorFile::Hold::Shared) {
+        _file.abandon();
+    } else {
+        _file.close();
+    }
+}
+
+} // namespace detail
 
 EINSUMS_NAMESPACE_END(tensor_io)

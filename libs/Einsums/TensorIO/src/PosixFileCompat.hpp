@@ -49,6 +49,13 @@ EINSUMS_NAMESPACE_BEGIN(tensor_io::detail)
 /// Open modes mirroring TensorFile's needs.
 enum class OpenMode : std::uint8_t { Read, WriteTruncate, ReadWrite };
 
+/// What one attempt to lock a file came to.
+enum class LockAttempt : std::uint8_t {
+    Locked,
+    Held,   ///< Another handle holds it.
+    Failed, ///< The lock cannot be taken; errno says why.
+};
+
 #if defined(EINSUMS_WINDOWS)
 
 using file_offset_t = std::int64_t;
@@ -153,17 +160,27 @@ inline int sync_file(int fd) {
     return _commit(fd);
 }
 
-/// Hold an exclusive lock on @p fd's file against other handles' commits. A byte far past any data
-/// is locked, as a Windows byte-range lock also stops other handles writing the bytes it covers.
-inline int lock_file(int fd) {
+/// Try, without waiting, to lock @p fd's file against other handles, or with them when @p shared. A
+/// byte far past any data is locked, as a Windows byte-range lock also stops other handles writing
+/// the bytes it covers.
+inline LockAttempt try_lock_file(int fd, bool shared) {
     auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     if (handle == INVALID_HANDLE_VALUE) {
-        return -1;
+        errno = EBADF;
+        return LockAttempt::Failed;
     }
     OVERLAPPED ov{};
     ov.Offset     = 0;
     ov.OffsetHigh = 0x7FFFFFFFu;
-    return LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov) ? 0 : -1;
+    if (LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY | (shared ? 0 : LOCKFILE_EXCLUSIVE_LOCK), 0, 1, 0, &ov)) {
+        return LockAttempt::Locked;
+    }
+    DWORD const error = GetLastError();
+    if (error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING) {
+        return LockAttempt::Held;
+    }
+    errno = errno_from_win32(error);
+    return LockAttempt::Failed;
 }
 
 inline int unlock_file(int fd) {
@@ -305,13 +322,16 @@ inline int sync_file(int fd) {
     return ::fsync(fd);
 }
 
-/// Hold an exclusive lock on @p fd's file against other handles' commits.
-inline int lock_file(int fd) {
+/// Try, without waiting, to lock @p fd's file against other handles, or with them when @p shared.
+inline LockAttempt try_lock_file(int fd, bool shared) {
     int result = 0;
     do {
-        result = ::flock(fd, LOCK_EX);
+        result = ::flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB);
     } while (result != 0 && errno == EINTR);
-    return result;
+    if (result == 0) {
+        return LockAttempt::Locked;
+    }
+    return errno == EWOULDBLOCK ? LockAttempt::Held : LockAttempt::Failed;
 }
 
 inline int unlock_file(int fd) {

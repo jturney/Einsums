@@ -101,17 +101,17 @@ compute_graph::TensorBacking complete(std::string const &path, std::string const
             if (order_state) {
                 order_state->written = true;
             }
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
-            check(file);
-            file.write_slab(entry, source, ranges);
+            detail::with_shared_file(path, [&](TensorFile &file) {
+                check(file);
+                file.write_slab(entry, source, ranges);
+            });
         };
         out.order_open = [order_state]() { return order_state && order_state->may_choose && !order_state->written; };
         out.reorder    = [path, entry, order_state](std::vector<size_t> const &order) {
             if (!order_state || !order_state->may_choose || order_state->written) {
                 return false;
             }
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
-            file.set_stored_order(entry, order);
+            detail::with_exclusive_file(path, [&](TensorFile &file) { file.set_stored_order(entry, order); });
             return true;
         };
     }
@@ -193,49 +193,64 @@ compute_graph::TensorBacking update_backing(std::string const &path, std::string
             EINSUMS_THROW_EXCEPTION(std::invalid_argument, "the tensor holds {} and the storage holds {}",
                                     compute_graph::scalar_type_name(tensor_dtype), compute_graph::scalar_type_name(dtype));
         }
-        {
-            // The scratch entry is the graph's own, made by the first write of each replay: one a
-            // crash left behind may hold part of a value, and is removed rather than published.
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
+        // The scratch entry is the graph's own, made by the first write of each replay: one a crash
+        // left behind may hold part of a value, and is removed rather than published.
+        detail::with_exclusive_file(path, [&](TensorFile &file) {
             if (file.contains(next)) {
                 file.remove(next);
             }
-        }
+        });
         compute_graph::TensorBacking prepared = update_backing(path, entry, next, dims, dtype, order);
         prepared.prepare                      = nullptr;
         prepared.write_slab = [path, entry, next, dims, dtype, order](void const                                   *source,
                                                                       std::vector<std::pair<size_t, size_t>> const &ranges) {
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
+            auto const store = [&](TensorFile &file) {
+                if (auto const [now_dims, now_dtype] = describe_entry(file, next); now_dims != dims || now_dtype != dtype) {
+                    EINSUMS_THROW_EXCEPTION(std::runtime_error, "entry '{}' in '{}' is now [{}], not the [{}] the graph was built against",
+                                            next, path, fmt::join(now_dims, ","), fmt::join(dims, ","));
+                }
+                file.write_slab(next, source, ranges);
+            };
+            // Every write but the first of a replay finds the scratch entry, and runs beside the
+            // writes of other slabs.
+            bool stored = false;
+            detail::with_shared_file(path, [&](TensorFile &file) {
+                if (file.contains(next)) {
+                    store(file);
+                    stored = true;
+                }
+            });
+            if (stored) {
+                return;
+            }
             // The publish at the end of each replay turns the scratch entry into the entry, so the
             // first write of the next replay makes it again, in the space the old value freed. A
             // first write of part of the tensor, a box, starts it as a copy of the entry, so what no
-            // write of the replay reaches keeps the value the replay started from.
-            bool made = false;
-            if (!file.contains(next)) {
-                bool const whole = std::ranges::equal(ranges, dims, [](std::pair<size_t, size_t> const &range, size_t extent) {
-                    return range.first == 0 && range.second == extent;
-                });
-                if (whole) {
-                    hold(file, next, dims, dtype, order);
-                } else {
-                    file.copy(file, entry, next);
-                }
-                made = true;
-            }
-            if (auto const [now_dims, now_dtype] = describe_entry(file, next); now_dims != dims || now_dtype != dtype) {
-                EINSUMS_THROW_EXCEPTION(std::runtime_error, "entry '{}' in '{}' is now [{}], not the [{}] the graph was built against",
-                                        next, path, fmt::join(now_dims, ","), fmt::join(dims, ","));
-            }
-            try {
-                file.write_slab(next, source, ranges);
-            } catch (...) {
-                // A failed first write leaves no scratch entry holding part of a value for a later
-                // write to take as started.
+            // write of the replay reaches keeps the value the replay started from. Another write may
+            // have been first by the time this one holds the file.
+            detail::with_exclusive_file(path, [&](TensorFile &file) {
+                bool const made = !file.contains(next);
                 if (made) {
-                    file.remove(next);
+                    bool const whole = std::ranges::equal(ranges, dims, [](std::pair<size_t, size_t> const &range, size_t extent) {
+                        return range.first == 0 && range.second == extent;
+                    });
+                    if (whole) {
+                        hold(file, next, dims, dtype, order);
+                    } else {
+                        file.copy(file, entry, next);
+                    }
                 }
-                throw;
-            }
+                try {
+                    store(file);
+                } catch (...) {
+                    // A failed first write leaves no scratch entry holding part of a value for a
+                    // later write to take as started.
+                    if (made) {
+                        file.remove(next);
+                    }
+                    throw;
+                }
+            });
         };
         // Every update backing of one file publishes in one call, as one commit of the file: a crash
         // leaves all of the graph's entries at the values the replay started from, or all at the new.
@@ -255,8 +270,7 @@ compute_graph::TensorBacking update_backing(std::string const &path, std::string
                 }
                 moves.emplace_back(std::move(member_next), std::move(member_entry));
             }
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
-            file.replace(moves);
+            detail::with_exclusive_file(path, [&](TensorFile &file) { file.replace(moves); });
         };
         return prepared;
     };
@@ -331,12 +345,11 @@ compute_graph::TensorBacking tiled_backing(std::string const &path, std::string 
             return etn_backing(path, name);
         }
         // A tile the file does not store is zero, and an update starts from the value stored.
-        {
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
+        detail::with_exclusive_file(path, [&](TensorFile &file) {
             if (!file.contains(name)) {
                 store_zero_tile(file, entry, coords, dtype);
             }
-        }
+        });
         return etn_backing(path, name, false, {}, true);
     };
     return out;
@@ -398,10 +411,8 @@ compute_graph::TensorBacking etn_backing(std::string path, std::string entry, bo
                                                                                                       packed_gemm::ScalarType    dtype) {
         // The graph may choose how a new entry is laid out, unless its caller already has.
         auto state = std::make_shared<OrderState>();
-        {
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
-            state->may_choose = hold(file, entry, dims, dtype, order) && order.empty();
-        }
+        detail::with_exclusive_file(path,
+                                    [&](TensorFile &file) { state->may_choose = hold(file, entry, dims, dtype, order) && order.empty(); });
         return complete(path, entry, dims, dtype, true, state);
     };
     out.prepare_tiled = [path = out.location[1].second, entry = out.location[0].second,
@@ -414,10 +425,9 @@ compute_graph::TensorBacking etn_backing(std::string path, std::string entry, bo
         }
         // The grid replaces whatever the entry held, tiles included: the file then holds exactly the
         // tiles the graph writes, each made when the graph makes it.
-        {
-            TensorFile file(path, TensorFile::Mode::ReadWrite);
+        detail::with_exclusive_file(path, [&](TensorFile &file) {
             with_element_type(dtype, entry, path, [&]<typename T>() { file.template write_grid<T>(entry, tile_sizes); });
-        }
+        });
         compute_graph::TensorBacking prepared;
         prepared.kind       = std::string{etn_backing_kind};
         prepared.location   = {{"entry", entry}, {"path", path}};

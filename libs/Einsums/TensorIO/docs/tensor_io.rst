@@ -27,6 +27,8 @@ Features
 - **Multi-tensor files**: store many tensors in one file. Writing a name the file holds replaces its entry.
 - **Crash-safe**: a process killed at any point, or with ``--einsums:io:sync`` on a power loss, leaves
   the file as its last commit left it.
+- **Safe to share**: threads and processes writing one file wait for each other or throw; none
+  loses or overwrites another's entries.
 - **Entry operations**: copy an entry through a bounded buffer, rename or swap entries by rewriting
   only the entry table, remove or restage an entry, or compact the file, at once or as nodes of a graph.
 - **Distributed I/O**: MPI-coordinated writes to a single file using ``MPI_Exscan``.
@@ -69,6 +71,46 @@ region lies inside the file without sharing a byte with another, and refuses a
 file that fails, in every mode and without writing to it. A handle refuses to
 commit, or to write into the file at all, once another handle has committed to
 it since this one read it.
+
+Several writers of one file
+===========================
+
+Any number of threads and processes can write one file. A change to the entry
+table (a new or rewritten entry, a copy, rename, swap, removal, restage or
+compaction) holds the file exclusively from before the table is read until after
+the commit. A write into an entry that already exists holds it shared, so such
+writes run beside each other. Reading takes no lock.
+
+What a writer does when the file is held depends on who holds it:
+
+- Another write of the same process, through ``write_etn``, a graph node or an
+  entry operation: it waits.
+- A ``TensorFile`` of the same process with uncommitted changes: it throws at
+  once, since the thread asked to wait may be the one that has to commit. Flush or
+  close that handle first, or write through it.
+- Another process: it waits up to ``--einsums:io:lock-timeout`` seconds, then
+  throws.
+
+Calls to ``write_etn`` from several threads therefore run one at a time, each with
+a commit of its own and, by default, two syncs. To write many tensors from many
+threads, share one handle: reserve every entry, flush once, and fill the entries
+in parallel.
+
+.. code-block:: cpp
+
+   TensorFile out("amplitudes.etn", TensorFile::Mode::Write);
+   for (size_t ij = 0; ij < pairs.size(); ++ij) {
+       out.reserve<double>(pairs[ij].name, pairs[ij].dims);
+   }
+   out.flush(); // one commit for all of them
+
+   #pragma omp parallel for
+   for (size_t ij = 0; ij < pairs.size(); ++ij) {
+       out.write_slice(pairs[ij].name, pairs[ij].tensor, pairs[ij].whole);
+   }
+
+A crash before the slices finish leaves entries that exist and are not filled,
+which nothing in the file marks.
 
 Each entry's data is dense and column-major. By default its axes are stored in
 the order they are declared; an entry can instead be stored with its axes in

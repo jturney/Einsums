@@ -34,42 +34,35 @@ namespace {
 namespace cg = compute_graph;
 
 void copy_now(std::string const &src_path, std::string const &src_entry, std::string const &dst_path, std::string const &dst_entry) {
-    // One handle when both name one file: a second writable handle would find the first's commit
-    // and refuse its own.
+    // One handle when both name one file, so that the entry copied is read as it is while the file
+    // is held.
     std::error_code ec;
     if (std::filesystem::exists(dst_path, ec) && std::filesystem::equivalent(src_path, dst_path, ec)) {
-        TensorFile file(src_path, TensorFile::Mode::ReadWrite);
-        file.copy(file, src_entry, dst_entry);
+        detail::with_exclusive_file(src_path, [&](TensorFile &file) { file.copy(file, src_entry, dst_entry); });
         return;
     }
     TensorFile const source(src_path, TensorFile::Mode::Read);
-    TensorFile       destination(dst_path, TensorFile::Mode::ReadWrite);
-    destination.copy(source, src_entry, dst_entry);
+    detail::with_exclusive_file(dst_path, [&](TensorFile &destination) { destination.copy(source, src_entry, dst_entry); });
 }
 
 void rename_now(std::string const &path, std::string const &old_name, std::string const &new_name) {
-    TensorFile file(path, TensorFile::Mode::ReadWrite);
-    file.rename(old_name, new_name);
+    detail::with_exclusive_file(path, [&](TensorFile &file) { file.rename(old_name, new_name); });
 }
 
 void swap_now(std::string const &path, std::string const &first, std::string const &second) {
-    TensorFile file(path, TensorFile::Mode::ReadWrite);
-    file.swap(first, second);
+    detail::with_exclusive_file(path, [&](TensorFile &file) { file.swap(first, second); });
 }
 
 void remove_now(std::string const &path, std::string const &name) {
-    TensorFile file(path, TensorFile::Mode::ReadWrite);
-    file.remove(name);
+    detail::with_exclusive_file(path, [&](TensorFile &file) { file.remove(name); });
 }
 
 void restage_now(std::string const &path, std::string const &name, std::vector<size_t> const &order) {
-    TensorFile file(path, TensorFile::Mode::ReadWrite);
-    file.restage(name, order);
+    detail::with_exclusive_file(path, [&](TensorFile &file) { file.restage(name, order); });
 }
 
 void compact_now(std::string const &path) {
-    TensorFile file(path, TensorFile::Mode::ReadWrite);
-    file.compact();
+    detail::with_exclusive_file(path, [&](TensorFile &file) { file.compact(); });
 }
 
 /// A captured @ref copy_entry.

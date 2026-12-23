@@ -1523,8 +1523,9 @@ TEST_CASE("TensorFile - a commit that fails when the handle closes does not end 
 }
 
 // Two writable handles on one file each wrote the table they held when they closed, so the second
-// to close silently dropped what the first had committed.
-TEST_CASE("TensorFile - a handle that another handle committed past refuses to commit", "[TensorIO][Crash]") {
+// to close silently dropped what the first had committed. Only one handle at a time may now have
+// uncommitted changes, so the second is refused before it places anything.
+TEST_CASE("TensorFile - a handle is refused a change while another holds an uncommitted one", "[TensorIO][Crash]") {
     TempFile const tmp("stale_handle.etn");
     auto const     a = create_random_tensor<double>("a", 2, 2);
     {
@@ -1536,13 +1537,13 @@ TEST_CASE("TensorFile - a handle that another handle committed past refuses to c
         first.reserve<double>("x", {2});
         {
             TensorFile second(tmp.path, TensorFile::Mode::ReadWrite);
-            second.reserve<double>("y", {2});
+            CHECK_THROWS_WITH(second.reserve<double>("y", {2}), Catch::Matchers::ContainsSubstring("uncommitted changes"));
         }
-        CHECK_THROWS_WITH(first.close(), Catch::Matchers::ContainsSubstring("another handle"));
+        first.close();
     }
     TensorFile const in(tmp.path, TensorFile::Mode::Read);
-    CHECK(in.contains("y"));
-    CHECK_FALSE(in.contains("x"));
+    CHECK(in.contains("x"));
+    CHECK_FALSE(in.contains("y"));
 }
 
 // ── Stored order ─────────────────────────────────────────────────────────────

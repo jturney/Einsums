@@ -250,6 +250,8 @@ void save(std::string const &path, compute_graph::Graph const &graph, std::vecto
             count++;
         }
     }
+    // The destructor could only log a commit that fails.
+    file.close();
     EINSUMS_LOG_INFO("checkpoint::save: wrote {} tensors to '{}'", count, path);
 }
 
@@ -285,6 +287,8 @@ void save(std::string const &path, compute_graph::Workspace const &workspace, st
             count++;
         }
     }
+    // The destructor could only log a commit that fails.
+    file.close();
     EINSUMS_LOG_INFO("checkpoint::save(workspace): wrote {} tensors to '{}'", count, path);
 }
 

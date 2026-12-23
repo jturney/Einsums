@@ -68,6 +68,13 @@ void read_etn(std::string file_path, std::string tensor_name, TensorType *output
  *
  * During graph capture, records a DiskWrite node that executes after the
  * tensor is computed. Outside capture, writes immediately.
+ *
+ * Calls that write one file from several threads or processes wait for each other, and each makes a
+ * commit of its own. To write many tensors from many threads, open one @ref TensorFile, reserve
+ * every entry, flush it once, and fill the entries with @ref TensorFile::write_slice, which runs in
+ * parallel.
+ * @throws std::runtime_error when a handle of this process has uncommitted changes to the file, when
+ *         another process holds it past ``--einsums:io:lock-timeout``, or when the write fails.
  */
 // clang-format off
 template <CoreBasicTensorConcept TensorType>
@@ -79,8 +86,7 @@ APIARY_INSTANTIATE_AS("write", einsums::GeneralRuntimeTensor<std::complex<double
 // clang-format on
 void write_etn(std::string file_path, std::string tensor_name, TensorType const *input) {
     auto executor = [file_path, tensor_name, input]() {
-        TensorFile file(file_path, TensorFile::Mode::ReadWrite);
-        file.write(tensor_name, *input);
+        detail::with_exclusive_file(file_path, [&](TensorFile &file) { file.write(tensor_name, *input); });
     };
 
     if (compute_graph::detail::runs_eagerly(compute_graph::CaptureContext::current(), "tensor_io::write_etn", input)) {
@@ -190,8 +196,8 @@ APIARY_INSTANTIATE_AS("write_slice", einsums::GeneralRuntimeTensor<std::complex<
 // clang-format on
 void write_slice_etn(std::string file_path, std::string tensor_name, Slab const &slab, TensorType const *input) {
     auto executor = [file_path, tensor_name, slab_ptr = &slab, input]() {
-        TensorFile file(file_path, TensorFile::Mode::ReadWrite);
-        detail::file_write_slice_dispatch(file, tensor_name, *input, slab_ptr->ranges);
+        detail::with_shared_file(file_path,
+                                 [&](TensorFile &file) { detail::file_write_slice_dispatch(file, tensor_name, *input, slab_ptr->ranges); });
     };
 
     if (compute_graph::detail::runs_eagerly(compute_graph::CaptureContext::current(), "tensor_io::write_slice_etn", input)) {

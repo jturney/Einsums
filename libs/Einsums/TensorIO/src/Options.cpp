@@ -11,6 +11,7 @@ EINSUMS_NAMESPACE_BEGIN()
 
 int register_Einsums_TensorIO_options() {
     cl::register_option(option::IoSync);
+    cl::register_option(option::IoLockTimeout);
     return 0;
 }
 

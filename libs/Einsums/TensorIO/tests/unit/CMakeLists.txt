@@ -14,6 +14,7 @@ set(TensorIOTests
     TensorFileLayout.cpp
     GraphSlab.cpp
     Entries.cpp
+    ConcurrentWrites.cpp
 )
 
 foreach(test ${TensorIOTests})
@@ -48,4 +49,9 @@ einsums_add_python_unit_test(
 einsums_add_python_unit_test(
   "Modules.TensorIO" EntriesPython
   SCRIPT test_entries_python.py
+)
+
+einsums_add_python_unit_test(
+  "Modules.TensorIO" ConcurrentWritesPython
+  SCRIPT test_concurrent_writes_python.py
 )

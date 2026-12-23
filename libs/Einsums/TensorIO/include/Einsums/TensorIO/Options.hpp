@@ -10,7 +10,7 @@
 #include <Einsums/Options/Get.hpp>
 
 /*
- * TensorIO's option, declared where .etn files are committed.
+ * TensorIO's options, declared where .etn files are committed.
  */
 
 EINSUMS_NAMESPACE_BEGIN(option)
@@ -20,12 +20,17 @@ EINSUMS_NAMESPACE_BEGIN(option)
 inline constinit cl::ConfigOption<bool> IoSync =
     cl::config_flag("einsums:io:sync", "Sync .etn files to disk at every commit, so a power loss leaves the last commit", "TensorIO", true);
 
+/// How long a writer of an .etn file waits for another process that holds it. A process writing one
+/// large entry looks the same from outside as one that left a handle open, so the wait has an end.
+inline constinit cl::ConfigOption<double> IoLockTimeout = cl::config_opt<double>(
+    "einsums:io:lock-timeout", "Seconds a writer of an .etn file waits for another process that holds it", "TensorIO", 300.0, "SECONDS");
+
 EINSUMS_NAMESPACE_END(option)
 
 EINSUMS_NAMESPACE_BEGIN()
 
 /**
- * @brief Give TensorIO's option its command-line presence. Idempotent.
+ * @brief Give TensorIO's options their command-line presence. Idempotent.
  */
 EINSUMS_EXPORT int register_Einsums_TensorIO_options();
 
